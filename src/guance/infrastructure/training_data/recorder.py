@@ -23,8 +23,8 @@ source paths, raw payloads, or advice content are logged or persisted.
 """
 from __future__ import annotations
 
+from collections import deque
 from pathlib import Path
-from queue import Empty, Full, Queue
 import os
 import threading
 import uuid
@@ -52,8 +52,11 @@ class TrainingDataRecorder:
         self._root = Path(data_root) / "training_data"
         self._run_id = uuid.uuid4().hex
         self._on_status = on_status
-        self._queue: Queue[tuple[int, dict]] = Queue(maxsize=max_queue)
+        self._max_queue = max_queue
+        self._pending: deque[tuple[int, dict]] = deque()
         self._lock = threading.Lock()
+        self._wakeup = threading.Condition(self._lock)
+        self._invalidation_dirty = False
         self._stop = threading.Event()
         self._accepting = True
         self._epoch = 0
@@ -84,6 +87,8 @@ class TrainingDataRecorder:
             with self._lock:
                 self._counts["invalid_updates"] += 1
                 self._bad_epochs[self._epoch] = "invalid_update"
+                self._invalidation_dirty = True
+                self._wakeup.notify()
             return
         if message is None:
             return
@@ -95,12 +100,14 @@ class TrainingDataRecorder:
             if message["message"] == "deal" and key != self._key:
                 self._epoch += 1
                 self._key = key
-            try:
-                self._queue.put_nowait((self._epoch, message))
-                self._counts["enqueued_updates"] += 1
-            except Full:
+            if len(self._pending) >= self._max_queue:
                 self._counts["dropped_updates"] += 1
                 self._bad_epochs[self._epoch] = "queue_overflow"
+                self._invalidation_dirty = True
+            else:
+                self._pending.append((self._epoch, message))
+                self._counts["enqueued_updates"] += 1
+            self._wakeup.notify()
 
     # Submit is an alias for application adapters that prefer queue terminology.
     submit = observe_update
@@ -116,6 +123,8 @@ class TrainingDataRecorder:
         with self._lock:
             if self._accepting:
                 self._bad_epochs[self._epoch] = reason
+                self._invalidation_dirty = True
+                self._wakeup.notify()
 
     def boundary(self, reason: str = "reconnect") -> None:
         """Invalidate until a different fresh Deal; never fabricate a boundary."""
@@ -147,7 +156,8 @@ class TrainingDataRecorder:
             wait = 0.0
         with self._lock:
             self._accepting = False
-        self._stop.set()
+            self._stop.set()
+            self._wakeup.notify_all()
         if threading.current_thread() is not self._thread:
             self._thread.join(wait)
         return self.stats()
@@ -170,13 +180,29 @@ class TrainingDataRecorder:
             self._writer_error()
         try:
             while True:
-                try:
-                    epoch, message = self._queue.get(timeout=0.01)
-                except Empty:
-                    bad = self._bad(self._worker_epoch)
-                    if bad:
-                        self._persist(self._collector.invalidate_current(bad))
-                    if self._stop.is_set():
+                with self._lock:
+                    while (
+                        not self._pending
+                        and not self._invalidation_dirty
+                        and not self._stop.is_set()
+                    ):
+                        self._wakeup.wait()
+                    if self._pending:
+                        epoch, message = self._pending.popleft()
+                        invalidation_dirty = False
+                        stopping = False
+                    else:
+                        epoch = -1
+                        message = None
+                        invalidation_dirty = self._invalidation_dirty
+                        self._invalidation_dirty = False
+                        stopping = self._stop.is_set()
+                if message is None:
+                    if invalidation_dirty:
+                        bad = self._bad(self._worker_epoch)
+                        if bad:
+                            self._persist(self._collector.invalidate_current(bad))
+                    if stopping:
                         break
                     continue
                 try:
@@ -201,7 +227,9 @@ class TrainingDataRecorder:
                     with self._lock:
                         self._counts["processed_updates"] += 1
                         self._counts["pending_records"] = self._collector.stats()["pending_records"]
-                    self._queue.task_done()
+                        cutoff = min(self._worker_epoch, self._epoch)
+                        for stale_epoch in [e for e in self._bad_epochs if e < cutoff]:
+                            self._bad_epochs.pop(stale_epoch, None)
             bad = self._bad(self._worker_epoch)
             if bad:
                 self._persist(self._collector.invalidate_current(bad))

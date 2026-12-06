@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 from hashlib import sha256
+from importlib import metadata
 from pathlib import Path, PurePosixPath
 import shutil
 import subprocess
@@ -13,6 +14,11 @@ import time
 
 # Keep the builder and the frozen runtime on the same bundle and rules identities.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from guance.infrastructure.model.danks_v3.native_loader import (
+    REQUIRED_EXTENSIONS as DANKS_NATIVE_EXTENSIONS,
+    expected_native_specs,
+)
+from guance.infrastructure.model.danks_v3.source_identity import CHECKPOINT_BYTES, CHECKPOINT_SHA256
 from guance.infrastructure.model.marvel_v2.rules_oracle import verified_rules_files
 from guance.infrastructure.model.package_assets import (
     DANKS_BUNDLE_DIR_NAME, DANKS_RULES_DIR_NAME, DANKS_RUNTIME_DIR_NAME,
@@ -53,9 +59,46 @@ def _validate_output_paths(root: Path, dist: Path, work: Path, *, custom: bool) 
 
 
 CAPTURE_RUNTIME_ENV = "GUANCE_EXPERIMENTAL_PACKAGE_NO_CAPTURE_RUNTIME"
+CATALOG_BUNDLES_ENV = "GUANCE_BUILD_CATALOG_BUNDLES"
+EXCLUDE_LEGACY_MODEL_ENV = "GUANCE_BUILD_EXCLUDE_LEGACY_MODEL"
 PROFILE_DEFAULT = "default"
 PROFILE_MARVEL_GPU = "marvel-gpu"
 PROFILE_DANKS_CPU = "danks-cpu"
+BUILD_PROFILE_ENV = "GUANCE_BUILD_PROFILE"
+DANKS_NATIVE_DIR_NAME = "native"
+DANKS_VENDOR_MANIFEST = "guance/infrastructure/model/danks_v3/vendor/vendor_manifest.json"
+# Windows PySide6 6.11.1 loads this backend for QWindowCapture. Its PE imports
+# name all five FFmpeg DLLs. Keep their wheel layout for the Qt runtime hook.
+HAND_REVIEW_QT_DLLS = (
+    "Qt6Multimedia.dll", "avcodec-61.dll", "avformat-61.dll", "avutil-59.dll",
+    "swresample-5.dll", "swscale-8.dll",
+)
+HAND_REVIEW_PLUGIN = "PySide6/plugins/multimedia/ffmpegmediaplugin.dll"
+HAND_REVIEW_GLYPHS = "guance/infrastructure/vision/hand_glyphs.json"
+REMATCH_TEMPLATES = "guance/infrastructure/vision/rematch_templates.json"
+PLAY_BUTTON_TEMPLATES = "guance/infrastructure/vision/play_button_templates.json"
+_CV2_LOADER_FILES = ("__init__.py", "cv2.pyd", "config.py", "config-3.py", "load_config_py3.py")
+_FFMPEG_PREFIXES = ("avcodec-", "avdevice-", "avfilter-", "avformat-", "avutil-",
+                    "postproc-", "swresample-", "swscale-")
+_ALLOWED_QT_TRANSLATION_SUFFIXES = ("_zh_cn.qm", "_zh_tw.qm", "_en.qm")
+_EXCLUDED_NON_RUNTIME_DLLS = {
+    "libcrypto-3-x64.dll", "libssl-3-x64.dll",
+    "mfc140u.dll", "pythoncom312.dll", "win32ui.pyd",
+}
+QT_ROOT_DLLS = {
+    "Qt6Core.dll", "Qt6Gui.dll", "Qt6LabsPlatform.dll", "Qt6Network.dll", "Qt6OpenGL.dll",
+    "Qt6Qml.dll", "Qt6QmlMeta.dll", "Qt6QmlModels.dll", "Qt6QmlWorkerScript.dll",
+    "Qt6Quick.dll", "Qt6QuickControls2.dll", "Qt6QuickControls2Basic.dll",
+    "Qt6QuickControls2BasicStyleImpl.dll", "Qt6QuickControls2Impl.dll", "Qt6QuickLayouts.dll",
+    "Qt6QuickTemplates2.dll", "Qt6Widgets.dll",
+}
+QT_PLUGINS = {
+    "PySide6/plugins/platforms/qwindows.dll", "PySide6/plugins/platforms/qoffscreen.dll",
+    "PySide6/plugins/styles/qmodernwindowsstyle.dll", "PySide6/plugins/imageformats/qgif.dll",
+    "PySide6/plugins/imageformats/qico.dll", "PySide6/plugins/imageformats/qjpeg.dll",
+    "PySide6/plugins/networkinformation/qnetworklistmanager.dll",
+    "PySide6/plugins/tls/qcertonlybackend.dll", "PySide6/plugins/tls/qschannelbackend.dll",
+}
 MARVEL_SITE_ENV = "GUANCE_MARVEL_SITE_PACKAGES"
 MARVEL_SOURCE_ENV = "GUANCE_MARVEL_SOURCE"
 MARVEL_CHECKPOINT_ENV = "GUANCE_MARVEL_CHECKPOINT"
@@ -65,7 +108,23 @@ EXPECTED_MARVEL_CHECKPOINT_SHA256 = (
 )
 EXPECTED_MARVEL_CHECKPOINT_BYTES = 8588181
 _TORCH_SKIP_DIRS = {"__pycache__", "bin", "include", "share", "test"}
+_TORCH_SKIP_NESTED_DIRS = {"__pycache__", "test", "tests", "benchmarks"}
 _TORCH_SKIP_SUFFIXES = {".cmake", ".cpp", ".cuh", ".h", ".hpp", ".lib", ".pyc", ".pyi", ".pyo"}
+# DanKS V3 runs eager CPU ``torch.inference_mode()`` only; compiler/ONNX/test-data
+# trees are never imported by ``load_selector`` or ``RecommendationEngine``.
+_DANKS_TORCH_SKIP_PREFIXES = (
+    ("torch", "_inductor"),
+    ("torch", "_dynamo"),
+    ("torch", "onnx"),
+    ("torch", "testing", "_internal", "data"),
+    ("torch", "testing", "_internal", "distributed"),
+    ("torch", "testing", "_internal", "generated"),
+    ("torch", "testing", "_internal", "opinfo"),
+    ("torchgen", "packaged"),
+)
+_DANKS_TORCH_SKIP_FILES = {
+    ("torch", "testing", "_internal", "common_methods_invocations.py"),
+}
 # ``torch`` imports the top-level ``torchgen`` package unconditionally (for
 # example through ``torch.utils._python_dispatch``) and imports ``sympy`` (and
 # ``mpmath`` through sympy) from ``torch.fx.experimental.symbolic_shapes``.
@@ -105,10 +164,20 @@ def _validate_packaging_inputs(root: Path, *, exclude_capture_runtime: bool) -> 
         raise RuntimeError(f"required packaging input is missing: {missing}")
 
 
-def _build_environment(*, exclude_capture_runtime: bool) -> dict[str, str]:
+def _build_environment(*, exclude_capture_runtime: bool,
+                       profile: str = PROFILE_DEFAULT,
+                       catalog_bundles: tuple[Path, ...] = (),
+                       exclude_legacy_model: bool = False) -> dict[str, str]:
     """Return an explicit environment so build modes cannot inherit each other."""
     env = os.environ.copy()
+    env[BUILD_PROFILE_ENV] = profile
     env.pop(CAPTURE_RUNTIME_ENV, None)
+    env.pop(CATALOG_BUNDLES_ENV, None)
+    env.pop(EXCLUDE_LEGACY_MODEL_ENV, None)
+    if catalog_bundles:
+        env[CATALOG_BUNDLES_ENV] = os.pathsep.join(str(path) for path in catalog_bundles)
+    if exclude_legacy_model:
+        env[EXCLUDE_LEGACY_MODEL_ENV] = "1"
     if exclude_capture_runtime:
         env[CAPTURE_RUNTIME_ENV] = "1"
         windows = Path(os.environ.get("WINDIR", r"C:\Windows"))
@@ -126,6 +195,85 @@ def _sha256(path: Path) -> str:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def hand_review_sources(root: Path) -> dict[str, Path]:
+    """Map exact frozen destinations to the source wheel or project resource."""
+    import PySide6
+
+    qt = Path(PySide6.__file__).resolve().parent
+    try:
+        cv2 = metadata.distribution("opencv-python").locate_file("cv2")
+        win32 = metadata.distribution("pywin32")
+    except metadata.PackageNotFoundError as exc:
+        raise RuntimeError(f"danks-cpu hand review requires .[vision] and pywin32: {exc}") from None
+    sources = {
+        HAND_REVIEW_GLYPHS: root / "src" / HAND_REVIEW_GLYPHS,
+        REMATCH_TEMPLATES: root / "src" / REMATCH_TEMPLATES,
+        PLAY_BUTTON_TEMPLATES: root / "src" / PLAY_BUTTON_TEMPLATES,
+        HAND_REVIEW_PLUGIN: qt / HAND_REVIEW_PLUGIN.removeprefix("PySide6/"),
+        **{f"PySide6/{name}": qt / name for name in ("QtMultimedia.pyd", *HAND_REVIEW_QT_DLLS)},
+        **{f"cv2/{name}": cv2 / name for name in _CV2_LOADER_FILES},
+        **{name: win32.locate_file(name) for name in
+           ("win32/win32gui.pyd", "win32/win32api.pyd", "win32/win32file.pyd",
+            "win32/win32process.pyd", "win32/win32service.pyd", "pywin32_system32/pywintypes312.dll")},
+    }
+    missing = [str(path) for path in sources.values() if not path.is_file()]
+    if missing:
+        raise RuntimeError(f"missing hand-review build inputs: {missing}")
+    return sources
+
+
+def allowed_qt_or_media_file(path: PurePosixPath, *, hand_review: bool) -> bool:
+    """Apply the same destination policy to Analysis output and the onedir."""
+    relative = path.as_posix()
+    name = path.name.lower()
+    if path.parts[:2] == ("PySide6", "plugins"):
+        return relative in QT_PLUGINS or (hand_review and relative == HAND_REVIEW_PLUGIN)
+    if path.parts[:2] == ("PySide6", "translations"):
+        return name.endswith(_ALLOWED_QT_TRANSLATION_SUFFIXES)
+    if path.parts[:2] == ("PySide6", "qml") and (name.endswith(".qmltypes") or name.endswith(".metainfo")):
+        return False
+    if path.parent.parts == ("PySide6",) and name == "opengl32sw.dll":
+        return False
+    if path.parts[:1] in {("Pythonwin",), ("win32com",)} or name in _EXCLUDED_NON_RUNTIME_DLLS:
+        return False
+    if name.endswith(".dll") and (name.startswith(_FFMPEG_PREFIXES)
+                                  or name == "qt6multimedia.dll"):
+        return hand_review and path.parent.parts == ("PySide6",) and path.name in HAND_REVIEW_QT_DLLS
+    if path.parent.parts == ("PySide6",) and name.startswith("qt6") and name.endswith(".dll"):
+        return path.name in QT_ROOT_DLLS
+    if name.startswith("qtmultimedia") and name.endswith(".pyd"):
+        return hand_review and relative == "PySide6/QtMultimedia.pyd"
+    if path.parts[:1] == ("cv2",) and path.suffix.lower() in {".pyd", ".dll"}:
+        return hand_review and relative == "cv2/cv2.pyd"
+    if name == "cv2.pyd" or name.endswith("mediaplugin.dll") or name.startswith("opencv_videoio_"):
+        return False
+    return True
+
+
+def validate_hand_review_package(root: Path, internal: Path, *, enabled: bool) -> None:
+    qt = internal / "PySide6"
+    # Include the executable's DLL search directory. A second FFmpeg version
+    # here can shadow the wheel DLL even when the right file exists in PySide6.
+    candidates = [*internal.glob("*.dll"), *internal.glob("*.pyd"), *qt.glob("*.dll"), *qt.glob("*.pyd"),
+                  *(qt / "plugins").rglob("*"), *(internal / "cv2").rglob("*.dll"),
+                  *(internal / "cv2").rglob("*.pyd")]
+    unexpected = [p.relative_to(internal).as_posix() for p in candidates if p.is_file()
+                  and not allowed_qt_or_media_file(p.relative_to(internal), hand_review=enabled)]
+    if (qt / "qml" / "QtMultimedia").exists():
+        unexpected.append("PySide6/qml/QtMultimedia")
+    if not enabled:
+        unexpected.extend(name for name in ("cv2", HAND_REVIEW_GLYPHS) if (internal / name).exists())
+    if unexpected:
+        raise RuntimeError(f"excluded Qt/hand-review payload is present: {sorted(unexpected)}")
+    if enabled:
+        for relative, source in hand_review_sources(root).items():
+            packaged = internal / relative
+            if not packaged.is_file():
+                raise RuntimeError(f"missing hand-review package file: {relative}")
+            if _sha256(packaged) != _sha256(source):
+                raise RuntimeError(f"hand-review package file differs from build input: {relative}")
 
 
 def _file_inventory(root: Path) -> dict[str, tuple[int, str]]:
@@ -224,8 +372,23 @@ def _validate_bundle_directory(bundle: Path, *, legacy: bool) -> list[Path]:
     return sorted(allowed)
 
 
-def _model_bundle_files(root: Path) -> list[tuple[Path, Path]]:
+def _model_bundle_files(root: Path, *,
+                        catalog_bundles: tuple[Path, ...] = ()) -> list[tuple[Path, Path]]:
     """Return explicit source/package file pairs for approved default bundles."""
+    if catalog_bundles:
+        pairs: list[tuple[Path, Path]] = []
+        seen_names: set[str] = set()
+        for bundle in catalog_bundles:
+            resolved = bundle.resolve()
+            if not resolved.is_dir():
+                raise RuntimeError(f"selected catalog bundle directory is missing: {resolved}")
+            if resolved.name in seen_names:
+                raise RuntimeError(f"duplicate catalog bundle name: {resolved.name}")
+            seen_names.add(resolved.name)
+            for path in _validate_bundle_directory(resolved, legacy=False):
+                destination = Path("data/models/catalog") / resolved.name
+                pairs.append((path, destination.joinpath(*path.relative_to(resolved).parts)))
+        return pairs
     source_root = root / "data" / "models"
     if not source_root.is_dir():
         return []
@@ -411,17 +574,44 @@ def _validate_marvel_package(package: Path, inputs: dict[str, Path]) -> None:
         raise RuntimeError("marvel-gpu package validation failed; static torch libraries are present")
 
 
-def _danks_inputs(rules_source: Path | None) -> dict[str, Path]:
+def _verified_danks_native_files(native_dir: Path) -> list[tuple[str, Path]]:
+    """Verify both manifest-pinned B1 DanKS native ``.pyd`` binaries."""
+    specs = expected_native_specs()
+    verified: list[tuple[str, Path]] = []
+    for ext_name in DANKS_NATIVE_EXTENSIONS:
+        spec = specs.get(ext_name)
+        if not spec:
+            raise RuntimeError(f"vendor_manifest.json missing native spec for {ext_name}")
+        filename = str(spec.get("filename") or "")
+        expected_sha = str(spec.get("sha256") or "")
+        expected_bytes = int(spec.get("bytes") or 0)
+        candidate = (native_dir / filename).resolve()
+        if not candidate.is_file():
+            raise RuntimeError(f"DanKS native binary missing: {candidate}")
+        if candidate.stat().st_size != expected_bytes or _sha256(candidate) != expected_sha:
+            raise RuntimeError(f"DanKS native binary identity mismatch: {candidate}")
+        verified.append((filename, candidate))
+    return verified
+
+
+def _danks_inputs(rules_source: Path | None, *,
+                  native_dir: Path | None = None,
+                  root: Path | None = None) -> dict[str, Path]:
     """Resolve the local CPU Torch runtime allowlist for the danks-cpu profile.
 
     The DanKS V3 loader is strictly CPU (fail-closed device policy), so the
     current interpreter's own site-packages supply the trusted runtime; no
     CUDA payload and no MARVEL assets are required.
     """
-    site_packages = Path(sys.executable).resolve().parent / "Lib" / "site-packages"
-    if not (site_packages / "torch" / "__init__.py").is_file():
-        raise RuntimeError(
-            f"danks-cpu profile requires torch in the current interpreter: {site_packages}")
+    try:
+        site_packages = Path(metadata.distribution("torch").locate_file("")).resolve()
+    except metadata.PackageNotFoundError:
+        raise RuntimeError("danks-cpu profile requires a CPU torch wheel in the build interpreter") from None
+    torch_lib = site_packages / "torch" / "lib"
+    if not (torch_lib.parent / "__init__.py").is_file():
+        raise RuntimeError(f"danks-cpu profile requires torch in the current interpreter: {site_packages}")
+    if not (torch_lib / "torch_cpu.dll").is_file() or any(torch_lib.glob("*cuda*.dll")):
+        raise RuntimeError(f"danks-cpu profile requires the Windows CPU torch wheel: {torch_lib}")
     if not list((site_packages / "torch").glob("_C*.pyd")):
         raise RuntimeError("danks-cpu profile validation failed; torch._C extension is missing")
     inputs = {"site_packages": site_packages}
@@ -429,7 +619,53 @@ def _danks_inputs(rules_source: Path | None) -> dict[str, Path]:
         rules_source = rules_source.resolve()
         verified_rules_files(rules_source)
         inputs["rules_source"] = rules_source
+    resolved_native: Path | None = None
+    if native_dir is not None:
+        resolved_native = native_dir.resolve()
+        _verified_danks_native_files(resolved_native)
+    elif root is not None:
+        default_native = (root / "runtime" / "local" / "danks_native").resolve()
+        if default_native.is_dir():
+            _verified_danks_native_files(default_native)
+            resolved_native = default_native
+    if resolved_native is not None:
+        inputs["native_dir"] = resolved_native
     return inputs
+
+
+def _validate_rules_output(rules: Path, dist: Path, work: Path, *, clean: bool) -> None:
+    # COLLECT replaces dist/Guance even without --clean. The last release can
+    # itself be the input for the next build's four verified rules files.
+    if rules.is_relative_to(dist if clean else dist / "Guance") or rules.is_relative_to(work):
+        raise RuntimeError("DanKS rules source overlaps build output; select separate --dist-dir and --work-dir")
+
+
+def _validate_danks_bundle(bundle: Path, *,
+                           expected_sha256: str | None = CHECKPOINT_SHA256,
+                           expected_bytes: int | None = CHECKPOINT_BYTES) -> None:
+    _validate_bundle_directory(bundle, legacy=False)
+    manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
+    if manifest.get("provider") != "danks_v3":
+        raise RuntimeError("danks-cpu package validation failed; default bundle must be DanKS V3")
+    if expected_sha256 is not None and manifest.get("artifact_sha256") != expected_sha256:
+        raise RuntimeError("danks-cpu package validation failed; unexpected DanKS checkpoint identity")
+    if expected_bytes is not None and (bundle / manifest["artifact"]).stat().st_size != expected_bytes:
+        raise RuntimeError("danks-cpu package validation failed; unexpected DanKS checkpoint identity")
+
+
+def _skip_danks_runtime_file(package_name: str, relative: Path) -> bool:
+    if relative.parts and relative.parts[0] in _TORCH_SKIP_DIRS:
+        return True
+    if any(part in _TORCH_SKIP_NESTED_DIRS for part in relative.parts[:-1]):
+        return True
+    if relative.suffix.lower() in _TORCH_SKIP_SUFFIXES:
+        return True
+    full_parts = (package_name, *relative.parts)
+    if full_parts in _DANKS_TORCH_SKIP_FILES:
+        return True
+    return any(
+        full_parts[:len(prefix)] == prefix for prefix in _DANKS_TORCH_SKIP_PREFIXES
+    )
 
 
 def _install_danks_runtime(package: Path, inputs: dict[str, Path]) -> dict[str, int]:
@@ -448,9 +684,7 @@ def _install_danks_runtime(package: Path, inputs: dict[str, Path]) -> dict[str, 
             if not path.is_file():
                 continue
             relative = path.relative_to(package_source)
-            if relative.parts and relative.parts[0] in _TORCH_SKIP_DIRS:
-                continue
-            if path.suffix.lower() in _TORCH_SKIP_SUFFIXES:
+            if _skip_danks_runtime_file(package_name, relative):
                 continue
             _copy_file(path, package_target / relative)
             copied += 1
@@ -463,15 +697,25 @@ def _install_danks_runtime(package: Path, inputs: dict[str, Path]) -> dict[str, 
         for relative in verified_rules_files(rules_source):
             _copy_file(rules_source / relative, runtime_root / DANKS_RULES_DIR_NAME / relative)
             copied += 1
-    return {"copied": copied}
+    native_dir = inputs.get("native_dir")
+    native_copied = 0
+    if native_dir is not None:
+        for filename, source in _verified_danks_native_files(native_dir):
+            _copy_file(source, runtime_root / DANKS_NATIVE_DIR_NAME / filename)
+            native_copied += 1
+            copied += 1
+    return {"copied": copied, "native_binaries": native_copied}
 
 
-def _validate_danks_package(package: Path, inputs: dict[str, Path]) -> None:
+def _validate_danks_package(package: Path, inputs: dict[str, Path], *,
+                            catalog_bundles: tuple[Path, ...] = (),
+                            root: Path | None = None) -> None:
     internal = package / "_internal"
     runtime_root = internal / DANKS_RUNTIME_DIR_NAME
     torch_root = runtime_root / "site-packages" / "torch"
     required = [
         torch_root / "__init__.py",
+        torch_root / "lib" / "torch_cpu.dll",
         runtime_root / "site-packages" / "torchgen" / "__init__.py",
         runtime_root / "site-packages" / "sympy" / "__init__.py",
         runtime_root / "site-packages" / "mpmath" / "__init__.py",
@@ -479,15 +723,32 @@ def _validate_danks_package(package: Path, inputs: dict[str, Path]) -> None:
     missing = [str(path) for path in required if not path.exists()]
     if missing:
         raise RuntimeError(f"danks-cpu package validation failed; missing: {missing}")
+    if (internal / "torch").exists():
+        raise RuntimeError("danks-cpu package validation failed; duplicate top-level _internal/torch is present")
     if not any(torch_root.glob("_C*.pyd")):
         raise RuntimeError("danks-cpu package validation failed; torch._C extension is missing")
-    bundle = internal / "data" / "models" / "catalog" / DANKS_BUNDLE_DIR_NAME
-    _validate_bundle_directory(bundle, legacy=False)
-    manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
-    if manifest.get("provider") != "danks_v3":
-        raise RuntimeError("danks-cpu package validation failed; default bundle must be DanKS V3")
+    if any((torch_root / "lib").glob("*cuda*.dll")):
+        raise RuntimeError("danks-cpu package validation failed; CUDA libraries are present")
+    if catalog_bundles:
+        for bundle in catalog_bundles:
+            _validate_danks_bundle(
+                internal / "data" / "models" / "catalog" / bundle.name,
+                expected_sha256=None, expected_bytes=None,
+            )
+    else:
+        _validate_danks_bundle(internal / "data" / "models" / "catalog" / DANKS_BUNDLE_DIR_NAME)
     if (internal / "marvel_runtime").exists():
         raise RuntimeError("danks-cpu package validation failed; MARVEL runtime is present")
+    if "native_dir" in inputs:
+        packaged_native = runtime_root / DANKS_NATIVE_DIR_NAME
+        _verified_danks_native_files(packaged_native)
+        packaged_manifest = internal / DANKS_VENDOR_MANIFEST
+        if not packaged_manifest.is_file():
+            raise RuntimeError("danks-cpu package validation failed; vendor_manifest.json is missing")
+        if root is not None:
+            source_manifest = root / "src" / DANKS_VENDOR_MANIFEST
+            if source_manifest.is_file() and _sha256(packaged_manifest) != _sha256(source_manifest):
+                raise RuntimeError("danks-cpu package validation failed; vendor_manifest.json differs from source")
     helper = internal / "runtime" / "mitmproxy"
     if "rules_source" in inputs:
         rules_root = runtime_root / DANKS_RULES_DIR_NAME
@@ -507,7 +768,9 @@ def _validate_danks_package(package: Path, inputs: dict[str, Path]) -> None:
 
 def _validate_package(root: Path, package: Path | None = None, *, capture_runtime: bool = True,
                       marvel_inputs: dict[str, Path] | None = None,
-                      danks_inputs: dict[str, Path] | None = None) -> None:
+                      danks_inputs: dict[str, Path] | None = None,
+                      catalog_bundles: tuple[Path, ...] = (),
+                      exclude_legacy_model: bool = False) -> None:
     package = package if package is not None else root / "release" / "Guance"
     internal = package / "_internal"
     required = [
@@ -515,6 +778,9 @@ def _validate_package(root: Path, package: Path | None = None, *, capture_runtim
         internal / "app.ico",
         internal / "guance" / "presentation" / "qml" / "Main.qml",
         internal / "guance" / "presentation" / "qml" / "SettingsPage.qml",
+        internal / "PySide6" / "plugins" / "platforms" / "qwindows.dll",
+        internal / "PySide6" / "plugins" / "platforms" / "qoffscreen.dll",
+        *(internal / "PySide6" / name for name in sorted(QT_ROOT_DLLS)),
         internal / "PySide6" / "qml" / "QtQuick" / "qmldir",
         internal / "PySide6" / "qml" / "QtQuick" / "Controls" / "qmldir",
         internal / "PySide6" / "qml" / "QtQuick" / "Controls" / "qtquickcontrols2plugin.dll",
@@ -538,6 +804,7 @@ def _validate_package(root: Path, package: Path | None = None, *, capture_runtim
     missing = [str(path) for path in required if not path.exists()]
     if missing:
         raise RuntimeError(f"package validation failed; missing required files: {missing}")
+    validate_hand_review_package(root, internal, enabled=danks_inputs is not None)
 
     _require_same_inventory(
         root / "src" / "guance" / "presentation" / "qml",
@@ -554,10 +821,13 @@ def _validate_package(root: Path, package: Path | None = None, *, capture_runtim
         raise RuntimeError("package validation failed; excluded capture runtime is present")
     model = root / "data" / "profiles" / "tencent_daguandan" / "models" / "best.npz"
     packaged_model = internal / "data" / "profiles" / "tencent_daguandan" / "models" / "best.npz"
-    if model.is_file() and (not packaged_model.is_file() or _sha256(model) != _sha256(packaged_model)):
+    if exclude_legacy_model:
+        if packaged_model.exists():
+            raise RuntimeError("package validation failed; excluded legacy model best.npz is present")
+    elif model.is_file() and (not packaged_model.is_file() or _sha256(model) != _sha256(packaged_model)):
         raise RuntimeError("package validation failed; packaged legacy model differs from the source model")
 
-    expected_bundles = _model_bundle_files(root)
+    expected_bundles = _model_bundle_files(root, catalog_bundles=catalog_bundles)
     actual_bundle_root = internal / "data" / "models"
     # Expected destinations are relative to _internal (they carry the
     # data/models prefix); compare against the same base.
@@ -575,15 +845,15 @@ def _validate_package(root: Path, package: Path | None = None, *, capture_runtim
     # These are deliberate guardrails against accidentally reintroducing the
     # broad PySide6 collection that caused the original 800 MB package.
     forbidden = [
-        internal / "PySide6" / "Qt6WebEngineCore.dll",
-        internal / "PySide6" / "Qt6Quick3D.dll",
-        internal / "PySide6" / "Qt6Designer.dll",
-        internal / "PySide6" / "Qt6Charts.dll",
-        internal / "PySide6" / "Qt6Multimedia.dll",
-        internal / "PySide6" / "Qt6Pdf.dll",
         internal / "PySide6" / "qml" / "QtQuick3D",
         internal / "PySide6" / "qml" / "QtQuick" / "VirtualKeyboard",
         internal / "PySide6" / "qml" / "QtQuick" / "Controls" / "FluentWinUI3",
+        internal / "PySide6" / "opengl32sw.dll",
+        internal / "torch",
+        internal / "PIL",
+        internal / "lxml",
+        internal / "Pythonwin",
+        internal / "win32com",
     ]
     present = [str(path) for path in forbidden if path.exists()]
     if present:
@@ -594,7 +864,9 @@ def _validate_package(root: Path, package: Path | None = None, *, capture_runtim
     elif (internal / "marvel_runtime").exists():
         raise RuntimeError("package validation failed; MARVEL runtime is present in a non-GPU profile")
     if danks_inputs is not None:
-        _validate_danks_package(package, danks_inputs)
+        _validate_danks_package(
+            package, danks_inputs, catalog_bundles=catalog_bundles, root=root,
+        )
     elif (internal / DANKS_RUNTIME_DIR_NAME).exists():
         raise RuntimeError("package validation failed; DanKS runtime is present in a non-danks profile")
 
@@ -622,18 +894,34 @@ def main() -> int:
         "--profile", choices=(PROFILE_DEFAULT, PROFILE_MARVEL_GPU, PROFILE_DANKS_CPU),
         default=PROFILE_DEFAULT,
         help="packaging profile; marvel-gpu adds the explicit local Torch/MARVEL allowlist, "
-             "danks-cpu adds the local CPU Torch allowlist and the DanKS catalog bundle",
+             "danks-cpu adds CPU Torch, the DanKS catalog bundle and window hand review",
     )
     parser.add_argument("--danks-rules-source", type=Path,
                         help="verified GD-RULES source root for danks-cpu builds that include capture")
+    parser.add_argument(
+        "--danks-native-dir", type=Path, default=None,
+        help="optional directory containing manifest-verified B1 DanKS native .pyd binaries "
+             "(auto-detects runtime/local/danks_native when present for danks-cpu)",
+    )
+    parser.add_argument(
+        "--catalog-bundle", action="append", type=Path, default=[],
+        help="explicit verified catalog bundle directory to package instead of sweeping all data/models/",
+    )
+    parser.add_argument(
+        "--exclude-legacy-model", action="store_true",
+        help="omit legacy data/profiles/tencent_daguandan/models/best.npz from the package",
+    )
     args = parser.parse_args()
 
     root = Path(__file__).resolve().parents[1]
+    catalog_bundles = tuple(path.resolve() for path in args.catalog_bundle)
     marvel_inputs = None
     danks_inputs = None
     if args.danks_rules_source is not None and (args.profile != PROFILE_DANKS_CPU
                                                or args.exclude_capture_runtime):
         parser.error("--danks-rules-source is only used by danks-cpu with capture")
+    if args.danks_native_dir is not None and args.profile != PROFILE_DANKS_CPU:
+        parser.error("--danks-native-dir is only used by danks-cpu")
     if args.profile == PROFILE_MARVEL_GPU:
         if not args.exclude_capture_runtime:
             raise SystemExit("marvel-gpu profile requires --exclude-capture-runtime")
@@ -645,7 +933,15 @@ def main() -> int:
         if not args.exclude_capture_runtime and args.danks_rules_source is None:
             parser.error("danks-cpu with capture requires --danks-rules-source")
         try:
-            danks_inputs = _danks_inputs(args.danks_rules_source)
+            danks_inputs = _danks_inputs(
+                args.danks_rules_source, native_dir=args.danks_native_dir, root=root,
+            )
+            if catalog_bundles:
+                for bundle in catalog_bundles:
+                    _validate_danks_bundle(bundle, expected_sha256=None, expected_bytes=None)
+            else:
+                _validate_danks_bundle(root / "data" / "models" / "catalog" / DANKS_BUNDLE_DIR_NAME)
+            hand_review_sources(root)
         except (OSError, RuntimeError, ValueError) as exc:
             raise SystemExit(f"danks-cpu asset validation failed: {exc}") from None
     dist = (args.dist_dir if args.dist_dir is not None else root / "release").resolve()
@@ -660,6 +956,8 @@ def main() -> int:
             root, dist, work,
             custom=args.dist_dir is not None or args.work_dir is not None,
         )
+        if danks_inputs is not None and "rules_source" in danks_inputs:
+            _validate_rules_output(danks_inputs["rules_source"], dist, work, clean=args.clean)
         if args.exclude_capture_runtime:
             _validate_packaging_inputs(root, exclude_capture_runtime=True)
     except RuntimeError as exc:
@@ -670,6 +968,9 @@ def main() -> int:
         "build_identity": identity,
         "profile": args.profile,
         "capture_runtime": "excluded" if args.exclude_capture_runtime else "included",
+        "catalog_bundles": [path.name for path in catalog_bundles],
+        "exclude_legacy_model": bool(args.exclude_legacy_model),
+        "danks_native": str(danks_inputs["native_dir"]) if danks_inputs and "native_dir" in danks_inputs else None,
         "dist": str(dist),
         "work": str(work),
     }, sort_keys=True))
@@ -706,7 +1007,10 @@ def main() -> int:
         command.append(str(root / "Guance.spec"))
 
         build_env = _build_environment(
-            exclude_capture_runtime=args.exclude_capture_runtime
+            exclude_capture_runtime=args.exclude_capture_runtime,
+            profile=args.profile,
+            catalog_bundles=catalog_bundles,
+            exclude_legacy_model=args.exclude_legacy_model,
         )
         build = subprocess.run(command, cwd=root, env=build_env, check=False)
         if build.returncode:
@@ -721,6 +1025,8 @@ def main() -> int:
         _validate_package(
             root, dist / "Guance", capture_runtime=not args.exclude_capture_runtime,
             marvel_inputs=marvel_inputs, danks_inputs=danks_inputs,
+            catalog_bundles=catalog_bundles,
+            exclude_legacy_model=args.exclude_legacy_model,
         )
     except (OSError, RuntimeError) as exc:
         elapsed = time.perf_counter() - started

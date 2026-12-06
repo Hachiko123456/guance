@@ -7,7 +7,7 @@ from typing import Any
 import zlib
 
 from guance.domain.cards import card_parts
-from guance.domain.events import ActionEvent, DealEvent, ProtocolEvent, SettlementEvent, SourceMeta
+from guance.domain.events import ActionEvent, ProtocolEvent, SettlementEvent, SourceMeta
 from . import wire
 
 SOURCE_HOST = "guandangamelog.huanle.qq.com"
@@ -57,13 +57,27 @@ def decode_card_message(body: bytes) -> int:
     return (copy_index << 8) | (suit << 4) | rank
 
 
+def _settlement_ranks(payload: dict[int, list[tuple[int, int | bytes]]]) -> tuple[int, ...]:
+    values = payload.get(3, [])
+    if not values:
+        return ()
+    if len(values) == 1 and values[0][0] == 2:
+        return tuple(wire.packed_field(payload, 3))
+    wire.require(all(wire_type == 0 and isinstance(val, int) for wire_type, val in values),
+                 "invalid replay settlement ranks")
+    return tuple(int(val) for _, val in values)
+
+
 def iter_replay_events(body: bytes, observer_seat: int | None = None) -> Iterator[ProtocolEvent]:
     """Yield normalized replay events from one decoded replay response body."""
+    if observer_seat is not None:
+        wire.require(type(observer_seat) is int and observer_seat in range(4),
+                     "invalid observer seat")
     top = wire.fields(body)
     metadata = wire.fields(wire.one_blob(top, 1))
-    teams = [wire.fields(item) for item in wire.blobs(metadata, 2)]
+    for item in wire.blobs(metadata, 2):
+        wire.fields(item)
     frames = [wire.fields(item) for item in wire.blobs(top, 2)]
-    initial: dict[int, tuple[int, ...]] = {}
     action_index = 0
     for frame_index, frame in enumerate(frames):
         for envelope in wire.blobs(frame, 1):
@@ -74,16 +88,17 @@ def iter_replay_events(body: bytes, observer_seat: int | None = None) -> Iterato
             if variant == 11:
                 for raw_hand in wire.blobs(payload, 1):
                     group = wire.fields(raw_hand)
-                    seat = wire.scalar(group, 1)
-                    cards = tuple(decode_card_message(raw) for raw in wire.blobs(group, 2))
-                    for code in cards:
-                        card_parts(code)
-                    initial[seat] = cards
+                    wire.scalar(group, 1)
+                    for raw in wire.blobs(group, 2):
+                        card_parts(decode_card_message(raw))
                 continue
             if variant in (16, 18):
                 if variant == 18:
-                    yield SettlementEvent(ranks_by_seat=tuple(wire.scalar(payload, n) for n in (3,)),
-                                           meta=SourceMeta(sequence=frame_index))
+                    yield SettlementEvent(
+                        ranks_by_seat=_settlement_ranks(payload),
+                        remaining_hands=(),
+                        meta=SourceMeta(sequence=frame_index),
+                    )
                 continue
             if variant != 17:
                 raise ValueError(f"unsupported replay event variant: {variant}")
@@ -94,14 +109,27 @@ def iter_replay_events(body: bytes, observer_seat: int | None = None) -> Iterato
             if has_play:
                 play = wire.fields(wire.one_blob(payload, 11))
                 cards = tuple(decode_card_message(raw) for raw in wire.blobs(play, 2))
-                yield ActionEvent(player=seat, kind="play", cards=cards,
-                                  combo_type=wire.scalar(play, 1), next_player=next_seat,
-                                  source_index=action_index, trick=wire.scalar(payload, 3),
-                                  meta=SourceMeta(sequence=frame_index))
+                for code in cards:
+                    card_parts(code)
+                yield ActionEvent(
+                    player=seat,
+                    kind="play",
+                    cards=cards,
+                    combo_type=wire.scalar(play, 1),
+                    next_player=next_seat,
+                    action_index=action_index,
+                    expected_trick=wire.scalar(payload, 3),
+                    meta=SourceMeta(sequence=frame_index),
+                )
             else:
-                yield ActionEvent(player=seat, kind="pass", next_player=next_seat,
-                                  source_index=action_index, trick=wire.scalar(payload, 3),
-                                  meta=SourceMeta(sequence=frame_index))
+                yield ActionEvent(
+                    player=seat,
+                    kind="pass",
+                    next_player=next_seat,
+                    action_index=action_index,
+                    expected_trick=wire.scalar(payload, 3),
+                    meta=SourceMeta(sequence=frame_index),
+                )
             action_index += 1
 
 

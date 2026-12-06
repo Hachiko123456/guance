@@ -52,6 +52,11 @@ class FloatingWindow(QQuickWindow):
         super().setHeight(value)
         self._mark_manual_native_resize()
 
+    def showEvent(self, event) -> None:
+        if self.transientParent() is not None:
+            self.setTransientParent(None)
+        super().showEvent(event)
+
     def closeEvent(self, event: QCloseEvent) -> None:
         self.closeRequested.emit()
         event.ignore()

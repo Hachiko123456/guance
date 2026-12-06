@@ -20,21 +20,24 @@ def pressure(ctx: RetrievalContext, kind: str, tau: float = 1.5) -> float:
 
     High when an opponent's remaining card count is close to this kind's size,
     the opponent acts soon, and the game is in a race-like state.
+    ``ctx.public_counts`` follows the repository-wide relative seat convention
+    ``(me, next_opponent, partner, prev_opponent)``.
     """
 
     target_size = action_type_size(kind)
     if target_size <= 0:
         return 0.0
     best = 0.0
-    for seat, left in enumerate(ctx.public_counts):
-        if seat == ctx.my_seat or not _is_opponent(ctx, seat) or left <= 0:
+    for rel_seat, pos_factor in ((1, 1.0), (3, 0.7)):
+        left = ctx.public_counts[rel_seat]
+        if left <= 0:
             continue
         count_match = math.exp(-abs(left - target_size) / tau)
         threat = min(1.0, 10.0 / max(1.0, float(left)))
-        best = max(best, count_match * _position_factor(ctx, seat) * threat)
+        best = max(best, count_match * pos_factor * threat)
     return max(0.0, min(1.0, best))
 
 
-# Vendored for Guance danks_v3 from DanKS-Train versions/v3/DanKS/retrieval/pressure.py
-# reference commit c618f537c7a83c77b76c3082985e42efff67ec02; original sha256 06ced6d738bd2271512b979b735cfb939aac75e08f13bbbcf4145ca4b04b5f81;
+# Vendored for Guance danks_v3 from DanKS versions/v3/DanKS/retrieval/pressure.py
+# NewRet-v2 source commit 61256febbabe08d107c2e32305e732ea02553a57 (working tree); original sha256 4684180f8b36131b57127a485bb517f8025fe06526df65011fea6d2c996eeab2;
 # only absolute import roots were rewritten (DanKS./guandan. -> vendored package roots).

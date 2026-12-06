@@ -1,16 +1,16 @@
-# 发布说明（当前为离线评估交付，不是发布）
+# 发布说明（当前为本机评估与受控交付，不是商业发行）
 
-## 交付内容
+## 交付内容与包身份区分
 
-发布单元始终是完整的 `Guance/` onedir 目录，不是单独 `Guance.exe`。
-当前存在四类必须分开描述的交付：
+主程序交付单元始终是完整的 `Guance/` onedir 目录，不是单独的 `Guance.exe`。当前必须严格分开描述以下五类交付形态：
 
-| 交付 | 内容 | 状态 |
+| 交付形态 | 核心组件边界 | 当前状态 |
 |---|---|---|
-| 当前源码 + 隔离 CUDA 环境 | `src/` + `build/gpu-env-20261020`（官方 `torch 2.13.0+cu126`） | SOURCE_GPU_OFFLINE_READY |
-| 旧 fresh no-capture onedir（2026-10-20 前一轮） | 当时源码构建，无 Torch/MARVEL/capture | FROZEN_OFFLINE_EVALUATION_READY（已被本轮 GPU 包取代） |
-| 本轮本机自包含 MARVEL GPU onedir（2026-10-20） | 最终本地 commit 构建；包含 Torch/CUDA、冻结 source/native、iter2000 checkpoint、descriptor；capture=false | 实现完成，待独立核验；仅本机 local evaluation |
-| 实时采集包 / 跨机 frozen GPU 发行包 | 未开发 | NOT_IMPLEMENTED / NOT_AUTHORIZED |
+| 当前源码工作区（`python -m guance`） | 包含截至 2026-12 的协议向前兼容、四页战术 HUD、SQLite `guance.db` v2、整窗视觉与受控评测自动出牌/开局 `2×` 加倍代码 | 源码全层回归通过（最新改动尚未重打覆盖 `release/Guance`） |
+| `danks-cpu` 实桌便携包（`--profile danks-cpu`） | 包含 CPython 3.12、Qt/QML、已核验 DanKS CPU 模型包、4 个哈希锁定牌规文件、视觉模板与（就绪时的）采集 helper | 包内回归与离线案例复算已验收；仅限本机受控评测 |
+| 本机自包含 MARVEL GPU 包（`--profile marvel-gpu`） | 包含 `torch 2.13.0+cu126`、CUDA DLL、冻结 MARVEL source/native、iter2000 checkpoint 与 descriptor；`capture=false` | 仅限本机离线评估；跨机/不同驱动未验证 |
+| `no-capture` 离线评估包（`--exclude-capture-runtime`） | 仅含 FableDan（NumPy）与 Qt/QML，不含 Torch、MARVEL、DanKS 或 `mitmdump` | 无网络离线评估与包级 smoke 基线 |
+| 独立 `掼策手牌核对.exe`（`HandReview.spec`） | 单文件窗口/图片手牌核对工具，不含网络采集、代理修改或模型推理子进程 | 离线与单文件实窗验收已通过 |
 
 目录结构（本轮 GPU 包）：
 
@@ -63,8 +63,7 @@ Torch、MARVEL runtime/source 或 checkpoint。本轮 GPU 包包含 `marvel_runt
 - Windows 10/11 x64；CPython 3.12 闭包；不需要单独安装 Python 或 NumPy。
 - 评估包不提供真实采集；capture 状态为 unavailable，不会发现或启动系统 mitmproxy。
 - MARVEL 需要外部 runtime/checkpoint 与 Torch；评估包内明确 unavailable/fail-closed。
-- `%LOCALAPPDATA%\Guance`（或 `GUANCE_DATA_DIR`）中的用户配置、日志、导出、证书和
-  代理状态不随发布目录迁移；每台机器、每个用户都需要重新确认证书和代理授权。
+- `local_data/`（位于 `Guance.exe` 同级目录或源码根目录，可通过 `GUANCE_DATA_DIR` 覆盖）中的用户偏好、`guance.db` 战绩库、日志、导出、证书和代理租约不随发布目录分发；每台机器、每个用户都需要重新确认证书和代理授权，且每次启动时自动续局与受控自动出牌均强制默认关闭。
 - 自动化 smoke 不能替代 DPI、多屏、杀毒软件、防火墙、direct/upstream 和真实连接
   实机验证；本轮也未证明跨机可移植性。
 

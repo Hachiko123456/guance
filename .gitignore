@@ -34,6 +34,7 @@ env/
 *.msi
 
 # Local logs, recordings, proxy leases and preferences
+/local_data/
 /logs/*
 !/logs/.gitkeep
 /debug/captures/
@@ -68,25 +69,18 @@ active_model.json
 *.safetensors
 !data/profiles/*/models/README.md
 
-# IDE state, local assistant records and legacy scratch checkout
+# IDE state and local assistant records
 .idea/
 .vscode/
-/.workbuddy/
 /.codex/
-/.claude/
-/.opencode/
-/CLAUDE.md
-/opencode.json
 /docs/agent/
-/pythonProject/
 
-# Local prototypes, implementation notes and shell output
+# Local prototypes and implementation notes
 /prototypes/auto-training-data/
 /docs/acceptance/TOP10_SELECTOR_V3_EXECUTION_PLAN.md
 /docs/acceptance/TOP10_SELECTOR_V3_INTEGRATION_ASSESSMENT.md
 /docs/acceptance/TOP10_SELECTOR_V3_PHASE1_SPEC.md
 /docs/acceptance/TOP10_SELECTOR_V3_PROMPTS.md
-/=810
 
 # OS metadata
 .DS_Store

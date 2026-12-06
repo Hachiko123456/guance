@@ -19,6 +19,18 @@ dev = [
   "pytest==9.1.1",
 ]
 
+vision = ["opencv-python==4.13.0.92"]
+
+[project.gui-scripts]
+guance-hand-review = "guance.hand_preview:main"
+
+[tool.setuptools.package-data]
+"guance.infrastructure.vision" = [
+  "hand_glyphs.json",
+  "rematch_templates.json",
+  "play_button_templates.json",
+]
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

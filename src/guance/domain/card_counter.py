@@ -1,9 +1,9 @@
-"""Public-play rank counts; never consumes opponent private hands.
+"""Outside-hand rank counts; never consumes opponent private hands.
 
 The two copies of the same suit/rank are distinct physical cards. All counting
 uses physical-code sets so duplicate observations do not decrement a rank more
-than once. The public remaining value is total physical cards minus confirmed
-public plays; an unplayed own hand is deliberately not subtracted.
+than once. The remaining/unseen value counts physical cards outside the player's
+own hand that have not yet been publicly played (full deck minus own | played).
 """
 from __future__ import annotations
 
@@ -20,8 +20,7 @@ class CardCounterRow(TypedDict):
     played: int
     in_hand: int
     remaining: int
-    # Compatibility alias retained for existing consumers. It means remaining
-    # after public plays, not a hidden-opponent count.
+    # Cards outside the player's own hand that have not been publicly played.
     unseen: int
     is_level: bool
 
@@ -46,26 +45,25 @@ def count_visible_cards(
     """Return 15 independent rows in physical rank order (A=1, jokers=14/15).
 
     Only the current own hand and confirmed public plays are accepted. The
-    remaining value is full-deck rank count minus the deduplicated public plays;
-    the own hand is reported separately and does not reduce remaining. Level
-    changes only the highlight; wild-card claims never change a physical card's
-    rank. Callers receive fresh rows and cannot mutate cached state.
+    remaining/unseen value is full-deck rank count minus the deduplicated union
+    of own hand and confirmed public plays (cards still held by the other three
+    seats). Level changes only the highlight; wild-card claims never change a
+    physical card's rank. Callers receive fresh rows and cannot mutate cached state.
     """
     own = _physical_cards(hand)
     played = _physical_cards(played_public)
+    seen = own | played
     own_counts = Counter(card_parts(code)[1] for code in own)
     played_counts = Counter(card_parts(code)[1] for code in played)
+    seen_counts = Counter(card_parts(code)[1] for code in seen)
     return [
-        # The public-play counter intentionally does not subtract the
-        # observer's unplayed hand. It answers only how many physical cards
-        # of this rank have not been publicly played yet.
         CardCounterRow(
             rank=rank,
             total=_TOTAL_BY_RANK[rank],
             played=played_counts[rank],
             in_hand=own_counts[rank],
-            remaining=max(0, _TOTAL_BY_RANK[rank] - played_counts[rank]),
-            unseen=max(0, _TOTAL_BY_RANK[rank] - played_counts[rank]),
+            remaining=max(0, _TOTAL_BY_RANK[rank] - seen_counts[rank]),
+            unseen=max(0, _TOTAL_BY_RANK[rank] - seen_counts[rank]),
             is_level=(rank == level and 1 <= rank <= 13),
         )
         for rank in range(1, 16)

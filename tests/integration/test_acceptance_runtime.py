@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 import zipfile
@@ -174,6 +175,59 @@ def test_core_002_stale_advice_is_rejected() -> None:
                      "status": "ready", "candidates": [{"kind": "single", "cards": [0x12]}]})
     assert vm.adviceVisible is False
     assert vm.adviceCandidates == []
+
+
+def test_main_controller_binds_danks_to_its_accepted_public_view(tmp_path: Path) -> None:
+    from guance.contracts import (AdviceCandidate, CanonicalAdviceResult, CanonicalPublicGameView,
+                                  CurrentWinningDeclarationFact, DeclaredFacts,
+                                  PublicRecommendationRequestV2, RequestIdentity)
+
+    controller, vm, _, _ = build_controller(tmp_path)
+    view = CanonicalPublicGameView("local", "game", 7, 0, 0, 0, 2, 5, 0,
+                                   (0x35, 0x135, 0x4B), (3, 20, 21, 22), free_lead=True)
+    candidate = AdviceCandidate((0x4B,), "single", "单张", score=1.0, rank=1, score_kind="test")
+    result = CanonicalAdviceResult(*view.key, "bound-request", provider="danks_v3", model_version="v",
+                                   score_kind="test", candidates=(candidate,))
+    facts = DeclaredFacts("Guandan.DeclaredFacts.v2", CurrentWinningDeclarationFact("absent"),
+                          history_origin="synthetic_normal_entry", transport_contiguous="known",
+                          public_history_complete="known", history_complete_value=True, transport_value=True)
+    request = PublicRecommendationRequestV2(RequestIdentity("", *view.key), view, facts)
+    try:
+        vm.apply_status({"running": True, "phase": "ready"})
+        vm.apply_observation(view.to_dict())
+        controller._active_advice_key = view.key
+        controller._on_advice(result, source_request=request)
+        assert vm.adviceVisible and vm.hand_turn() == view.key
+        assert vm.hand_source() == {"view": view.to_dict(), "declared_facts": facts.to_dict(),
+                                    "result": result.to_dict()}
+        assert vm.matches_hand_view(view)
+
+        other_turn = {**view.to_dict(), "state_version": 8, "current_seat": 3}
+        vm.apply_table_state(other_turn)
+        assert vm.hand_turn() is None and not vm.matches_hand_view(view)
+        vm.apply_observation(other_turn)
+        controller._on_advice(result, source_request=request)
+        assert vm.hand_source() is None and not vm.adviceVisible
+        vm.apply_observation({**view.to_dict(), "state_version": 9})
+        controller._on_advice(result, source_request=request)
+        assert vm.hand_source() is None
+    finally:
+        controller.close()
+
+
+def test_desktop_relaunch_allocates_distinct_case_identity(tmp_path: Path) -> None:
+    from guance.bootstrap import create_live_controller
+
+    paths = controller_paths(tmp_path)
+    sessions = []
+    for _ in range(2):
+        controller = create_live_controller(GuanceViewModel(), paths)
+        try:
+            sessions.append(controller.session.session_id)
+        finally:
+            controller.close()
+    assert sessions[0] != sessions[1]
+    assert all(s.startswith("desktop-") for s in sessions)
 
 
 def test_controller_ui_signal_consumers_and_operations(tmp_path: Path) -> None:
@@ -371,6 +425,50 @@ def test_application_paths_keep_capture_ca_and_runtime_confdir_aligned(tmp_path:
     monkeypatch.setenv("GUANCE_DATA_DIR", str(tmp_path / "Guance"))
     paths = app_paths()
     assert paths["cert_dir"] == paths["config_dir"] / "mitmproxy"
+
+
+def test_application_paths_default_to_project_local_data_and_redirect_qt_cache(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    import sys as _sys
+    from guance.config import configure_qt_cache_env, ensure_app_paths, project_root
+
+    # 1. Unfrozen source default: anchored at project_root() / "local_data", never AppData.
+    monkeypatch.delenv("GUANCE_DATA_DIR", raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "should_not_be_used"))
+    paths = app_paths()
+    expected_local = project_root() / "local_data"
+    assert paths["data_dir"] == expected_local
+    for key in (
+        "config_dir", "logs_dir", "cert_dir", "exports_dir",
+        "models_dir", "catalog_dir", "active_model_file", "qt_cache_dir",
+    ):
+        assert paths[key].is_relative_to(expected_local)
+
+    # 2. Frozen EXE default: EXE parent / "local_data" (not inside _internal/_MEIPASS).
+    fake_release = tmp_path / "release" / "Guance"
+    fake_internal = fake_release / "_internal"
+    monkeypatch.setattr(_sys, "frozen", True, raising=False)
+    monkeypatch.setattr(_sys, "_MEIPASS", str(fake_internal), raising=False)
+    monkeypatch.setattr(_sys, "executable", str(fake_release / "Guance.exe"))
+    frozen_paths = app_paths()
+    assert frozen_paths["data_dir"] == fake_release / "local_data"
+    assert frozen_paths["root_dir"] == fake_internal
+    assert frozen_paths["runtime_dir"] == fake_internal / "runtime"
+
+    # 3. GUANCE_DATA_DIR override wins and configure_qt_cache_env redirects Qt cache cleanly.
+    isolated = tmp_path / "isolated_run"
+    monkeypatch.setenv("GUANCE_DATA_DIR", str(isolated))
+    monkeypatch.delenv("QML_DISK_CACHE_PATH", raising=False)
+    monkeypatch.delenv("QSG_RHI_DISABLE_DISK_CACHE", raising=False)
+    iso_paths = app_paths()
+    assert iso_paths["data_dir"] == isolated
+    ensure_app_paths(iso_paths)
+    qml_cache = configure_qt_cache_env(iso_paths)
+    assert qml_cache == isolated / "qt_cache" / "qmlcache"
+    assert qml_cache.is_dir()
+    assert os.environ["QML_DISK_CACHE_PATH"] == str(qml_cache)
+    assert os.environ["QSG_RHI_DISABLE_DISK_CACHE"] == "1"
 
 
 

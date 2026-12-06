@@ -1,0 +1,172 @@
+{
+  "seed": 20261120,
+  "level": "2",
+  "source_baseline": "baseline_opening_seed_20261120.json",
+  "checkpoint_sha256": "91356edfd46ccfd54d03d5ce8bf181d3b31326d5650897a5a3d0c29e1bcedb08",
+  "model_type": "top10_selector_v12_calibrated_tactics1",
+  "feature_version": "top10_selector_v12_calibrated_tactics1",
+  "retrieval_contract": "danks_v3_newret_v2",
+  "retrieval_source_commit": "61256febbabe08d107c2e32305e732ea02553a57",
+  "verified_backends": [
+    "danks.v3.cpu.native",
+    "danks.v3.cpu.python"
+  ],
+  "torch_threads": 1,
+  "top10": [
+    {
+      "kind": "TriplePlus",
+      "rank": "A",
+      "cards": [
+        "C4",
+        "DA",
+        "DA",
+        "H4",
+        "HA"
+      ],
+      "retrieval_score": 1205.3604166753234
+    },
+    {
+      "kind": "StraightPair",
+      "rank": "5",
+      "cards": [
+        "C3",
+        "C4",
+        "D5",
+        "H2",
+        "H4",
+        "S3"
+      ],
+      "retrieval_score": 956.7145048005025
+    },
+    {
+      "kind": "Pair",
+      "rank": "6",
+      "cards": [
+        "H6",
+        "S6"
+      ],
+      "retrieval_score": 671.7479674827476
+    },
+    {
+      "kind": "Single",
+      "rank": "BJ",
+      "cards": [
+        "BJ"
+      ],
+      "retrieval_score": 434.9001758989809
+    },
+    {
+      "kind": "TriplePlus",
+      "rank": "7",
+      "cards": [
+        "H7",
+        "S7",
+        "S7",
+        "S8",
+        "S8"
+      ],
+      "retrieval_score": 960.4897889686887
+    },
+    {
+      "kind": "TriplePlus",
+      "rank": "7",
+      "cards": [
+        "C4",
+        "H4",
+        "H7",
+        "S7",
+        "S7"
+      ],
+      "retrieval_score": 935.3381847943493
+    },
+    {
+      "kind": "StraightPair",
+      "rank": "6",
+      "cards": [
+        "C4",
+        "D5",
+        "H2",
+        "H4",
+        "H6",
+        "S6"
+      ],
+      "retrieval_score": 930.7945048005024
+    },
+    {
+      "kind": "StraightPair",
+      "rank": "8",
+      "cards": [
+        "H6",
+        "S6",
+        "S7",
+        "S7",
+        "S8",
+        "S8"
+      ],
+      "retrieval_score": 783.671481485974
+    },
+    {
+      "kind": "Pair",
+      "rank": "8",
+      "cards": [
+        "S8",
+        "S8"
+      ],
+      "retrieval_score": 757.318166273871
+    },
+    {
+      "kind": "Pair",
+      "rank": "3",
+      "cards": [
+        "C3",
+        "S3"
+      ],
+      "retrieval_score": 734.5820816177865
+    }
+  ],
+  "selected_first_recommendation": [
+    "TriplePlus",
+    "7",
+    [
+      "H7",
+      "S7",
+      "S7",
+      "S8",
+      "S8"
+    ]
+  ],
+  "feature_shapes": [
+    [
+      444
+    ],
+    [
+      10,
+      121
+    ],
+    [
+      10
+    ],
+    [
+      15,
+      61
+    ]
+  ],
+  "feature_sha256": [
+    "6106a98a76a7a14da49d77b198d841436de819b63b30bc75a196296c8a08c3db",
+    "5a9811e60078e4a833700c82e83836ff8d811b9935195fcb4bb336f5226de5f7",
+    "00e1a993efd5074e1fc9c7ff6fc46a151ee4ed93935d05ee2ab229ded34975c1",
+    "9b66fdb44a719a74a67b58675b1d5e1ff125158d40f94275a8fab753cd38154f"
+  ],
+  "logits": [
+    -285.916015625,
+    -190.3036346435547,
+    -187.5154571533203,
+    -283.15582275390625,
+    -186.86460876464844,
+    -252.6064910888672,
+    -200.47840881347656,
+    -224.39532470703125,
+    -243.14512634277344,
+    -221.02093505859375
+  ]
+}

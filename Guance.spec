@@ -14,6 +14,7 @@ from pathlib import Path, PurePosixPath
 from hashlib import sha256
 import json
 import os
+import sys
 
 import PySide6
 from PyInstaller.building.build_main import Analysis, COLLECT, EXE, PYZ
@@ -21,8 +22,17 @@ from PyInstaller.building.datastruct import TOC
 
 
 ROOT = Path(SPECPATH).resolve()
+sys.path.insert(0, str(ROOT))
+from scripts.build_release import (
+    BUILD_PROFILE_ENV, CATALOG_BUNDLES_ENV, DANKS_VENDOR_MANIFEST, EXCLUDE_LEGACY_MODEL_ENV,
+    HAND_REVIEW_GLYPHS, HAND_REVIEW_PLUGIN, HAND_REVIEW_QT_DLLS,
+    PLAY_BUTTON_TEMPLATES, REMATCH_TEMPLATES,
+    PROFILE_DANKS_CPU, PROFILE_DEFAULT, allowed_qt_or_media_file, hand_review_sources,
+)
+
 PYSIDE6_ROOT = Path(PySide6.__file__).resolve().parent
 QML_ROOT = PYSIDE6_ROOT / "qml"
+HAND_REVIEW = os.environ.get(BUILD_PROFILE_ENV, PROFILE_DEFAULT) == PROFILE_DANKS_CPU
 
 
 def _qml_data(source: Path, *, recursive: bool) -> list[tuple[str, str]]:
@@ -34,6 +44,8 @@ def _qml_data(source: Path, *, recursive: bool) -> list[tuple[str, str]]:
     files = source.rglob("*") if recursive else source.glob("*")
     entries: list[tuple[str, str]] = []
     for file in sorted(path for path in files if path.is_file()):
+        if file.suffix.lower() in {".qmltypes", ".metainfo"}:
+            continue
         relative = file.relative_to(QML_ROOT)
         destination = Path("PySide6") / "qml" / relative.parent
         entries.append((str(file), destination.as_posix()))
@@ -58,8 +70,15 @@ APP_QML = ROOT / "src" / "guance" / "presentation" / "qml"
 MITMPROXY_RUNTIME = ROOT / "runtime" / "mitmproxy"
 MODEL = ROOT / "data" / "profiles" / "tencent_daguandan" / "models" / "best.npz"
 MODEL_BUNDLE_ROOT = ROOT / "data" / "models"
+VENDOR_MANIFEST = ROOT / "src" / DANKS_VENDOR_MANIFEST
 RUNTIME_HOOK = ROOT / "scripts" / "qt_runtime_hook.py"
 EXCLUDE_CAPTURE_RUNTIME = os.environ.get("GUANCE_EXPERIMENTAL_PACKAGE_NO_CAPTURE_RUNTIME") == "1"
+EXCLUDE_LEGACY_MODEL = os.environ.get(EXCLUDE_LEGACY_MODEL_ENV) == "1"
+SELECTED_CATALOG_BUNDLES = tuple(
+    Path(item).resolve()
+    for item in os.environ.get(CATALOG_BUNDLES_ENV, "").split(os.pathsep)
+    if item.strip()
+)
 
 required_inputs = [APP_ICON, APP_QML, RUNTIME_HOOK]
 if not EXCLUDE_CAPTURE_RUNTIME:
@@ -98,16 +117,63 @@ TARGET_HIDDEN_IMPORTS = [
     # `pstats`, `colorsys`) and would otherwise be absent from the frozen
     # archive, turning a valid GPU load into MODEL_UNAVAILABLE.  Including them
     # is inert for profiles that never import Torch.
+    "bz2",
     "cProfile",
+    "cmath",
     "colorsys",
+    "csv",
     "ctypes.util",
+    "difflib",
+    "dis",
+    "gzip",
     "heapq",
+    "lzma",
+    "numbers",
     "pickletools",
+    "pkgutil",
+    "pprint",
     "profile",
     "pstats",
+    "runpy",
+    "sysconfig",
+    "tarfile",
     "timeit",
+    "token",
+    "tokenize",
     "unittest.mock",
+    "uuid",
+    "sqlite3",
+    "_sqlite3",
+    "guance.domain.win_stats",
+    "guance.infrastructure.win_stats_store",
+    "guance.infrastructure.storage",
+    "guance.infrastructure.storage.db",
+    "guance.infrastructure.storage.win_stats_repository",
 ]
+hand_review_datas = []
+hand_review_binaries = []
+hand_review_excludes = []
+hand_review_upx_excludes = []
+if HAND_REVIEW:
+    sources = hand_review_sources(ROOT)
+    for asset in (HAND_REVIEW_GLYPHS, REMATCH_TEMPLATES, PLAY_BUTTON_TEMPLATES):
+        hand_review_datas.append((str(sources[asset]), str(PurePosixPath(asset).parent)))
+    for relative in (HAND_REVIEW_PLUGIN, *(f"PySide6/{name}" for name in HAND_REVIEW_QT_DLLS)):
+        hand_review_binaries.append((str(sources[relative]), str(PurePosixPath(relative).parent)))
+    # Release validation compares these native files with the installed wheels.
+    hand_review_upx_excludes = [
+        path.name for path in sources.values() if path.suffix in {".dll", ".pyd"}
+    ]
+    TARGET_HIDDEN_IMPORTS.extend((
+        "guance.presentation.live_hand", "guance.infrastructure.vision.hand",
+        "guance.infrastructure.vision.window", "PySide6.QtMultimedia", "cv2", "win32gui", "pywintypes",
+        "guance.infrastructure.vision.rematch", "guance.infrastructure.windows.rematch_input",
+        "guance.infrastructure.vision.play_buttons", "guance.infrastructure.windows.mouse_input",
+        "guance.application.autoplay", "guance.presentation.autoplay_session",
+        "win32api", "win32con", "win32event", "win32file", "win32job", "win32process", "win32service",
+    ))
+else:
+    hand_review_excludes = ["PySide6.QtMultimedia", "cv2"]
 
 # QML imports used by the application:
 #   QtQuick, QtQuick.Controls, QtQuick.Controls.Basic,
@@ -189,56 +255,9 @@ def _is_uncontrolled_icu(entry: tuple[str, str, str]) -> bool:
         return True
 
 
-ALLOWED_QT_ROOT_DLLS = {
-    "Qt6Core.dll",
-    "Qt6Gui.dll",
-    "Qt6LabsPlatform.dll",
-    "Qt6Network.dll",
-    "Qt6OpenGL.dll",
-    "Qt6Qml.dll",
-    "Qt6QmlMeta.dll",
-    "Qt6QmlModels.dll",
-    "Qt6QmlWorkerScript.dll",
-    "Qt6Quick.dll",
-    "Qt6QuickControls2.dll",
-    "Qt6QuickControls2Basic.dll",
-    "Qt6QuickControls2BasicStyleImpl.dll",
-    "Qt6QuickControls2Impl.dll",
-    "Qt6QmlWorkerScript.dll",
-    "Qt6QuickLayouts.dll",
-    "Qt6QuickTemplates2.dll",
-    "Qt6Widgets.dll",
-}
-
-
-def _is_unwanted_qt_root_dll(entry: tuple[str, str, str]) -> bool:
+def _allowed_qt_or_media_entry(entry: tuple[str, str, str]) -> bool:
     destination = PurePosixPath(str(entry[0]).replace("\\", "/"))
-    return (
-        destination.parts[:1] == ("PySide6",)
-        and len(destination.parts) == 2
-        and destination.name.startswith("Qt6")
-        and destination.name.endswith(".dll")
-        and destination.name not in ALLOWED_QT_ROOT_DLLS
-    )
-
-
-ALLOWED_QT_PLUGINS = {
-    "PySide6/plugins/platforms/qwindows.dll",
-    "PySide6/plugins/platforms/qoffscreen.dll",
-    "PySide6/plugins/styles/qmodernwindowsstyle.dll",
-    "PySide6/plugins/imageformats/qgif.dll",
-    "PySide6/plugins/imageformats/qico.dll",
-    "PySide6/plugins/imageformats/qjpeg.dll",
-    "PySide6/plugins/networkinformation/qnetworklistmanager.dll",
-    "PySide6/plugins/tls/qcertonlybackend.dll",
-    "PySide6/plugins/tls/qschannelbackend.dll",
-}
-
-
-def _is_unwanted_qt_plugin(entry: tuple[str, str, str]) -> bool:
-    destination = PurePosixPath(str(entry[0]).replace("\\", "/"))
-    return (destination.parts[:2] == ("PySide6", "plugins")
-            and destination.as_posix() not in ALLOWED_QT_PLUGINS)
+    return allowed_qt_or_media_file(destination, hand_review=HAND_REVIEW)
 
 
 # Provider families the default package may ship.  The legacy top-level
@@ -315,6 +334,19 @@ def _validated_bundle_entries(bundle_root: Path) -> list[tuple[Path, Path]]:
 
 def _model_bundle_datas() -> list[tuple[str, str]]:
     """Collect only declared, strictly validated bundle files; never copy a model tree."""
+    if SELECTED_CATALOG_BUNDLES:
+        entries: list[tuple[str, str]] = []
+        seen_names: set[str] = set()
+        for bundle_root in SELECTED_CATALOG_BUNDLES:
+            if not bundle_root.is_dir():
+                raise SystemExit(f"selected catalog bundle directory is missing: {bundle_root}")
+            if bundle_root.name in seen_names:
+                raise SystemExit(f"duplicate selected catalog bundle name: {bundle_root.name}")
+            seen_names.add(bundle_root.name)
+            for source, relative in _validated_bundle_entries(bundle_root):
+                destination = Path("data/models/catalog") / bundle_root.name / relative.parent
+                entries.append((str(source), destination.as_posix()))
+        return entries
     if not MODEL_BUNDLE_ROOT.is_dir():
         return []
     entries: list[tuple[str, str]] = []
@@ -348,11 +380,13 @@ MODEL_BUNDLE_DATAS = _model_bundle_datas()
 datas = [
     (str(APP_ICON), "."),
     (str(APP_QML), "guance/presentation/qml"),
-    *([(str(MODEL), "data/profiles/tencent_daguandan/models")] if MODEL.is_file() else []),
+    *([(str(VENDOR_MANIFEST), "guance/infrastructure/model/danks_v3/vendor")] if VENDOR_MANIFEST.is_file() else []),
+    *([(str(MODEL), "data/profiles/tencent_daguandan/models")] if MODEL.is_file() and not EXCLUDE_LEGACY_MODEL else []),
     *MODEL_BUNDLE_DATAS,
     *target_qml_datas,
+    *hand_review_datas,
 ]
-binaries = target_qt_binaries
+binaries = [*target_qt_binaries, *hand_review_binaries]
 
 a = Analysis(
     [str(ROOT / "src" / "guance" / "__main__.py")],
@@ -364,6 +398,53 @@ a = Analysis(
     hooksconfig={},
     runtime_hooks=[str(RUNTIME_HOOK)],
     excludes=[
+        # Torch/sympy/mpmath/torchgen are never bundled into top-level _internal
+        # or PYZ.pyz; profiles that need Torch vendor an explicit runtime tree
+        # under _internal/danks_runtime or _internal/marvel_runtime and append it
+        # in qt_runtime_hook.py. Excluding them here prevents ~430 MB of
+        # duplicate Torch + dev-dependency bloat in Guance.exe/_internal.
+        "torch",
+        "torchgen",
+        "sympy",
+        "mpmath",
+        "functorch",
+        "PIL",
+        "Pillow",
+        "lxml",
+        "bs4",
+        "yaml",
+        "google",
+        "protobuf",
+        "pytest",
+        "_pytest",
+        "pygments",
+        "networkx",
+        "setuptools",
+        "pkg_resources",
+        "jinja2",
+        "markupsafe",
+        "requests",
+        "urllib3",
+        "fsspec",
+        "filelock",
+        "tqdm",
+        "matplotlib",
+        "scipy",
+        "pandas",
+        "IPython",
+        "mitmproxy",
+        "tkinter",
+        "_tkinter",
+        "tcl",
+        "tk",
+        "Pythonwin",
+        "win32ui",
+        "win32com",
+        "pythoncom",
+        "distutils",
+        "_distutils_hack",
+        "lib2to3",
+        "pydoc_data",
         # The CA store is not part of any packaged model flow (torch/sympy do
         # not import it at runtime; the capture runtime is excluded here).
         # The package acceptance exercises the full model chain, which proves
@@ -383,7 +464,7 @@ a = Analysis(
         "PySide6.QtGraphsWidgets",
         "PySide6.QtHelp",
         "PySide6.QtLocation",
-        "PySide6.QtMultimedia",
+        *hand_review_excludes,
         "PySide6.QtMultimediaWidgets",
         "PySide6.QtOpenGLWidgets",
         "PySide6.QtPdf",
@@ -420,13 +501,16 @@ a = Analysis(
 # hook-PySide6.QtQml.py intentionally collects every QML module installed in
 # the wheel. Keep the hook's useful Qt dependency processing, but discard
 # that broad QML payload before adding the validated subset above.
-a.datas = TOC(entry for entry in a.datas if not _is_qml_entry(entry))
+a.datas = TOC(
+    entry for entry in a.datas if not _is_qml_entry(entry) and _allowed_qt_or_media_entry(entry)
+)
 a.binaries = TOC(
     entry
     for entry in a.binaries
-    if (not _is_qml_entry(entry) and not _is_unwanted_qt_root_dll(entry)
+    if (
+        not _is_qml_entry(entry) and _allowed_qt_or_media_entry(entry)
         and not _is_controlled_crt(entry) and not _is_uncontrolled_icu(entry)
-        and not _is_unwanted_qt_plugin(entry))
+    )
 )
 for source in CONTROLLED_CRT_SOURCES:
     a.binaries.append((source.name, str(source), "BINARY"))
@@ -467,6 +551,6 @@ coll = COLLECT(
     a.datas,
     strip=False,
     upx=True,
-    upx_exclude=[],
+    upx_exclude=hand_review_upx_excludes,
     name="Guance",
 )

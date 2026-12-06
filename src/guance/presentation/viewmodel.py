@@ -14,6 +14,20 @@ from PySide6.QtCore import QObject, QPoint, QRect, Property, QThread, Qt, QUrl, 
 from PySide6.QtGui import QGuiApplication, QWindow
 
 from .formatting import display_card, hand_display_order, kind_name, public_play_display_order, safe_text, seat_name
+from .presenters import (
+    DEVICE_REASON_LABELS,
+    build_card_counter,
+    build_hand_history,
+    build_lead_action_summary,
+    build_table_rows,
+    device_summary,
+    display_claims,
+    display_rank,
+    format_advice_candidates,
+    localize_certificate_summary,
+    localize_error,
+    project_model_metadata,
+)
 
 _PHASES = {
     "idle": ("尚未启动", "点击“开始使用”后，掼策才会等待大掼蛋连接。", "neutral"),
@@ -27,6 +41,7 @@ _PHASES = {
     "thinking": ("正在计算", "正在根据当前公开局面计算推荐。", "info"),
     "stopping": ("正在停止", "正在恢复之前的网络设置。", "info"),
     "stopped": ("助手已停止", "可再次启动，等待新的对局。", "neutral"),
+    "game_paused": ("本局同步异常", "本局同步异常，已跳过本局，等待下一局发牌自动恢复。", "warning"),
     "error": ("需要处理", "请查看诊断中的具体原因，修复后再试。", "danger"),
     "ended": ("本局已结束", "等待下一局，旧推荐已清除。", "neutral"),
     "settled": ("本局已结算", "等待下一局，旧推荐已清除。", "neutral"),
@@ -38,42 +53,74 @@ class GuanceViewModel(QObject):
 
     startRequested = Signal()
     stopRequested = Signal()
+    stopNowRequested = Signal()
     authorizeRequested = Signal(bool)
     repairRequested = Signal()
     removeCertificateRequested = Signal(bool)
     modelImportRequested = Signal(str)
     catalogModelRequested = Signal(str)
     catalogRefreshRequested = Signal()
+    openCatalogDirectoryRequested = Signal()
     exportDiagnosticsRequested = Signal()
+    markHandCaseRequested = Signal()
+    handCaseMarked = Signal(str)
+    exportHandCaseRequested = Signal(str)
+    refreshHandCasesRequested = Signal()
+    describeHandCaseRequested = Signal(str)
+    importHandCaseRequested = Signal(str)
+    recomputeHandCasesRequested = Signal()
+    cancelHandBatchRequested = Signal()
+    handCaseSelectionChanged = Signal()
+    handCaseSummaryChanged = Signal()
+    handCasesChanged = Signal()
+    handCaseListLoaded = Signal()
+    handBatchChanged = Signal()
+    handReviewEvent = Signal(object)
+    handCaseStateChanged = Signal()
+    liveHandChanged = Signal()
+    rematchChanged = Signal()
+    autoplayChanged = Signal()
     openDiagnosticsDirectoryRequested = Signal()
     openCaptureDirectoryRequested = Signal()
+    openAutoplayIncidentsRequested = Signal()
     demoRequested = Signal()
     debugCaptureRequested = Signal(bool)
     debugCaptureChanged = Signal()
     floatingChanged = Signal(bool)
     pageChanged = Signal()
     themeChanged = Signal()
+    themeSaveRequested = Signal(str)
     floatingVisibleChanged = Signal()
     statusChanged = Signal()
     observationChanged = Signal()
     tableChanged = Signal()
+    handChanged = Signal()
+    counterChanged = Signal()
     adviceChanged = Signal()
     logsChanged = Signal()
     diagnosticsChanged = Signal()
     floatingLayoutChanged = Signal()
     floatingLayoutSaveRequested = Signal(dict)
+    mainLayoutChanged = Signal()
+    mainLayoutSaveRequested = Signal(dict)
     splitLayoutChanged = Signal()
     splitLayoutSaveRequested = Signal(str)
     screenWorkAreaChanged = Signal()
     confirmSeatRequested = Signal(str)
+    visualTurnSeatConfirmRequested = Signal(str, int, bool)
     catalogChanged = Signal()
+    winStatsChanged = Signal()
+    winStatsResetSessionRequested = Signal()
+    winStatsClearAllRequested = Signal()
+    winStatsExportRequested = Signal()
     _incoming = Signal(str, object)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._page = "assistant"
         self._split_layout = "side"
-        self._theme = "system"
+        self._theme = "dark"
+        self._autoplay_incident_directory = ""
         self._floating = False
         self._demo = False
         self._debug_capture_enabled = False
@@ -86,9 +133,12 @@ class GuanceViewModel(QObject):
         self._model_state = "pending"
         self._model_summary = "尚未加载模型"
         self._catalog_entries: list[dict[str, Any]] = []
+        self._catalog_options: list[dict[str, Any]] = []
         self._catalog_problems: list[dict[str, Any]] = []
         self._active_model_id = ""
         self._active_model_summary = ""
+        self._catalog_directory = ""
+        self._latest_catalog_model_id = ""
         self._model_metadata: dict[str, Any] = {
             "status": "pending", "provider": "", "backend": "", "runtime": "",
             "runtime_version": "", "model_version": "", "capabilities": {},
@@ -98,6 +148,7 @@ class GuanceViewModel(QObject):
             "strength_claim": False, "public_self_supported": False,
         }
         self._running = False
+        self._stop_after_game = False
         self._connected = False
         self._busy = False
         self._observation: dict[str, Any] = {}
@@ -108,6 +159,8 @@ class GuanceViewModel(QObject):
         self._table_unseen_total = 0
         self._table_seat_confirmed = False
         self._table_multiplier_evidence: dict[str, Any] = {}
+        self._hand_history_items: list[dict[str, Any]] = []
+        self._lead_action_summary = ""
         self._hand: list[dict[str, Any]] = []
         self._remaining: list[dict[str, Any]] = []
         self._recent_plays: list[dict[str, Any]] = []
@@ -117,12 +170,65 @@ class GuanceViewModel(QObject):
         self._elapsed_ms = 0.0
         self._logs: list[dict[str, str]] = []
         self._diagnostics: list[dict[str, str]] = []
+        self._live_hand: QObject | None = None
+        self._rematch: QObject | None = None
+        self._autoplay: QObject | None = None
+        self._hand_source: dict | None = None
+        self._hand_cases: list[dict] = []
+        self._hand_case_feedback = ""
+        self._hand_case_id = ""
+        self._hand_summary: dict = {}
+        self._batch_busy = False
+        self._batch_result: dict = {}
         self._last_error = ""
         self._error_context: dict[str, str] = {}
+        self._win_stats: dict[str, Any] = {
+            "session": {"games": 0, "wins": 0, "losses": 0, "win_rate": 0.0, "win_rate_text": "—",
+                        "grade_sum": 0, "grade_sum_text": "0", "mean_grade": 0.0, "mean_grade_text": "0.00",
+                        "double_wins": 0, "single_wins": 0, "narrow_wins": 0,
+                        "narrow_losses": 0, "single_losses": 0, "double_losses": 0,
+                        "streak": 0, "streak_label": "—", "autoplay_games": 0},
+            "total": {"games": 0, "wins": 0, "losses": 0, "win_rate": 0.0, "win_rate_text": "—",
+                      "grade_sum": 0, "grade_sum_text": "0", "mean_grade": 0.0, "mean_grade_text": "0.00",
+                      "double_wins": 0, "single_wins": 0, "narrow_wins": 0,
+                      "narrow_losses": 0, "single_losses": 0, "double_losses": 0,
+                      "streak": 0, "streak_label": "—", "autoplay_games": 0},
+            "current_model": {"games": 0, "wins": 0, "losses": 0, "win_rate": 0.0, "win_rate_text": "—",
+                              "grade_sum": 0, "grade_sum_text": "0", "mean_grade": 0.0, "mean_grade_text": "0.00",
+                              "double_wins": 0, "single_wins": 0, "narrow_wins": 0,
+                              "narrow_losses": 0, "single_losses": 0, "double_losses": 0,
+                              "streak": 0, "streak_label": "—", "autoplay_games": 0},
+            "current_model_id": "",
+            "by_model": [],
+            "by_level": [],
+            "recent": [],
+            "recent_matches": [],
+            "trend": [],
+            "mode_comparison": {
+                "autoplay": {"games": 0, "wins": 0, "losses": 0, "win_rate": 0.0, "win_rate_text": "—",
+                             "grade_sum": 0, "grade_sum_text": "0", "mean_grade": 0.0, "mean_grade_text": "0.00"},
+                "assisted": {"games": 0, "wins": 0, "losses": 0, "win_rate": 0.0, "win_rate_text": "—",
+                             "grade_sum": 0, "grade_sum_text": "0", "mean_grade": 0.0, "mean_grade_text": "0.00"},
+            },
+            "combo_distribution": [],
+            "telemetry": {
+                "decisions": 0, "deferred": 0, "p50_ms": 0.0, "p95_ms": 0.0,
+                "summary_text": "", "top_pauses": [],
+            },
+            "session_games": 0,
+            "total_games": 0,
+            "last_result": "",
+            "quick_summary": "战绩：等待首局结算",
+        }
+        self._win_stats_export_feedback = ""
         self._terminal_game_key: tuple[Any, Any, Any] | None = None
         self._floating_layout: dict[str, Any] = {
             "saved": False, "mode": "right", "sizeMode": "fit",
             "x": 0, "y": 0, "width": 560, "height": 460,
+        }
+        self._main_layout: dict[str, Any] = {
+            "saved": False, "sizeMode": "fit",
+            "x": 0, "y": 0, "width": 460, "height": 340,
         }
         self._incoming.connect(self._receive, Qt.ConnectionType.QueuedConnection)
         app = QGuiApplication.instance()
@@ -150,11 +256,15 @@ class GuanceViewModel(QObject):
     modelSummary = Property(str, lambda s: s._model_summary, notify=statusChanged)
     modelMetadata = Property(dict, lambda s: deepcopy(s._model_metadata), notify=statusChanged)
     catalogEntries = Property(list, lambda s: deepcopy(s._catalog_entries), notify=catalogChanged)
+    catalogOptions = Property(list, lambda s: deepcopy(s._catalog_options), notify=catalogChanged)
     catalogProblems = Property(list, lambda s: deepcopy(s._catalog_problems), notify=catalogChanged)
     activeModelId = Property(str, lambda s: s._active_model_id, notify=catalogChanged)
     activeModelSummary = Property(str, lambda s: s._active_model_summary, notify=catalogChanged)
+    catalogDirectory = Property(str, lambda s: s._catalog_directory, notify=catalogChanged)
+    latestCatalogModelId = Property(str, lambda s: s._latest_catalog_model_id, notify=catalogChanged)
     connected = Property(bool, lambda s: s._connected, notify=statusChanged)
     running = Property(bool, lambda s: s._running, notify=statusChanged)
+    stopAfterGame = Property(bool, lambda s: s._stop_after_game, notify=statusChanged)
     busy = Property(bool, lambda s: s._busy, notify=statusChanged)
     level = Property(int, lambda s: int(s._observation.get("level", 0)), notify=observationChanged)
     mySeat = Property(int, lambda s: int(s._observation.get("my_seat", -1)), notify=observationChanged)
@@ -175,19 +285,23 @@ class GuanceViewModel(QObject):
     tableTrick = Property(int, lambda s: int(s._table.get("trick", 0)), notify=tableChanged)
     tableHandCards = Property(list, lambda s: s._table_hand, notify=tableChanged)
     tableSeatRows = Property(list, lambda s: s._table_rows, notify=tableChanged)
-    cardCounter = Property(list, lambda s: s._table_counter, notify=tableChanged)
-    counterUnseenTotal = Property(int, lambda s: int(s._table_unseen_total), notify=tableChanged)
-    counterPublicRemainingTotal = Property(int, lambda s: int(s._table_unseen_total), notify=tableChanged)
+    cardCounter = Property(list, lambda s: s._table_counter, notify=counterChanged)
+    counterUnseenTotal = Property(int, lambda s: int(s._table_unseen_total), notify=counterChanged)
+    counterPublicRemainingTotal = Property(int, lambda s: int(s._table_unseen_total), notify=counterChanged)
     multiplierEvidence = Property(dict, lambda s: deepcopy(s._table_multiplier_evidence), notify=tableChanged)
     multiplierSummary = Property(str, lambda s: s._multiplier_summary(), notify=tableChanged)
     statusLabel = Property(str, lambda s: s._status_label(), notify=statusChanged)
     floatingLayout = Property(dict, lambda s: deepcopy(s._floating_layout), notify=floatingLayoutChanged)
+    mainLayout = Property(dict, lambda s: deepcopy(s._main_layout), notify=mainLayoutChanged)
     splitLayout = Property(str, lambda s: s._split_layout, notify=splitLayoutChanged)
     seatOrderLabel = Property(str, lambda s: s._seat_order_label(), notify=tableChanged)
     boardAvailable = Property(bool, lambda s: bool(s._table) or bool(s._observation), notify=tableChanged)
     displayLevel = Property(int, lambda s: int(s._table.get("level", s._observation.get("level", 0))), notify=tableChanged)
-    displayHandCards = Property(list, lambda s: s._table_hand if s._table else s._hand, notify=tableChanged)
+    displayHandCards = Property(list, lambda s: s._table_hand if s._table else s._hand, notify=handChanged)
     displaySeatRows = Property(list, lambda s: s._table_rows if s._table else s._recent_plays, notify=tableChanged)
+    leadActionSummary = Property(str, lambda s: s._lead_action_summary, notify=tableChanged)
+    handHistoryItems = Property(list, lambda s: s._hand_history_items, notify=tableChanged)
+    autoplayIncidentDirectory = Property(str, lambda s: s._autoplay_incident_directory, notify=diagnosticsChanged)
     adviceVisible = Property(bool, lambda s: s._advice_is_visible(), notify=adviceChanged)
     adviceState = Property(str, lambda s: s._advice_state, notify=adviceChanged)
     adviceSubtitle = Property(str, lambda s: s._advice_message, notify=adviceChanged)
@@ -195,7 +309,166 @@ class GuanceViewModel(QObject):
     adviceElapsedMs = Property(float, lambda s: s._elapsed_ms, notify=adviceChanged)
     logs = Property(list, lambda s: s._logs, notify=logsChanged)
     diagnostics = Property(list, lambda s: s._diagnostics, notify=diagnosticsChanged)
+    liveHand = Property(QObject, lambda s: s._live_hand, notify=liveHandChanged)
+    rematch = Property(QObject, lambda s: s._rematch, notify=rematchChanged)
+    autoplay = Property(QObject, lambda s: s._autoplay, notify=autoplayChanged)
+    handCases = Property(list, lambda s: s._hand_cases, notify=handCasesChanged)
+    handCaseFeedback = Property(str, lambda s: s._hand_case_feedback, notify=handCaseStateChanged)
+    handCaseId = Property(str, lambda s: s._hand_case_id, notify=handCaseSelectionChanged)
+    handCaseSummary = Property("QVariantMap", lambda s: s._hand_summary, notify=handCaseSummaryChanged)
+    handBatchBusy = Property(bool, lambda s: s._batch_busy, notify=handBatchChanged)
+    handBatchResult = Property("QVariantMap", lambda s: s._batch_result, notify=handBatchChanged)
+    winStats = Property("QVariantMap", lambda s: deepcopy(s._win_stats), notify=winStatsChanged)
+    winStatsSummary = Property(str, lambda s: str(s._win_stats.get("quick_summary", "")), notify=winStatsChanged)
+    winStatsExportFeedback = Property(str, lambda s: s._win_stats_export_feedback, notify=winStatsChanged)
     lastError = Property(str, lambda s: s._last_error, notify=diagnosticsChanged)
+
+    def attach_live_hand(self, presenter: QObject | None) -> None:
+        self._live_hand = presenter
+        self.liveHandChanged.emit()
+
+    def attach_rematch(self, presenter: QObject | None) -> None:
+        self._rematch = presenter
+        self.rematchChanged.emit()
+
+    def attach_autoplay(self, presenter: QObject | None) -> None:
+        self._autoplay = presenter
+        self.autoplayChanged.emit()
+
+    def set_hand_cases(self, entries: list[dict], feedback: str | None = None,
+                       preferred: str | None = None) -> None:
+        if entries != self._hand_cases:
+            self._hand_cases = entries
+            self.handCasesChanged.emit()
+        ids = [entry["id"] for entry in entries]
+        selected = next((k for k in (preferred, self._hand_case_id) if k in ids), ids[0] if ids else "")
+        if selected != self._hand_case_id:
+            self.request_hand_case_summary(selected)
+        if feedback is not None and feedback != self._hand_case_feedback:
+            self._hand_case_feedback = feedback
+            self.handCaseStateChanged.emit()
+
+    def set_hand_summary(self, case_id: str, summary: dict) -> None:
+        if case_id == self._hand_case_id and self._hand_summary != summary:
+            self._hand_summary = summary
+            self.handCaseSummaryChanged.emit()
+
+    def set_batch_result(self, busy: bool, result: dict) -> None:
+        self._batch_busy, self._batch_result = busy, result
+        self.handBatchChanged.emit()
+
+    @Slot(str)
+    def request_hand_case_summary(self, case_id: str) -> None:
+        if case_id and all(c["id"] != case_id for c in self._hand_cases):
+            return
+        if self._hand_case_id != case_id:
+            self._hand_case_id = case_id
+            self.set_hand_summary(case_id, {})
+            self.handCaseSelectionChanged.emit()
+        if case_id:
+            self.describeHandCaseRequested.emit(case_id)
+
+    @Slot(str)
+    def request_import_hand_case(self, path: str) -> None:
+        if path:
+            url = QUrl(path)
+            self.importHandCaseRequested.emit(url.toLocalFile() if url.isLocalFile() else path)
+
+    @Slot()
+    def request_recompute_hand_cases(self) -> None:
+        self.recomputeHandCasesRequested.emit()
+
+    @Slot()
+    def request_cancel_hand_batch(self) -> None:
+        self.cancelHandBatchRequested.emit()
+
+    @Slot()
+    def request_mark_hand_case(self) -> None:
+        self.markHandCaseRequested.emit()
+
+    @Slot(str)
+    def request_export_hand_case(self, case_id: str) -> None:
+        self.exportHandCaseRequested.emit(case_id)
+
+    @Slot()
+    def request_refresh_hand_cases(self) -> None:
+        self.refreshHandCasesRequested.emit()
+
+    def hand_turn(self) -> tuple[str, str, int] | None:
+        if (self._demo or not self._running or not self._is_live_phase()
+                or not self._observation or not self.myTurn or not self.seatConfirmed):
+            return None
+        key = self._key(self._observation)
+        if self._observation.get("current_seat") != self._observation.get("my_seat"):
+            return None
+        if self._table and (self._key(self._table) != key
+                            or self._table.get("current_seat") != self._table.get("my_seat")):
+            return None
+        if not (key[0] and key[1] and type(key[2]) is int):
+            return None
+        return key
+
+    def hand_source(self) -> dict | None:
+        return self._hand_source if self._advice_is_visible() else None
+
+    def matches_hand_view(self, view) -> bool:
+        """Check the submitted public view against the latest authoritative display."""
+        if self.hand_turn() != view.key:
+            return False
+        expected = sorted(view.hand)
+        return all(record.get("level") == view.level and record.get("my_seat") == view.my_seat
+                   and sorted(record.get("hand", ())) == expected
+                   for record in (self._observation, self._table) if record)
+
+    def autoplay_game_state(self) -> tuple[str, str, str, int]:
+        """Return (session_id, game_id, phase, history_len) for auto-play lifecycle sync."""
+        record = self._table or self._observation
+        session_id = str(record.get("session_id", "") or "")
+        game_id = str(record.get("game_id", "") or "")
+        table_phase = str(record.get("phase", "") or "")
+        if self._phase in {"ended", "settled"} and (
+            self._terminal_game_key is None or self._terminal_game_key[:2] == (session_id, game_id)
+        ):
+            phase = self._phase
+        else:
+            phase = table_phase or self._phase
+        history = record.get("history", ())
+        history_len = len(history) if isinstance(history, (list, tuple)) else 0
+        return session_id, game_id, phase, history_len
+
+    def autoplay_seat_confirm_state(self) -> tuple[bool, int, bool, bool]:
+        """Return (seat_confirmed, state_version, free_lead, current_seat_acted) for auto-play."""
+        record = self._table or self._observation
+        seat_confirmed = bool(self._seat_confirmed())
+        state_version = int(record.get("state_version", 0) or 0)
+        free_lead = bool(record.get("free_lead", False))
+        current_seat = record.get("current_seat", -1)
+        history = record.get("history", ())
+        current_seat_acted = isinstance(history, (list, tuple)) and any(
+            isinstance(item, Mapping) and item.get("player") == current_seat
+            for item in history
+        )
+        return seat_confirmed, state_version, free_lead, current_seat_acted
+
+    def autoplay_opening_context(self) -> tuple[tuple[int, ...], int, str]:
+        """Return (hand_codes, level, exchange_status) for opening-double evaluation."""
+        record = self._table or self._observation
+        raw_hand = record.get("hand", ())
+        hand: tuple[int, ...] = ()
+        if isinstance(raw_hand, (list, tuple)):
+            try:
+                hand = tuple(int(c) for c in raw_hand)
+            except (TypeError, ValueError):
+                hand = ()
+        try:
+            level = int(record.get("level", 0) or 0)
+        except (TypeError, ValueError):
+            level = 0
+        exchange_status = str(record.get("exchange_status", "none") or "none")
+        return hand, level, exchange_status
+
+    def trace_hand_event(self, event: dict) -> None:
+        self._dispatch("hand_event", event)
 
     @Slot(str)
     def set_split_layout(self, layout: str) -> None:
@@ -207,7 +480,7 @@ class GuanceViewModel(QObject):
 
     @Slot(str)
     def navigate(self, page: str) -> None:
-        if page in {"assistant", "settings", "diagnostics"} and self._page != page:
+        if page in {"assistant", "stats", "settings", "diagnostics"} and self._page != page:
             self._page = page
             self.pageChanged.emit()
 
@@ -227,6 +500,13 @@ class GuanceViewModel(QObject):
         if theme in {"system", "light", "dark"} and theme != self._theme:
             self._theme = theme
             self.themeChanged.emit()
+            self.themeSaveRequested.emit(theme)
+
+    def set_autoplay_incident_directory(self, path: str) -> None:
+        value = safe_text(path, 320).strip()
+        if value != self._autoplay_incident_directory:
+            self._autoplay_incident_directory = value
+            self.diagnosticsChanged.emit()
 
     @Slot(bool)
     def set_floating(self, visible: bool) -> None:
@@ -245,6 +525,15 @@ class GuanceViewModel(QObject):
             return
         self.confirmSeatRequested.emit(relation)
 
+    @Slot(str, int, bool)
+    def request_visual_turn_seat_confirm(
+        self, game_id: str, state_version: int, free_lead: bool
+    ) -> None:
+        """Confirm own seat as current_seat from verified active-turn visual buttons."""
+        if not self._table or self._table_seat_confirmed or not game_id:
+            return
+        self.visualTurnSeatConfirmRequested.emit(str(game_id), int(state_version), bool(free_lead))
+
     @Slot()
     def request_start(self) -> None:
         if not self._busy and not self._running and not self._demo:
@@ -256,6 +545,13 @@ class GuanceViewModel(QObject):
             self.exit_demo()
         elif not self._busy:
             self.stopRequested.emit()
+
+    @Slot()
+    def request_stop_immediately(self) -> None:
+        if self._demo:
+            self.exit_demo()
+        elif not self._busy:
+            self.stopNowRequested.emit()
 
     @Slot(bool)
     def request_authorize(self, consent: bool) -> None:
@@ -290,8 +586,37 @@ class GuanceViewModel(QObject):
         if not self._demo and not self._busy:
             self.catalogRefreshRequested.emit()
 
-    def set_catalog(self, entries: Any, problems: Any, active_model_id: str,
-                    active_model_summary: str) -> None:
+    @Slot()
+    def request_open_catalog_directory(self) -> None:
+        if not self._demo:
+            self.openCatalogDirectoryRequested.emit()
+
+    @Slot()
+    def request_reset_session_win_stats(self) -> None:
+        if not self._demo:
+            self.winStatsResetSessionRequested.emit()
+
+    @Slot()
+    def request_clear_all_win_stats(self) -> None:
+        if not self._demo:
+            self.winStatsClearAllRequested.emit()
+
+    @Slot()
+    def request_export_win_stats(self) -> None:
+        if not self._demo:
+            self.winStatsExportRequested.emit()
+
+    def set_catalog(
+        self,
+        entries: Any,
+        problems: Any,
+        active_model_id: str,
+        active_model_summary: str,
+        *,
+        catalog_directory: str = "",
+        latest_model_id: str = "",
+        options: Any = None,
+    ) -> None:
         """Project bounded catalog discovery results into read-only QML properties."""
         def text(value: Any, limit: int) -> str:
             return safe_text(value, limit) if isinstance(value, str) else ""
@@ -312,6 +637,39 @@ class GuanceViewModel(QObject):
                 "strength_claim": entry.get("strength_claim") is True,
                 "fingerprint": text(entry.get("artifact_sha256"), 64)[:12],
             })
+        projected_options: list[dict[str, Any]] = []
+        if isinstance(options, list):
+            for opt in options:
+                if not isinstance(opt, Mapping):
+                    continue
+                mid = text(opt.get("model_id"), 128)
+                if not mid:
+                    continue
+                directory = text(opt.get("directory"), 128)
+                label = text(opt.get("label"), 200) or mid
+                projected_options.append({
+                    "model_id": mid,
+                    "directory": directory,
+                    "label": label,
+                    "is_latest": opt.get("is_latest") is True,
+                    "updated_date": text(opt.get("updated_date"), 32),
+                })
+        else:
+            for idx, item in enumerate(projected):
+                mid = item["model_id"]
+                if not mid:
+                    continue
+                directory = item["directory"]
+                is_latest = idx == 0
+                name = mid if (not directory or directory == mid) else f"{mid} [{directory}]"
+                label = f"{name}（最新）" if is_latest else name
+                projected_options.append({
+                    "model_id": mid,
+                    "directory": directory,
+                    "label": label,
+                    "is_latest": is_latest,
+                    "updated_date": "",
+                })
         bounded_problems: list[dict[str, Any]] = []
         for problem in problems if isinstance(problems, list) else []:
             if not isinstance(problem, Mapping):
@@ -321,9 +679,15 @@ class GuanceViewModel(QObject):
             bounded_problems.append({"directory": text(problem.get("directory"), 128),
                                      "code": text(problem.get("code"), 64)})
         self._catalog_entries = projected
+        self._catalog_options = projected_options
         self._catalog_problems = bounded_problems
         self._active_model_id = text(active_model_id, 128)
         self._active_model_summary = text(active_model_summary, 200)
+        self._catalog_directory = text(catalog_directory, 320)
+        resolved_latest = text(latest_model_id, 128)
+        if not resolved_latest and projected_options:
+            resolved_latest = projected_options[0]["model_id"]
+        self._latest_catalog_model_id = resolved_latest
         self.catalogChanged.emit()
 
     @Slot()
@@ -339,6 +703,11 @@ class GuanceViewModel(QObject):
     def request_open_capture_directory(self) -> None:
         """Ask the application layer to open the current capture directory."""
         self.openCaptureDirectoryRequested.emit()
+
+    @Slot()
+    def request_open_autoplay_incidents(self) -> None:
+        """Ask the application layer to open the auto-play incident snapshots directory."""
+        self.openAutoplayIncidentsRequested.emit()
 
     def _watch_screen(self, screen: QObject) -> None:
         screen.availableGeometryChanged.connect(self.screenWorkAreaChanged)
@@ -418,6 +787,48 @@ class GuanceViewModel(QObject):
         self.floatingLayoutChanged.emit()
         self.floatingLayoutSaveRequested.emit(deepcopy(normalized))
 
+    @staticmethod
+    def _normalize_main_layout(value: Mapping[str, Any]) -> dict[str, Any]:
+        saved = bool(value.get("saved", False))
+        size_mode = str(value.get("sizeMode", "manual" if saved else "fit"))
+        if size_mode not in {"fit", "manual"}:
+            size_mode = "manual" if saved else "fit"
+
+        def number(key: str, default: int) -> int:
+            try:
+                return int(value.get(key, default))
+            except (TypeError, ValueError, OverflowError):
+                return default
+
+        return {
+            "saved": saved,
+            "sizeMode": size_mode,
+            "x": number("x", 0),
+            "y": number("y", 0),
+            "width": max(1, number("width", 460)),
+            "height": max(1, number("height", 340)),
+        }
+
+    @Slot(dict)
+    def restore_main_layout(self, value: dict[str, Any]) -> None:
+        """Install saved main window geometry without emitting a save request."""
+        if not isinstance(value, Mapping):
+            return
+        normalized = self._normalize_main_layout(value)
+        if normalized != self._main_layout:
+            self._main_layout = normalized
+            self.mainLayoutChanged.emit()
+
+    @Slot(dict)
+    def save_main_layout(self, value: dict[str, Any]) -> None:
+        """Persist main window geometry/mode via the controller."""
+        if not isinstance(value, Mapping):
+            return
+        normalized = self._normalize_main_layout(value)
+        self._main_layout = normalized
+        self.mainLayoutChanged.emit()
+        self.mainLayoutSaveRequested.emit(deepcopy(normalized))
+
     @Slot()
     def clear_last_error(self) -> None:
         """Clear only the presentation error banner; never changes runtime state."""
@@ -466,6 +877,12 @@ class GuanceViewModel(QObject):
     def append_log(self, data: dict[str, Any]) -> None:
         self._dispatch("log", data)
 
+    def apply_win_stats(self, data: Mapping[str, Any]) -> None:
+        self._dispatch("win_stats", dict(data))
+
+    def set_win_stats_export_feedback(self, text: str) -> None:
+        self._dispatch("win_stats_feedback", {"text": safe_text(str(text or ""), 240)})
+
     def clear_advice(self, reason: str = '', *, generation: int | None = None,
                      sequence: int | None = None) -> None:
         record = {'reason': reason}
@@ -487,11 +904,31 @@ class GuanceViewModel(QObject):
                     return
                 self._model_ui_sequence = sequence
         {"status": self._status, "observation": self._observe, "table": self._table_state,
-         "advice": self._advise, "log": self._log, "clear": self._clear}[name](data)
+         "advice": self._advise, "log": self._log, "clear": self._clear,
+         "win_stats": self._apply_win_stats,
+         "win_stats_feedback": self._apply_win_stats_feedback,
+         "hand_event": self.handReviewEvent.emit}[name](data)
+
+    def _apply_win_stats(self, data: dict[str, Any]) -> None:
+        if not isinstance(data, Mapping):
+            return
+        updated = deepcopy(dict(data))
+        if updated != self._win_stats:
+            self._win_stats = updated
+            self.winStatsChanged.emit()
+
+    def _apply_win_stats_feedback(self, data: dict[str, Any]) -> None:
+        text = str(data.get("text", "") or "")
+        if text != self._win_stats_export_feedback:
+            self._win_stats_export_feedback = text
+            self.winStatsChanged.emit()
 
     @staticmethod
     def _key(data: dict[str, Any]) -> tuple[Any, Any, Any]:
         return (data.get("session_id"), data.get("game_id"), data.get("state_version"))
+
+    def _current_display_hand(self) -> list[dict[str, Any]]:
+        return self._table_hand if self._table else self._hand
 
     def _table_state(self, data: dict[str, Any]) -> None:
         if not isinstance(data, Mapping):
@@ -502,6 +939,9 @@ class GuanceViewModel(QObject):
         table = dict(data)
         incoming_key = self._key(table)
         previous_key = self._key(self._table)
+        previous_hand = list(self._current_display_hand())
+        previous_counter = (self._table_counter, self._table_unseen_total)
+        previous_status_label = self._status_label()
         if self._table and incoming_key[:2] != previous_key[:2]:
             self._table = {}
             self._table_hand = []
@@ -525,114 +965,25 @@ class GuanceViewModel(QObject):
         evidence = table.get("multiplier_evidence", {})
         self._table_multiplier_evidence = deepcopy(evidence) if isinstance(evidence, Mapping) else {}
         self._table_rows = self._build_table_rows(table, level, my_seat)
-        self._table_counter, self._table_unseen_total = self._build_counter(table)
+        self._hand_history_items = build_hand_history(table, level=level, my_seat=my_seat)
+        self._lead_action_summary = build_lead_action_summary(table, level=level, my_seat=my_seat)
+        new_counter, new_total = self._build_counter(table)
+        self._table_counter, self._table_unseen_total = new_counter, new_total
         self.tableChanged.emit()
+        if self._current_display_hand() != previous_hand:
+            self.handChanged.emit()
+        if (new_counter, new_total) != previous_counter:
+            self.counterChanged.emit()
+        if self._status_label() != previous_status_label:
+            self.statusChanged.emit()
         # Advice visibility also depends on the table turn/seat confirmation.
         self.adviceChanged.emit()
 
     def _build_table_rows(self, data: Mapping[str, Any], level: int, my_seat: int) -> list[dict[str, Any]]:
-        history = [item for item in data.get("history", ()) if isinstance(item, Mapping)]
-        latest_trick = max((int(item.get("trick", 0) or 0) for item in history), default=0)
-        selected: dict[int, Mapping[str, Any]] = {}
-        for item in history:
-            try:
-                seat = int(item.get("player", -1))
-            except (TypeError, ValueError):
-                seat = -1
-            if seat in range(4) and int(item.get("trick", 0) or 0) == latest_trick:
-                selected[seat] = item
-        order = [(my_seat + offset) % 4 for offset in (0, 3, 2, 1)] if my_seat in range(4) else [0, 1, 2, 3]
-        remaining = data.get("remaining", ())
-        finish_ranks = data.get("finish_ranks_by_seat", ())
-        raw_current = data.get("current_seat", -1)
-        try:
-            current_seat = int(raw_current)
-        except (TypeError, ValueError):
-            current_seat = -1
-        phase = str(data.get("phase", self._phase)).strip().lower()
-        live = phase not in {"idle", "error", "stopped", "stopping", "ended", "settled", "game_over", "finished", "complete", "settlement"}
-        rows: list[dict[str, Any]] = []
-        for index, seat in enumerate(order):
-            item = selected.get(seat)
-            kind = str(item.get("kind", "none")) if item else "none"
-            cards = [
-                display_card(card, level) for card in
-                public_play_display_order(item.get("cards", ()), level, item.get("combo_type"))
-            ] if item else []
-            try:
-                count = int(remaining[seat])
-            except (IndexError, KeyError, TypeError, ValueError):
-                count = 0
-            if my_seat in range(4):
-                label = seat_name(seat, my_seat)
-                absolute = f"座位 {seat}"
-            else:
-                label = f"座位 {seat}"
-                absolute = label
-            finish_rank = -1
-            try:
-                if 0 <= seat < len(finish_ranks):
-                    candidate_rank = int(finish_ranks[seat])
-                    if candidate_rank in range(1, 5):
-                        finish_rank = candidate_rank
-            except (TypeError, ValueError):
-                finish_rank = -1
-            rank_labels = {1: "头游", 2: "二游", 3: "三游", 4: "末游"}
-            rows.append({
-                "seat": seat,
-                "name": label,
-                "absolute": absolute,
-                "arrow": "" if index == 0 else "→",
-                "count": count,
-                "finishRank": finish_rank,
-                "finishRankLabel": rank_labels.get(finish_rank, ""),
-                "active": live and seat == current_seat,
-                "kind": kind,
-                "kindLabel": "过牌" if kind == "pass" else ("出牌" if kind == "play" else "未出牌"),
-                "cards": cards,
-            })
-        return rows
+        return build_table_rows(data, level=level, my_seat=my_seat, fallback_phase=self._phase)
 
     def _build_counter(self, data: Mapping[str, Any]) -> tuple[list[dict[str, Any]], int]:
-        raw = data.get("card_counter", ())
-        by_rank: dict[str, Mapping[str, Any]] = {}
-        if isinstance(raw, Mapping):
-            raw = [{"rank": rank, **(value if isinstance(value, Mapping) else {})} for rank, value in raw.items()]
-        for item in raw if isinstance(raw, (list, tuple)) else ():
-            if isinstance(item, Mapping):
-                by_rank[str(item.get("rank", ""))] = item
-        rank_values = list(range(1, 14)) + [14, 15]
-        result: list[dict[str, Any]] = []
-        for rank in rank_values:
-            item = by_rank.get(str(rank), {})
-            def number(key: str) -> int:
-                try:
-                    return max(0, int(item.get(key, 0) or 0))
-                except (TypeError, ValueError):
-                    return 0
-            total_value = number("total")
-            if total_value <= 0:
-                total_value = 2 if rank in (14, 15) else 8
-            played_value = number("played")
-            remaining_value = number("remaining")
-            if "remaining" not in item:
-                remaining_value = max(0, total_value - played_value)
-            result.append({
-                "rank": rank,
-                "label": self._display_rank(rank),
-                "total": total_value,
-                "played": played_value,
-                "inHand": number("in_hand"),
-                "remaining": remaining_value,
-                # Compatibility alias for older QML/tests; it now means public remaining.
-                "unseen": remaining_value,
-                "isLevel": bool(item.get("is_level", False)),
-            })
-        try:
-            total = int(data.get("counter_public_remaining_total", data.get("counter_unseen_total", sum(item["remaining"] for item in result))) or 0)
-        except (TypeError, ValueError):
-            total = sum(item["unseen"] for item in result)
-        return result, max(0, total)
+        return build_card_counter(data)
 
     def _seat_confirmed(self) -> bool:
         if self._table:
@@ -643,7 +994,7 @@ class GuanceViewModel(QObject):
             return False
 
     def _is_live_phase(self) -> bool:
-        return self._phase not in {"idle", "error", "stopped", "stopping", "ended", "settled"}
+        return self._phase not in {"idle", "error", "game_paused", "stopped", "stopping", "ended", "settled"}
 
     def _refresh_table_activity(self) -> None:
         if not self._table_rows:
@@ -663,6 +1014,8 @@ class GuanceViewModel(QObject):
     def _status_label(self) -> str:
         if self._phase in {"ended", "settled"}:
             return "本局结束"
+        if self._phase == "game_paused":
+            return "同步异常"
         if self._phase == "error":
             return "需要处理"
         if self._table and not self._table_seat_confirmed:
@@ -722,90 +1075,13 @@ class GuanceViewModel(QObject):
     @staticmethod
     def _project_model_metadata(value: Any, status: str) -> dict[str, Any]:
         """Expose only bounded, provider-neutral metadata to QML."""
-        source = value if isinstance(value, Mapping) else {}
+        return project_model_metadata(value, status)
 
-        def text(key: str, *aliases: str, limit: int = 200) -> str:
-            raw = source.get(key)
-            if raw in (None, ""):
-                for alias in aliases:
-                    raw = source.get(alias)
-                    if raw not in (None, ""):
-                        break
-            return safe_text(raw, limit).strip()
-
-        raw_capabilities = source.get("capabilities", {})
-        capabilities: dict[str, bool] = {}
-        if isinstance(raw_capabilities, Mapping):
-            for key, enabled in raw_capabilities.items():
-                if isinstance(key, str) and key and type(enabled) is bool and len(key) <= 64:
-                    capabilities[key] = enabled
-        result = {
-            "status": text("status", limit=32) or safe_text(status, 32),
-            "provider": text("provider"), "backend": text("backend"),
-            "runtime": text("runtime"), "model_version": text("model_version"),
-            "capabilities": capabilities,
-            "fingerprint": text("fingerprint", "model_sha256", limit=128),
-        }
-        for key, limit in (
-            ("runtime_version", 80), ("runtime_contract", 80), ("bundle_fingerprint", 128),
-            ("deployment_fingerprint", 128), ("score_kind", 80),
-            ("classification", 80), ("formal_evaluation_status", 80),
-            ("champion_status", 80), ("requested_device", 16), ("actual_device", 16),
-            ("device_reason", 64), ("torch_cuda_build", 32), ("device_evidence", 128),
-        ):
-            value = text(key, limit=limit)
-            if value:
-                result[key] = value
-        iteration = source.get("iteration")
-        if type(iteration) is int and 0 <= iteration < 2**31:
-            result["iteration"] = iteration
-        for key in ("experimental", "production_ready", "strength_claim", "public_self_supported",
-                    "device_fallback"):
-            if type(source.get(key)) is bool:
-                result[key] = source[key]
-        summary = GuanceViewModel._device_summary(result)
-        if summary:
-            result["device_summary"] = summary
-        return result
-
-    _DEVICE_REASON_LABELS = {
-        "CUDA_PROBE_OK": "CUDA 执行探测成功",
-        "FORCED_CPU": "已强制使用 CPU",
-        "LEGACY_CPU_CONTRACT": "旧 CPU 契约",
-        "CPU_ONLY_TORCH": "当前 Torch 为 CPU-only 构建",
-        "NO_CUDA_DEVICE": "未检测到可用 CUDA 设备",
-        "CUDA_NOT_AVAILABLE": "CUDA 不可用",
-        "CUDA_INIT_UNAVAILABLE": "CUDA 初始化不可用",
-        "CUDA_PROBE_OOM": "CUDA 显存不足",
-        "CUDA_PROBE_FAILED": "CUDA 执行探测失败",
-        "TORCH_UNAVAILABLE": "Torch 不可用",
-    }
+    _DEVICE_REASON_LABELS = DEVICE_REASON_LABELS
 
     @staticmethod
     def _device_summary(metadata: Mapping[str, Any]) -> str:
-        requested = str(metadata.get("requested_device", "") or "")
-        actual = str(metadata.get("actual_device", "") or "")
-        reason = str(metadata.get("device_reason", "") or "")
-        label = GuanceViewModel._DEVICE_REASON_LABELS.get(reason, reason)
-        if actual.startswith("cuda:"):
-            return safe_text(f"当前使用 GPU 推理（{actual}）", 160)
-        if actual == "cpu":
-            if metadata.get("device_fallback") is True:
-                detail = f"GPU 不可用，当前使用 CPU 推理：{label}"
-                if requested:
-                    detail += f"（请求：{requested}）"
-                return safe_text(detail, 160)
-            if reason == "FORCED_CPU":
-                return "已强制使用 CPU 推理"
-            if reason == "LEGACY_CPU_CONTRACT":
-                return "旧 CPU 契约：当前使用 CPU 推理"
-            return "当前使用 CPU 推理"
-        if reason:
-            detail = f"推理设备尚未确定：{label}"
-            if requested:
-                detail += f"（请求：{requested}）"
-            return safe_text(detail, 160)
-        return ""
+        return device_summary(metadata)
 
     def _status(self, data: dict[str, Any]) -> None:
         self._demo = bool(data.get("demo", self._demo))
@@ -870,14 +1146,18 @@ class GuanceViewModel(QObject):
             )
 
         self._running = bool(data.get("running", self._running))
+        if "stop_after_game" in data:
+            self._stop_after_game = bool(data["stop_after_game"])
+        if not self._running or self._phase in {"idle", "stopped", "stopping", "error"}:
+            self._stop_after_game = False
         self._connected = bool(data.get("connected", self._connected))
         # A started collector is not a connected game. The first game frame
         # is the only evidence that should flip this flag before observation.
         if phase == "waiting" and not self._observation:
             self._connected = False
         self._busy = bool(data.get("busy", self._phase in {"preparing", "starting", "stopping"}))
-        if self._phase in {"error", "stopped", "stopping", "ended", "settled", "idle"}:
-            if self._phase in {"error", "stopped", "stopping", "idle"}:
+        if self._phase in {"error", "game_paused", "stopped", "stopping", "ended", "settled", "idle"}:
+            if self._phase in {"error", "game_paused", "stopped", "stopping", "idle"}:
                 self._clear_table()
             if self._phase in {"ended", "settled"}:
                 if self._observation:
@@ -887,7 +1167,7 @@ class GuanceViewModel(QObject):
         if self._phase == "thinking":
             self._clear({"reason": "正在计算当前局面的推荐…", "state": "thinking"})
 
-        if phase == "error":
+        if phase in {"error", "game_paused"}:
             raw_error = data.get("error_message") or data.get("detail") or data.get("message")
             self._last_error = self._localize_error(raw_error, data.get("error_code", ""))
             self._error_context = self._capture_error_context(data)
@@ -930,46 +1210,11 @@ class GuanceViewModel(QObject):
 
     @staticmethod
     def _localize_certificate_summary(state: str, value: Any) -> str:
-        text = safe_text(value, 300).strip()
-        lower = text.lower()
-        if any("一" <= char <= "鿿" for char in text):
-            return text
-        if state in {"trusted", "ready", "installed", "already_trusted"}:
-            return "本机证书已受信任，可以直接开始使用。"
-        if "not present" in lower or "missing" in lower:
-            return "尚未生成本机证书；点击“开始使用”会先显示授权说明。"
-        if "already trusted" in lower or "trust check completed" in lower:
-            return "本机证书已受信任，可以直接开始使用。"
-        return "尚未确认本机证书信任状态；首次使用会先显示授权说明。"
+        return localize_certificate_summary(state, value)
 
     @staticmethod
     def _localize_error(value: Any, error_code: Any = "") -> str:
-        text = safe_text(value, 500).strip()
-        if not text:
-            return ""
-        if any("一" <= char <= "鿿" for char in text):
-            return text
-        haystack = f"{error_code} {text}".lower()
-        if "certificate" in haystack or "capture ca" in haystack or "trusted" in haystack:
-            return "本机证书尚未受信任。请点击“开始使用”，在授权框中勾选同意后继续；未授权不会修改网络。"
-        if "helper" in haystack and "not found" in haystack:
-            return "未找到采集组件。请修复安装并确认 mitmdump.exe 已存在后重试。"
-        if "addon" in haystack and "not found" in haystack:
-            return "未找到采集规则文件。请修复安装后重试。"
-        if "listener" in haystack or "port" in haystack:
-            return "采集组件未能启动监听。请检查端口 18080 是否被占用，修复后再试。"
-        if "proxy" in haystack:
-            return "本机代理设置未能安全应用。请点击“修复网络”恢复设置后重试。"
-        if "model_output" in haystack:
-            return "建议未通过校验。请在诊断中查看失败原因。"
-        if "model_inference" in haystack or "model_timeout" in haystack:
-            return "模型计算遇到问题。请在诊断中查看失败原因。"
-        if "model" in haystack:
-            return "模型暂不可用。请在设置中检查已选模型，在诊断中查看原因。"
-        if "capture" in haystack or "runtime" in haystack:
-            return "采集服务未能启动。请打开“诊断”查看具体原因，修复后再试。"
-        # Unknown messages are diagnostic evidence; do not hide them behind a generic label.
-        return text
+        return localize_error(value, error_code)
 
     def _build_recent_plays(self, data: Mapping[str, Any]) -> list[dict[str, Any]]:
         """Build a bounded public-information board for QML.
@@ -1039,6 +1284,8 @@ class GuanceViewModel(QObject):
 
     def _clear_table(self) -> None:
         had_table = bool(self._table or self._table_hand or self._table_rows or self._table_counter)
+        had_counter = bool(self._table_counter or self._table_unseen_total)
+        previous_hand = list(self._current_display_hand())
         self._table = {}
         self._table_hand = []
         self._table_rows = []
@@ -1046,19 +1293,31 @@ class GuanceViewModel(QObject):
         self._table_unseen_total = 0
         self._table_seat_confirmed = False
         self._table_multiplier_evidence = {}
+        self._hand_history_items = []
+        self._lead_action_summary = ""
         if had_table:
             self.tableChanged.emit()
+        if self._current_display_hand() != previous_hand:
+            self.handChanged.emit()
+        if had_counter:
+            self.counterChanged.emit()
 
     def _clear_observation(self) -> None:
         """Remove all current-game presentation data at a terminal boundary."""
         had_observation = bool(self._observation or self._hand or self._remaining or self._recent_plays)
+        previous_hand = list(self._current_display_hand())
         self._observation = {}
         self._hand = []
         self._remaining = []
         self._recent_plays = []
+        if not self._table:
+            self._hand_history_items = []
+            self._lead_action_summary = ""
         if had_observation:
             self.observationChanged.emit()
             self.tableChanged.emit()
+        if self._current_display_hand() != previous_hand:
+            self.handChanged.emit()
 
     def _observe(self, data: dict[str, Any]) -> None:
         if self._phase in {"error", "stopped", "stopping"} and data:
@@ -1070,6 +1329,7 @@ class GuanceViewModel(QObject):
             return
 
         incoming_key = self._key(data)
+        previous_hand = list(self._current_display_hand())
         if self._phase in {"idle", "waiting", "connected", "confirming_seat", "waiting_start"}:
             self._phase = "ready"
             self._status_title, self._status_detail, self._status_tone = _PHASES["ready"]
@@ -1091,6 +1351,9 @@ class GuanceViewModel(QObject):
         # first would mark the active player from the previous frame.
         self._observation = data
         self._recent_plays = self._build_recent_plays(data)
+        if not self._table:
+            self._hand_history_items = build_hand_history(data, level=self.level, my_seat=self.mySeat)
+            self._lead_action_summary = build_lead_action_summary(data, level=self.level, my_seat=self.mySeat)
         connected_changed = False
         if data and self._running and not self._demo and not self._connected:
             self._connected = True
@@ -1108,6 +1371,8 @@ class GuanceViewModel(QObject):
             self._clear({"reason": "等待其他玩家行动。"})
         self.observationChanged.emit()
         self.tableChanged.emit()
+        if self._current_display_hand() != previous_hand:
+            self.handChanged.emit()
         if connected_changed or phase_changed:
             self.statusChanged.emit()
 
@@ -1117,31 +1382,18 @@ class GuanceViewModel(QObject):
             return
         if self._table and not self._table_seat_confirmed:
             return
+        source = data.get("_hand_review_source")
+        self._hand_source = source if isinstance(source, dict) and data.get("status") == "ready" else None
         status = str(data.get("status", "ready"))
         if status != "ready":
+            if source is not None:
+                self.handReviewEvent.emit({"kind": "model_error", **dict(zip(
+                    ("session_id", "game_id", "state_version"), self._key(data))),
+                    "request_id": data.get("request_id", ""), "reason": data.get("error_code", ""),
+                    "source": source})
             self._clear({"state": status, "reason": safe_text(data.get("error_message", "推荐暂不可用。"))})
             return
-        candidates = []
-        for item in data.get("candidates", [])[:5]:
-            raw_kind = item.get("kind", "")
-            is_pass = raw_kind == 0 or raw_kind == "0" or str(raw_kind).lower() in {"pass", "过牌"}
-            kind_key = "pass" if is_pass else str(raw_kind)
-            codes = item.get("cards", ())
-            if kind_key != "play":
-                codes = public_play_display_order(codes, self.level, kind_key)
-            cards = [display_card(code, self.level) for code in codes]
-            kind = kind_name(kind_key)
-            claims = self._display_claims(item, data)
-            score = item.get("score")
-            if type(score) not in (int, float):
-                score = None
-            score_kind = safe_text(item.get("score_kind", data.get("score_kind", "")), 80)
-            score_label = ("策略/路径分数（非胜率）"
-                           if any(token in score_kind.lower() for token in ("policy", "path", "marvel"))
-                           else "模型分数")
-            candidates.append({"cards": cards, "kind": kind, "pass": is_pass,
-                               "claim": claims, "score": score, "scoreKind": score_kind,
-                               "scoreLabel": score_label})
+        candidates = format_advice_candidates(data, level=self.level)
         self._candidates = candidates
         self._advice_state = "ready" if candidates else "empty"
         self._advice_message = "仅作建议，请在游戏内确认出牌。"
@@ -1150,46 +1402,18 @@ class GuanceViewModel(QObject):
 
     @classmethod
     def _display_claims(cls, item: Mapping[str, Any], advice: Mapping[str, Any]) -> list[str]:
-        """Format claims only for explicit legacy/FableDan rank semantics."""
-        claims = item.get("claim", [])
-        if not isinstance(claims, (list, tuple)):
-            return []
-        claim_kind = safe_text(item.get("claim_kind", ""), 64).strip().lower()
-        provider = safe_text(advice.get("provider", ""), 64).strip().lower()
-        model_version = safe_text(advice.get("model_version", ""), 64).strip().lower()
-        metadata = advice.get("metadata")
-        legacy_metadata = isinstance(metadata, Mapping) and bool(metadata.get("legacy"))
-        if claim_kind == "fabledan_rank_index":
-            return [cls._format_fabledan_rank_index(value) for value in claims]
-        explicit_legacy = (
-            not provider
-            or (provider in {"fabledan", "builtin.fabledan"}
-                and (model_version in {"", "legacy"} or legacy_metadata))
-        )
-        if explicit_legacy:
-            return [cls._display_rank(value) for value in claims]
-        # Unknown provider claims are opaque annotations, not ranks, cards, or
-        # probabilities. Keep a bounded textual representation without decoding.
-        return [safe_text(value, 24) for value in claims]
+        return display_claims(item, advice)
 
     @classmethod
     def _format_fabledan_rank_index(cls, value: Any) -> str:
-        """Explicit compatibility formatter for the canonical FableDan claim kind."""
-        return cls._display_rank(value)
+        return display_rank(value)
 
     @staticmethod
     def _display_rank(value: Any) -> str:
-        if isinstance(value, dict):
-            return safe_text(value.get("rank", "?"), 12)
-        try:
-            rank = int(value)
-        except (TypeError, ValueError):
-            return safe_text(value, 12)
-        return {1: "A", 11: "J", 12: "Q", 13: "K", 14: "小王", 15: "大王"}.get(
-            rank, str(rank)
-        )
+        return display_rank(value)
 
     def _clear(self, data: dict[str, Any]) -> None:
+        self._hand_source = None
         self._candidates = []
         self._advice_state = data.get("state", "empty")
         self._advice_message = safe_text(data.get("reason", "")) or "状态更新后会重新计算推荐。"

@@ -4,16 +4,18 @@ from collections import Counter, OrderedDict
 from dataclasses import replace
 import heapq
 import os
+import time
 from typing import Any, Iterable
 
-from .cards import card_sort_key, normalize_cards, rank_strength
+from .budget import RetrievalBudget
+from .cards import card_rank, card_sort_key, heart_level_card, normalize_cards, rank_strength
 from .action_generator import ActionGenerator
 from .candidate_coverage import tactical_topk
 from .context import RetrievalContext, build_context
 from .models import ActionCandidate, CardGroup, NativePartitionCovers, Partition, ScoredAction
 from . import native_cover
 from . import native_actor_core
-from .partitioner import FullSearchPartitioner, HeuristicPartitioner
+from .partitioner import FullSearchPartitioner, HeuristicPartitioner, _make_group
 from .rules import is_bomb_kind, normalize_kind, normalize_rank
 from .scoring import (
     BREAK_PENALTY_PROFILES,
@@ -35,6 +37,14 @@ from .scoring import (
     teammate_overcall_penalty,
 )
 from .tempo import build_tempo_context, tempo_action_value_from_context, tempo_features_from_context
+from .potentials import (
+    carry_role_factor,
+    control_deficit_and_role_potential,
+    posterior_lead_potential,
+    prune_dominated_lead_candidates,
+)
+
+IMMEDIATE_FINISH_BONUS: float = 2000.0
 
 
 def normalize_action(action: Any, fallback_index: int) -> ActionCandidate:
@@ -104,7 +114,9 @@ class StructuralCandidateRanker:
         lead_max_partitions: int | None = None,
         follow_max_partitions: int | None = None,
         exact_best_cache_size: int = 8192,
+        budget: RetrievalBudget | None = None,
     ) -> None:
+        self.budget = budget if budget is not None else RetrievalBudget.from_env()
         self.partitioner = partitioner or FullSearchPartitioner(use_native_all=True)
         self.action_generator = ActionGenerator(self.partitioner)
         implicit_profile = break_profile is None
@@ -154,7 +166,25 @@ class StructuralCandidateRanker:
         context: RetrievalContext | dict[str, Any],
         top_k: int | None = None,
         approximate_top_k: bool = False,
+        *,
+        budget: RetrievalBudget | None = None,
+        time_budget_sec: float | None = None,
     ) -> list[ScoredAction]:
+        active_budget = budget if budget is not None else self.budget
+        if time_budget_sec is not None:
+            if active_budget is None:
+                active_budget = RetrievalBudget.realtime(time_budget_sec=time_budget_sec)
+            else:
+                active_budget = replace(active_budget, time_budget_sec=float(time_budget_sec))
+        if active_budget is not None:
+            return self._rank_budgeted(
+                hand_cards,
+                legal_actions,
+                context,
+                top_k=top_k,
+                approximate_top_k=approximate_top_k,
+                budget=active_budget,
+            )
         self._native_selected_input_cache.clear()
         hand = normalize_cards(hand_cards)
         hand_counts: Counter[str] = Counter(hand)
@@ -343,6 +373,8 @@ class StructuralCandidateRanker:
             else:
                 break_penalties = None
         before_min_steps = float(before_partition.hand_count)
+        alpha_carry = carry_role_factor(before_partition, ctx)
+        is_lead_trick = normalize_kind(ctx.current_kind) == "Lead"
         scored: list[ScoredAction] = []
         exact_gets_before = self._exact_best_cache_gets
         exact_hits_before = self._exact_best_cache_hits
@@ -501,19 +533,34 @@ class StructuralCandidateRanker:
                 _rank_score, current_control, lead_action, spend_penalty, escape_penalty, overcall_penalty = static_features
             best_score += self.weights.current_control * current_control
             best_score += self.weights.lead_action * lead_action
-            best_score -= self.weights.bomb_spend * spend_penalty if action.kind in {"Bomb", "StraightFlush", "FourKings"} else self.weights.control_spend * spend_penalty
-            best_score -= self.weights.teammate_overcall * overcall_penalty
-            pass_penalty = 0.0
-            if action.kind == "PASS":
-                pass_penalty = pass_pressure_penalty(ctx)
-                best_score -= self.weights.pass_pressure * pass_penalty
-            break_penalty = (
-                break_penalties.get(action.index, 0.0)
-                if break_penalties is not None
-                else break_group_penalty(action, before_partitions, self.break_profile)
-            )
-            best_score -= self.weights.break_group * break_penalty
-            best_score -= self.weights.escape_risk * escape_penalty
+            is_immediate_finish = action.kind != "PASS" and not after_key
+            if is_immediate_finish:
+                spend_penalty = 0.0
+                overcall_penalty = 0.0
+                pass_penalty = 0.0
+                break_penalty = 0.0
+                escape_penalty = 0.0
+                best_score += IMMEDIATE_FINISH_BONUS
+            else:
+                if action.kind in {"Bomb", "StraightFlush", "FourKings"}:
+                    bomb_spend_scale = max(0.35, 1.0 - 0.50 * tempo_ctx.must_block)
+                    if best_partition.hand_count == 1 and normalize_kind(ctx.current_kind) != "Lead":
+                        bomb_spend_scale = min(bomb_spend_scale, 0.25)
+                    best_score -= self.weights.bomb_spend * spend_penalty * bomb_spend_scale
+                else:
+                    best_score -= self.weights.control_spend * spend_penalty
+                best_score -= self.weights.teammate_overcall * overcall_penalty
+                pass_penalty = 0.0
+                if action.kind == "PASS":
+                    pass_penalty = pass_pressure_penalty(ctx)
+                    best_score -= self.weights.pass_pressure * pass_penalty
+                break_penalty = (
+                    break_penalties.get(action.index, 0.0)
+                    if break_penalties is not None
+                    else break_group_penalty(action, before_partitions, self.break_profile)
+                )
+                best_score -= self.weights.break_group * break_penalty
+                best_score -= self.weights.escape_risk * escape_penalty
             cached_tempo_features = tempo_features_by_best_key.get(best_key)
             if cached_tempo_features is None:
                 retake_count = best_parts.get("retake_count_value")
@@ -533,6 +580,15 @@ class StructuralCandidateRanker:
                 current_control=current_control / 100.0,
             )
             best_score += self.weights.tempo * tempo_score
+            if not is_immediate_finish:
+                if is_lead_trick:
+                    best_score += posterior_lead_potential(
+                        action, best_partition, before_partition, ctx, alpha_carry=alpha_carry,
+                    )
+                else:
+                    best_score += control_deficit_and_role_potential(
+                        action, best_partition, before_partition, hand_counts, ctx, tempo_ctx, alpha_carry=alpha_carry,
+                    )
             scored.append(
                 ScoredAction(
                     action=action,
@@ -568,10 +624,13 @@ class StructuralCandidateRanker:
                 )
             )
         if approximate_top_k and top_k is not None and top_k > 0 and normalize_kind(ctx.current_kind) != "Lead":
-            return tactical_topk(scored, top_k)
+            return tactical_topk(self._dedup_scored_actions(scored, ctx), top_k)
 
         self._apply_low_break_preference(scored)
+        if top_k is not None and top_k > 0:
+            scored = self._dedup_scored_actions(scored, ctx)
         if normalize_kind(ctx.current_kind) == "Lead":
+            scored = prune_dominated_lead_candidates(scored, ctx)
             if top_k is not None and top_k > 0:
                 scored = self._apply_lead_top5_coverage_topk(scored, ctx, top_k)
             else:
@@ -742,6 +801,8 @@ class StructuralCandidateRanker:
             escape_penalty_cache[action.index] = escape_penalty
             rank_score_cache[action.index] = rank_score
             if action.kind == "PASS":
+                add(action, must=True)
+            elif len(action.cards) >= len(hand):
                 add(action, must=True)
             elif action.kind in {"FourKings", "StraightFlush"}:
                 add(action, must=True)
@@ -1118,8 +1179,10 @@ class StructuralCandidateRanker:
             tuple[str, ...], list[Partition] | NativePartitionCovers
         ],
         scorer: PartitionScorer,
+        *,
+        force_enabled: bool = False,
     ) -> dict[tuple[tuple[str, ...], str], tuple[Partition, float, dict[str, float]]]:
-        enabled = os.environ.get("DANKS_NATIVE_SELECTED_PARTITION_BATCH", "0").strip().lower() in {
+        enabled = force_enabled or os.environ.get("DANKS_NATIVE_SELECTED_PARTITION_BATCH", "0").strip().lower() in {
             "1", "true", "yes", "on",
         }
         if (
@@ -1754,14 +1817,56 @@ class StructuralCandidateRanker:
             if penalty:
                 object.__setattr__(row, "score", row.score - self.weights.low_break_preference * penalty)
 
-    def _apply_lead_top5_coverage(self, scored: list[ScoredAction], ctx: RetrievalContext) -> list[ScoredAction]:
-        """Keep lead top candidates diverse across common first-play intents.
+    def _structural_dedup_key(
+        self,
+        row: ScoredAction,
+        wild_card: str | None,
+    ) -> tuple[Any, ...]:
+        action = row.action
+        kind = normalize_kind(action.kind)
+        if kind == "PASS":
+            return ("PASS",)
+        if kind == "TriplePlus":
+            kicker = self._natural_triple_plus_kicker_rank(action, wild_card)
+            if kicker is None:
+                kicker = ",".join(sorted(card_rank(c) for c in action.cards))
+            return (kind, action.rank, action.size, kicker)
+        return (kind, action.rank, action.size)
 
-        Lead decisions are not only "highest scalar value"; humans commonly
-        consider several intents: unload low singles, start a pair/small group,
-        start a sequence, or play a triple-family shape. We keep the top-scored
-        action first, then reserve the rest of the top-5 shortlist for these
-        general intents when available.
+    def _dedup_scored_actions(
+        self,
+        scored: list[ScoredAction],
+        ctx: RetrievalContext,
+    ) -> list[ScoredAction]:
+        """Keep the highest-scoring representative per structurally equivalent move.
+
+        Eliminates suit-only duplicates (e.g. 4 identical Pair Q variants crowding
+        Top-10 slots) while preserving distinct ranks, lengths, bomb sizes, and
+        TriplePlus kickers.
+        """
+
+        if len(scored) <= 1:
+            return scored
+        wild_card = heart_level_card(ctx.cur_rank)
+        ordered = sorted(scored, key=lambda row: (-row.score, row.action.index))
+        deduped: list[ScoredAction] = []
+        seen: set[tuple[Any, ...]] = set()
+        for row in ordered:
+            skey = self._structural_dedup_key(row, wild_card)
+            if skey in seen:
+                continue
+            seen.add(skey)
+            deduped.append(row)
+        return deduped
+
+    def _apply_lead_top5_coverage(self, scored: list[ScoredAction], ctx: RetrievalContext) -> list[ScoredAction]:
+        """Keep lead top candidates diverse across multi-card structural intents.
+
+        Prioritizes the highest-scoring action first (including immediate-finish
+        plays), then reserves diverse multi-card leads (sequence, triple-family,
+        low-break pair) ahead of at most ONE low-break single. When an opponent
+        holds only 1 card, low-single reservation is suppressed when multi-card
+        leads exist so bait singles are not forced into prime slots.
         """
 
         if len(scored) <= 5:
@@ -1790,26 +1895,8 @@ class StructuralCandidateRanker:
         def break_cost(row: ScoredAction) -> float:
             return float(row.details.get("break_group_penalty", 0.0)) + float(row.details.get("low_break_preference_penalty", 0.0))
 
-        singles = [row for row in scored if normalize_kind(row.action.kind) == "Single"]
-        singles_by_break = sorted(singles, key=lambda row: (break_cost(row), strength(row), -row.score))
-        seen_single_ranks: set[str | None] = set()
-        for row in singles_by_break:
-            if row.action.rank in seen_single_ranks:
-                continue
-            add(row)
-            seen_single_ranks.add(row.action.rank)
-            if sum(1 for item in selected if normalize_kind(item.action.kind) == "Single") >= 2:
-                break
-
-        pairs = [row for row in scored if normalize_kind(row.action.kind) == "Pair"]
-        pairs_by_break = sorted(pairs, key=lambda row: (break_cost(row), strength(row), -row.score))
-        seen_pair_ranks: set[str | None] = set()
-        for row in pairs_by_break:
-            if row.action.rank in seen_pair_ranks:
-                continue
-            add(row)
-            seen_pair_ranks.add(row.action.rank)
-            break
+        def is_clean(row: ScoredAction) -> bool:
+            return float(row.details.get("break_group_penalty", 0.0)) < 16.0
 
         sequences = [row for row in scored if normalize_kind(row.action.kind) in {"Straight", "StraightPair", "StraightTriple"}]
         sequences.sort(key=lambda row: row.score, reverse=True)
@@ -1819,13 +1906,48 @@ class StructuralCandidateRanker:
         triples.sort(key=lambda row: row.score, reverse=True)
         add(triples[0] if triples else None)
 
+        pairs = [row for row in scored if normalize_kind(row.action.kind) == "Pair"]
+        pairs_by_break = sorted(pairs, key=lambda row: (break_cost(row), strength(row), -row.score))
+        add(pairs_by_break[0] if pairs_by_break else None)
+
+        opp_one_card = any(ctx.public_counts[rel] == 1 for rel in (1, 3))
+        has_non_single = any(normalize_kind(row.action.kind) != "Single" for row in scored)
+        if not (opp_one_card and has_non_single):
+            singles = [row for row in scored if normalize_kind(row.action.kind) == "Single"]
+            if singles and not any(normalize_kind(item.action.kind) == "Single" for item in selected):
+                singles_by_break = sorted(singles, key=lambda row: (break_cost(row), strength(row), -row.score))
+                add(singles_by_break[0])
+
         for row in scored:
             add(row)
             if len(selected) >= 5:
                 break
 
-        selected_keys = {key(row) for row in selected}
-        return selected + [row for row in scored if key(row) not in selected_keys]
+        # Guarantee non-bomb-breaking multi-card alternatives stay in prime slots
+        # whenever a bomb-breaking sequence or triple entered the top-5 anchors.
+        clean_extras: list[ScoredAction] = []
+        if sequences and not is_clean(sequences[0]):
+            clean_seq = next((row for row in sequences if is_clean(row)), None)
+            if clean_seq is not None and key(clean_seq) not in used:
+                clean_extras.append(clean_seq)
+                used.add(key(clean_seq))
+        if triples and not is_clean(triples[0]):
+            clean_tri = next((row for row in triples if is_clean(row)), None)
+            if clean_tri is not None and key(clean_tri) not in used:
+                clean_extras.append(clean_tri)
+                used.add(key(clean_tri))
+        if not is_clean(scored[0]):
+            clean_any = next(
+                (row for row in scored if not is_bomb_kind(row.action.kind) and is_clean(row)),
+                None,
+            )
+            if clean_any is not None and key(clean_any) not in used:
+                clean_extras.append(clean_any)
+                used.add(key(clean_any))
+
+        selected_with_clean = selected + clean_extras
+        selected_keys = {key(row) for row in selected_with_clean}
+        return selected_with_clean + [row for row in scored if key(row) not in selected_keys]
 
     def _apply_lead_top5_coverage_topk(self, scored: list[ScoredAction], ctx: RetrievalContext, top_k: int) -> list[ScoredAction]:
         """Return the same lead-covered top-k prefix without sorting every scored action."""
@@ -1856,28 +1978,11 @@ class StructuralCandidateRanker:
         def break_cost(row: ScoredAction) -> float:
             return float(row.details.get("break_group_penalty", 0.0)) + float(row.details.get("low_break_preference_penalty", 0.0))
 
-        add(max(scored, key=lambda row: row.score))
+        def is_clean(row: ScoredAction) -> bool:
+            return float(row.details.get("break_group_penalty", 0.0)) < 16.0
 
-        singles = [row for row in scored if normalize_kind(row.action.kind) == "Single"]
-        singles_by_break = sorted(singles, key=lambda row: (break_cost(row), strength(row), -row.score))
-        seen_single_ranks: set[str | None] = set()
-        for row in singles_by_break:
-            if row.action.rank in seen_single_ranks:
-                continue
-            add(row)
-            seen_single_ranks.add(row.action.rank)
-            if sum(1 for item in selected if normalize_kind(item.action.kind) == "Single") >= 2:
-                break
-
-        pairs = [row for row in scored if normalize_kind(row.action.kind) == "Pair"]
-        pairs_by_break = sorted(pairs, key=lambda row: (break_cost(row), strength(row), -row.score))
-        seen_pair_ranks: set[str | None] = set()
-        for row in pairs_by_break:
-            if row.action.rank in seen_pair_ranks:
-                continue
-            add(row)
-            seen_pair_ranks.add(row.action.rank)
-            break
+        best_overall = max(scored, key=lambda row: row.score)
+        add(best_overall)
 
         sequence = max(
             (row for row in scored if normalize_kind(row.action.kind) in {"Straight", "StraightPair", "StraightTriple"}),
@@ -1893,9 +1998,68 @@ class StructuralCandidateRanker:
         )
         add(triple)
 
-        selected_keys = {key(row) for row in selected}
-        fill = heapq.nlargest(top_k + len(selected), scored, key=lambda row: row.score)
+        pairs = [row for row in scored if normalize_kind(row.action.kind) == "Pair"]
+        if pairs:
+            pairs_by_break = sorted(pairs, key=lambda row: (break_cost(row), strength(row), -row.score))
+            add(pairs_by_break[0])
+
+        opp_one_card = any(ctx.public_counts[rel] == 1 for rel in (1, 3))
+        has_non_single = any(normalize_kind(row.action.kind) != "Single" for row in scored)
+        if not (opp_one_card and has_non_single):
+            singles = [row for row in scored if normalize_kind(row.action.kind) == "Single"]
+            if singles and not any(normalize_kind(item.action.kind) == "Single" for item in selected):
+                singles_by_break = sorted(singles, key=lambda row: (break_cost(row), strength(row), -row.score))
+                add(singles_by_break[0])
+
         out = list(selected)
+        selected_keys = {key(row) for row in out}
+
+        def add_clean_anchor(row: ScoredAction | None) -> None:
+            if row is None or len(out) >= top_k:
+                return
+            rk = key(row)
+            if rk in selected_keys:
+                return
+            out.append(row)
+            selected_keys.add(rk)
+
+        if sequence is not None and not is_clean(sequence):
+            clean_seq = max(
+                (
+                    row
+                    for row in scored
+                    if normalize_kind(row.action.kind) in {"Straight", "StraightPair", "StraightTriple"}
+                    and is_clean(row)
+                ),
+                key=lambda row: row.score,
+                default=None,
+            )
+            add_clean_anchor(clean_seq)
+        if triple is not None and not is_clean(triple):
+            clean_tri = max(
+                (
+                    row
+                    for row in scored
+                    if normalize_kind(row.action.kind) in {"Triple", "TriplePlus"}
+                    and is_clean(row)
+                ),
+                key=lambda row: row.score,
+                default=None,
+            )
+            add_clean_anchor(clean_tri)
+        if not is_clean(best_overall):
+            clean_any = max(
+                (
+                    row
+                    for row in scored
+                    if not is_bomb_kind(row.action.kind) and is_clean(row)
+                ),
+                key=lambda row: row.score,
+                default=None,
+            )
+            add_clean_anchor(clean_any)
+
+        fill = heapq.nlargest(top_k + len(out), scored, key=lambda row: row.score)
         for row in fill:
             if key(row) in selected_keys:
                 continue
@@ -1904,7 +2068,889 @@ class StructuralCandidateRanker:
                 break
         return out
 
+    @staticmethod
+    def _natural_triple_plus_kicker_rank(
+        action: ActionCandidate,
+        wild_card: str | None,
+    ) -> str | None:
+        if normalize_kind(action.kind) != "TriplePlus" or action.size != 5 or not action.rank:
+            return None
+        if wild_card and wild_card in action.cards:
+            return None
+        counts = Counter(card_rank(card) for card in action.cards)
+        if counts.get(action.rank) != 3:
+            return None
+        kickers = [rank for rank, count in counts.items() if rank != action.rank and count == 2]
+        return kickers[0] if len(kickers) == 1 else None
 
-# Vendored for Guance danks_v3 from DanKS-Train versions/v3/DanKS/retrieval/ranker.py
-# reference commit c618f537c7a83c77b76c3082985e42efff67ec02; original sha256 e47f90e91a8c9ab02c4f470cc33b8c7ae642df0dc5380e8d337a79b22ba8d262;
+    @staticmethod
+    def _broken_natural_bomb_count(
+        action: ActionCandidate,
+        natural_bomb_ranks: dict[str, int],
+        wild_card: str | None,
+    ) -> int:
+        if not natural_bomb_ranks or is_bomb_kind(action.kind):
+            return 0
+        used = Counter(card_rank(card) for card in action.cards if card != wild_card)
+        return sum(
+            1
+            for rank, total in natural_bomb_ranks.items()
+            if 0 < used.get(rank, 0) < total
+        )
+
+    @staticmethod
+    def _residual_partition_from_before(
+        before_partition: Partition,
+        action_cards: tuple[str, ...],
+        after_key: tuple[str, ...],
+        ctx: RetrievalContext,
+    ) -> Partition:
+        """Build a fast O(|hand|) valid exact-cover partition when hard deadline fires."""
+
+        if not after_key:
+            return Partition(groups=(), mode="hard_budget_residual")
+        need_remove = Counter(action_cards)
+        residual_groups: list[CardGroup] = []
+        for group in before_partition.groups:
+            if not any(need_remove.get(card, 0) > 0 for card in group.cards):
+                residual_groups.append(group)
+                continue
+            leftover: list[str] = []
+            for card in group.cards:
+                if need_remove.get(card, 0) > 0:
+                    need_remove[card] -= 1
+                else:
+                    leftover.append(card)
+            for card in leftover:
+                residual_groups.append(_make_group("Single", (card,), ctx, card_rank(card)))
+        if sum(need_remove.values()) != 0:
+            return Partition(
+                groups=tuple(_make_group("Single", (card,), ctx, card_rank(card)) for card in after_key),
+                mode="hard_budget_residual",
+            )
+        residual_cards = Counter(card for group in residual_groups for card in group.cards)
+        if residual_cards != Counter(after_key):
+            return Partition(
+                groups=tuple(_make_group("Single", (card,), ctx, card_rank(card)) for card in after_key),
+                mode="hard_budget_residual",
+            )
+        return Partition(groups=tuple(residual_groups), mode="hard_budget_residual")
+
+    def _prefilter_actions_intent_preserving(
+        self,
+        actions: list[ActionCandidate],
+        hand: tuple[str, ...],
+        ctx: RetrievalContext,
+        budget: RetrievalBudget,
+        top_k: int | None,
+        action_static_features: dict[int, tuple[float, float, float, float, float, float]] | None,
+        before_parts: list[Partition],
+    ) -> list[ActionCandidate]:
+        """Deduplicate suit variants and cap tactical bombs without starving ordinary plays."""
+
+        limit = budget.action_limit
+        if limit <= 0 or len(actions) <= limit:
+            return actions
+        target = min(len(actions), max(limit, (top_k or 0) * 4, 48))
+        is_lead = normalize_kind(ctx.current_kind) == "Lead"
+        wild_card = heart_level_card(ctx.cur_rank)
+        natural_rank_counts = Counter(
+            card_rank(card) for card in hand if card != wild_card
+        )
+        natural_bomb_ranks = {
+            rank: count for rank, count in natural_rank_counts.items() if count >= 4
+        }
+        before_steps = min((part.hand_count for part in before_parts), default=len(hand))
+        break_proxy_cache = self._batch_break_group_penalties(actions, before_parts)
+
+        natural_lead_cards: set[tuple[str, ...]] = set()
+        if is_lead:
+            for partition in before_parts:
+                for group in partition.groups:
+                    kind = normalize_kind(group.kind)
+                    if kind not in {"Bomb", "StraightFlush", "FourKings"} and group.cards:
+                        natural_lead_cards.add(tuple(sorted(group.cards, key=card_sort_key)))
+
+        wild_used_cache: dict[int, int] = {}
+        broken_bomb_cache: dict[int, int] = {}
+        kicker_cache: dict[int, str | None] = {}
+        steps_cache: dict[int, int] = {}
+        prefilter_score_cache: dict[int, float] = {}
+        current_control_cache: dict[int, float] = {}
+        spend_penalty_cache: dict[int, float] = {}
+        rank_strength_cache: dict[int, float] = {}
+
+        for action in actions:
+            idx = action.index
+            kind = normalize_kind(action.kind)
+            wild_used = action.cards.count(wild_card) if wild_card else 0
+            broken_bombs = self._broken_natural_bomb_count(action, natural_bomb_ranks, wild_card)
+            kicker_rank = self._natural_triple_plus_kicker_rank(action, wild_card)
+            wild_used_cache[idx] = wild_used
+            broken_bomb_cache[idx] = broken_bombs
+            kicker_cache[idx] = kicker_rank
+
+            if kind == "PASS":
+                steps = before_steps
+                asset = 0.0
+                break_pen = 0.0
+            else:
+                break_pen = float(break_proxy_cache.get(idx, 0.0))
+                break_debt = min(4, int(break_pen / 2.5))
+                steps = max(0, int(before_steps) - 1 + break_debt)
+                asset = -100.0 * break_pen + 2.0 * float(action.size)
+            steps_cache[idx] = steps
+
+            static_features = (action_static_features or {}).get(idx)
+            if static_features is None:
+                r_strength = (
+                    float(rank_strength(action.rank, ctx.cur_rank, ctx.remaining_detail))
+                    if action.rank and kind != "PASS"
+                    else 0.0
+                )
+                current_control = current_control_value(action, ctx)
+                lead_action = lead_action_value(action, ctx)
+                spend_penalty = action_spend_penalty(action, ctx)
+                escape_penalty = escape_risk_penalty_from_current_control(action, ctx, current_control)
+                overcall_penalty = teammate_overcall_penalty(action, ctx)
+            else:
+                r_strength, current_control, lead_action, spend_penalty, escape_penalty, overcall_penalty = static_features
+            local_score = self._approx_action_score_from_features(
+                action,
+                r_strength,
+                current_control,
+                lead_action,
+                spend_penalty,
+                escape_penalty,
+                overcall_penalty,
+                ctx,
+            )
+            score = self._approx_prefilter_score(
+                action,
+                (steps, asset),
+                ctx,
+                local_score=local_score,
+            )
+            # Mildly discourage gratuitous wildcard / bomb-breaking variants in prefilter tie-breaks.
+            if not is_bomb_kind(kind):
+                score -= 6.0 * float(wild_used) + 12.0 * float(broken_bombs)
+            prefilter_score_cache[idx] = score
+            current_control_cache[idx] = current_control
+            spend_penalty_cache[idx] = spend_penalty
+            rank_strength_cache[idx] = r_strength
+
+        # Collapse physical suit permutations inside identical structural buckets.
+        buckets: dict[tuple, list[ActionCandidate]] = {}
+        for action in actions:
+            idx = action.index
+            kind = normalize_kind(action.kind)
+            if kind == "TriplePlus":
+                bkey = (
+                    kind,
+                    action.rank,
+                    kicker_cache[idx],
+                    wild_used_cache[idx],
+                    broken_bomb_cache[idx],
+                )
+            else:
+                bkey = (
+                    kind,
+                    action.rank,
+                    action.size,
+                    wild_used_cache[idx],
+                    broken_bomb_cache[idx],
+                )
+            buckets.setdefault(bkey, []).append(action)
+
+        deduped: list[ActionCandidate] = []
+        bucket_cap = budget.max_per_structural_bucket
+        for bkey, members in buckets.items():
+            members.sort(
+                key=lambda a: (
+                    float(break_proxy_cache.get(a.index, 0.0)),
+                    spend_penalty_cache[a.index],
+                    -prefilter_score_cache[a.index],
+                    a.index,
+                )
+            )
+            cap = 1 if bkey[0] == "TriplePlus" and bkey[2] is not None else bucket_cap
+            deduped.extend(members[:cap])
+
+        selected: list[ActionCandidate] = []
+        seen: set[int] = set()
+
+        def take(action: ActionCandidate) -> bool:
+            if action.index in seen or len(selected) >= target:
+                return False
+            seen.add(action.index)
+            selected.append(action)
+            return True
+
+        # Tier 1: Unconditional tactical invariants (PASS and immediate finishes).
+        for action in actions:
+            if normalize_kind(action.kind) == "PASS" or action.size >= len(hand):
+                take(action)
+
+        # Tier 2: Capped tactical bombs & high controls (never starve ordinary plays).
+        four_kings = [a for a in deduped if normalize_kind(a.kind) == "FourKings"]
+        for action in four_kings[:1]:
+            take(action)
+
+        sf_actions = [a for a in deduped if normalize_kind(a.kind) == "StraightFlush"]
+        sf_actions.sort(
+            key=lambda a: (
+                wild_used_cache[a.index],
+                float(break_proxy_cache.get(a.index, 0.0)),
+                -prefilter_score_cache[a.index],
+            )
+        )
+        sf_taken = 0
+        sf_ranks_seen: set[tuple[str | None, int]] = set()
+        for action in sf_actions:
+            if sf_taken >= budget.max_sf_essential:
+                break
+            sig = (action.rank, wild_used_cache[action.index])
+            if sig in sf_ranks_seen:
+                continue
+            if take(action):
+                sf_ranks_seen.add(sig)
+                sf_taken += 1
+
+        bomb_actions = [a for a in deduped if normalize_kind(a.kind) == "Bomb"]
+        # Keep both smallest-sufficient low-spend bombs and strongest bombs.
+        bombs_cheap = sorted(
+            bomb_actions,
+            key=lambda a: (
+                wild_used_cache[a.index],
+                a.size,
+                rank_strength_cache[a.index],
+                float(break_proxy_cache.get(a.index, 0.0)),
+            ),
+        )
+        bombs_strong = sorted(
+            bomb_actions,
+            key=lambda a: (
+                -a.size,
+                wild_used_cache[a.index],
+                -rank_strength_cache[a.index],
+                -prefilter_score_cache[a.index],
+            ),
+        )
+        bomb_taken = 0
+        half_bombs = max(1, budget.max_bomb_essential // 2)
+        for action in bombs_cheap:
+            if bomb_taken >= half_bombs:
+                break
+            if take(action):
+                bomb_taken += 1
+        for action in bombs_strong:
+            if bomb_taken >= budget.max_bomb_essential:
+                break
+            if take(action):
+                bomb_taken += 1
+
+        high_ctrl = [
+            a
+            for a in deduped
+            if not is_bomb_kind(a.kind)
+            and normalize_kind(a.kind) != "PASS"
+            and current_control_cache[a.index] >= 75.0
+        ]
+        high_ctrl.sort(
+            key=lambda a: (
+                wild_used_cache[a.index],
+                broken_bomb_cache[a.index],
+                float(break_proxy_cache.get(a.index, 0.0)),
+                -prefilter_score_cache[a.index],
+            )
+        )
+        ctrl_taken = 0
+        for action in high_ctrl:
+            if ctrl_taken >= budget.max_control_essential:
+                break
+            if take(action):
+                ctrl_taken += 1
+
+        # Tier 3: Intent-preserving ordinary move coverage.
+        ordinary = [
+            a
+            for a in deduped
+            if not is_bomb_kind(a.kind) and normalize_kind(a.kind) != "PASS"
+        ]
+        if is_lead:
+            # 3a. Whole groups already appearing in the before-hand partition.
+            natural_matches = [
+                a
+                for a in ordinary
+                if tuple(sorted(a.cards, key=card_sort_key)) in natural_lead_cards
+            ]
+            natural_matches.sort(
+                key=lambda a: (
+                    wild_used_cache[a.index],
+                    broken_bomb_cache[a.index],
+                    float(break_proxy_cache.get(a.index, 0.0)),
+                    -prefilter_score_cache[a.index],
+                )
+            )
+            for action in natural_matches[:24]:
+                take(action)
+
+            # 3b. Singles & Pairs (mirror _apply_lead_top5_coverage: low break, distinct ranks).
+            for kind_name, quota in (("Single", 12), ("Pair", 12)):
+                same = [a for a in ordinary if normalize_kind(a.kind) == kind_name]
+                same.sort(
+                    key=lambda a: (
+                        wild_used_cache[a.index],
+                        broken_bomb_cache[a.index],
+                        float(break_proxy_cache.get(a.index, 0.0)),
+                        rank_strength_cache[a.index],
+                        -prefilter_score_cache[a.index],
+                    )
+                )
+                seen_ranks: set[str | None] = set()
+                taken_k = 0
+                for action in same:
+                    if taken_k >= quota - 2:
+                        break
+                    if action.rank in seen_ranks:
+                        continue
+                    if take(action):
+                        seen_ranks.add(action.rank)
+                        taken_k += 1
+                # Also retain top-strength high single/pair controls.
+                for action in sorted(same, key=lambda a: (-rank_strength_cache[a.index], float(break_proxy_cache.get(a.index, 0.0))))[:2]:
+                    take(action)
+
+            # 3c. Triple & TriplePlus (prioritize natural 0-wildcard & low-break).
+            triples = [a for a in ordinary if normalize_kind(a.kind) in {"Triple", "TriplePlus"}]
+            triples.sort(
+                key=lambda a: (
+                    wild_used_cache[a.index],
+                    broken_bomb_cache[a.index],
+                    float(break_proxy_cache.get(a.index, 0.0)),
+                    -prefilter_score_cache[a.index],
+                )
+            )
+            seen_triple_sig: set[tuple[str, str | None, str | None]] = set()
+            triple_taken = 0
+            for action in triples:
+                if triple_taken >= 24:
+                    break
+                sig = (normalize_kind(action.kind), action.rank, kicker_cache[action.index])
+                if sig in seen_triple_sig:
+                    continue
+                if take(action):
+                    seen_triple_sig.add(sig)
+                    triple_taken += 1
+
+            # 3d. Sequences: Straight, StraightPair, StraightTriple (prefer natural 0-wildcard first).
+            for seq_kind, quota in (("Straight", 16), ("StraightPair", 12), ("StraightTriple", 10)):
+                seqs = [a for a in ordinary if normalize_kind(a.kind) == seq_kind]
+                seqs.sort(
+                    key=lambda a: (
+                        wild_used_cache[a.index],
+                        broken_bomb_cache[a.index],
+                        float(break_proxy_cache.get(a.index, 0.0)),
+                        -prefilter_score_cache[a.index],
+                    )
+                )
+                seen_seq_ranks: set[tuple[str | None, int]] = set()
+                taken_s = 0
+                for action in seqs:
+                    if taken_s >= quota:
+                        break
+                    sig = (action.rank, wild_used_cache[action.index])
+                    if sig in seen_seq_ranks:
+                        continue
+                    if take(action):
+                        seen_seq_ranks.add(sig)
+                        taken_s += 1
+        else:
+            # Follow: prioritize low-wildcard, low-break ordinary responses across all legal ranks.
+            ordinary_sorted = sorted(
+                ordinary,
+                key=lambda a: (
+                    wild_used_cache[a.index],
+                    broken_bomb_cache[a.index],
+                    float(break_proxy_cache.get(a.index, 0.0)),
+                    spend_penalty_cache[a.index],
+                    -prefilter_score_cache[a.index],
+                ),
+            )
+            seen_follow_sig: set[tuple[str, str | None, str | None, int]] = set()
+            follow_quota = max(32, int(target * 0.65))
+            taken_f = 0
+            for action in ordinary_sorted:
+                if taken_f >= follow_quota:
+                    break
+                sig = (
+                    normalize_kind(action.kind),
+                    action.rank,
+                    kicker_cache[action.index],
+                    wild_used_cache[action.index],
+                )
+                if sig in seen_follow_sig:
+                    continue
+                if take(action):
+                    seen_follow_sig.add(sig)
+                    taken_f += 1
+
+        # Tier 4: Fill remaining quota from deduplicated pool by prefilter score, then full pool.
+        non_pass_steps = [steps_cache[a.index] for a in deduped if normalize_kind(a.kind) != "PASS"]
+        best_steps = min(non_pass_steps) if non_pass_steps else 0
+        ranked_deduped = sorted(
+            deduped,
+            key=lambda a: (
+                0 if (normalize_kind(a.kind) != "PASS" and steps_cache[a.index] <= best_steps + 2) else 1,
+                -prefilter_score_cache[a.index],
+                a.index,
+            ),
+        )
+        for action in ranked_deduped:
+            if len(selected) >= target:
+                break
+            take(action)
+
+        if len(selected) < target:
+            for action in sorted(actions, key=lambda a: (-prefilter_score_cache[a.index], a.index)):
+                if len(selected) >= target:
+                    break
+                take(action)
+
+        return selected
+
+    def _rank_budgeted(
+        self,
+        hand_cards: list[str],
+        legal_actions: list[dict[str, Any] | ActionCandidate] | None,
+        context: RetrievalContext | dict[str, Any],
+        *,
+        top_k: int | None,
+        approximate_top_k: bool,
+        budget: RetrievalBudget,
+    ) -> list[ScoredAction]:
+        rank_started = time.perf_counter()
+        self._native_selected_input_cache.clear()
+        hand = normalize_cards(hand_cards)
+        hand_counts: Counter[str] = Counter(hand)
+        ctx = self._context_with_hand(context, hand)
+        if not legal_actions:
+            legal_actions = list(self.action_generator.generate(hand, ctx))
+        actions = [normalize_action(raw_action, i) for i, raw_action in enumerate(legal_actions)]
+        original_action_count = len(actions)
+
+        total_budget = budget.time_budget_sec
+        soft_deadline = (
+            rank_started + total_budget * budget.soft_budget_ratio
+            if total_budget is not None
+            else None
+        )
+        hard_deadline = (
+            rank_started + total_budget * budget.hard_budget_ratio
+            if total_budget is not None
+            else None
+        )
+        degradation_stage = 0
+
+        has_normal_response = any(
+            action.kind != "PASS" and not is_bomb_kind(action.kind)
+            for action in actions
+        )
+        has_bomb_response = any(is_bomb_kind(action.kind) for action in actions)
+        only_bomb_response = float(
+            normalize_kind(ctx.current_kind) != "Lead"
+            and has_bomb_response
+            and not has_normal_response
+        )
+        action_static_features = self._batch_action_static_features(actions, ctx)
+        partition_limit = self._partition_limit(ctx) or 8
+        wild_card = heart_level_card(ctx.cur_rank)
+        wild_count = hand.count(wild_card) if wild_card else 0
+        native_avail = native_cover.available()
+        eff_threshold = budget.effective_exhaustive_threshold(
+            native_available=native_avail,
+            wild_count=wild_count,
+        )
+        eff_beam_width = budget.effective_beam_width(native_available=native_avail)
+
+        masked_super_groups: tuple[tuple[CardGroup, int, int], ...] | None = None
+        super_groups_list: list[CardGroup] | None = None
+        prepared_batch_inputs = None
+        if isinstance(self.partitioner, FullSearchPartitioner):
+            masked_super_groups = self.partitioner.prepare_masked_super_groups(hand, ctx)
+            super_groups_list = [group for group, _, _ in masked_super_groups]
+            if native_avail and budget.enable_native_accelerators:
+                try:
+                    prepared_batch_inputs = self.partitioner._cover_search_inputs(
+                        list(hand),
+                        ctx,
+                        include_priority=True,
+                        include_python_buckets=False,
+                        precomputed_groups=super_groups_list,
+                    )
+                except Exception:
+                    prepared_batch_inputs = None
+
+        # Compute before-hand partitions once (shared by prefilter and main ranking).
+        hand_key = tuple(hand)
+        before_deadline = soft_deadline if soft_deadline is not None else hard_deadline
+        if isinstance(self.partitioner, FullSearchPartitioner):
+            before_partitions = self.partitioner.generate_top(
+                hand,
+                ctx,
+                partition_limit,
+                deadline=before_deadline,
+                precomputed_groups=super_groups_list,
+                beam_width_override=(
+                    budget.prefilter_beam_width
+                    if len(actions) > budget.action_limit > 0
+                    else budget.small_batch_beam_width
+                    if len(actions) <= budget.small_batch_after_hand_limit
+                    else eff_beam_width
+                ),
+                exhaustive_threshold_override=eff_threshold,
+            )
+        else:
+            before_partitions = self.partitioner.generate(hand, ctx, partition_limit)
+
+        approximated_actions = False
+        if budget.action_limit > 0 and len(actions) > budget.action_limit:
+            if budget.intent_preserving_prefilter:
+                actions = self._prefilter_actions_intent_preserving(
+                    actions,
+                    hand_key,
+                    ctx,
+                    budget,
+                    top_k,
+                    action_static_features,
+                    before_partitions,
+                )
+            else:
+                actions = self._prefilter_actions_approx(
+                    actions,
+                    hand_key,
+                    hand_counts,
+                    ctx,
+                    budget.action_limit,
+                    top_k,
+                    action_static_features,
+                    prepared_batch_inputs,
+                )
+            approximated_actions = True
+
+        shared_scorer = PartitionScorer(ctx, self.weights, self.break_profile)
+        before_primary_kind = self._primary_retake_kind(ctx, ActionCandidate(-1, "PASS", (), "PASS"))
+        tempo_ctx = build_tempo_context(ctx)
+        before_partition, _before_score, _before_parts = self._best_partition(
+            before_partitions, ctx, before_primary_kind, shared_scorer
+        )
+        break_penalties = self._batch_break_group_penalties(actions, before_partitions)
+        before_min_steps = float(before_partition.hand_count)
+        alpha_carry = carry_role_factor(before_partition, ctx)
+        is_lead_trick = normalize_kind(ctx.current_kind) == "Lead"
+
+        after_hand_by_action_cards = batch_after_hands_by_action_cards(hand, actions, hand_counts)
+        action_after_primary: dict[int, tuple[tuple[str, ...], str]] = {}
+        for action in actions:
+            if action.kind == "PASS":
+                after_key = hand_key
+            else:
+                after_key = after_hand_by_action_cards.get(action.cards)
+                if after_key is None:
+                    after_key = tuple(remove_cards_from_hand(hand, action.cards, hand_counts))
+                    after_hand_by_action_cards[action.cards] = after_key
+            action_after_primary[action.index] = (after_key, self._primary_retake_kind(ctx, action))
+
+        partitions_by_after_hand: dict[tuple[str, ...], list[Partition] | NativePartitionCovers] = {
+            hand_key: before_partitions,
+        }
+        unique_after_order = [
+            key
+            for key in dict.fromkeys(key for key, _kind in action_after_primary.values())
+            if key != hand_key and len(key) > 0
+        ]
+        total_after_hands = len(unique_after_order)
+        eff_beam_width = budget.effective_beam_width(
+            native_available=native_avail,
+            total_after_hands=total_after_hands,
+        )
+        evaluated_after_hands = 0
+        chunk_size = budget.chunk_size
+
+        for start_idx in range(0, total_after_hands, chunk_size):
+            now = time.perf_counter()
+            if hard_deadline is not None and now >= hard_deadline:
+                degradation_stage = 2
+                break
+            if soft_deadline is not None and now >= soft_deadline:
+                degradation_stage = max(degradation_stage, 1)
+
+            chunk = unique_after_order[start_idx : start_idx + chunk_size]
+            if degradation_stage >= 1:
+                chunk_beam_width = budget.degraded_beam_width
+                chunk_max_partitions = min(partition_limit, budget.degraded_max_partitions)
+                chunk_exhaustive_threshold = 0
+            else:
+                chunk_beam_width = eff_beam_width
+                chunk_max_partitions = partition_limit
+                chunk_exhaustive_threshold = eff_threshold
+
+            if isinstance(self.partitioner, FullSearchPartitioner) and native_avail:
+                small_keys = [k for k in chunk if len(k) <= chunk_exhaustive_threshold]
+                large_keys = [k for k in chunk if len(k) > chunk_exhaustive_threshold]
+                if small_keys:
+                    partitions_by_after_hand.update(
+                        self.partitioner.generate_top_native_batch(
+                            hand_key,
+                            small_keys,
+                            ctx,
+                            chunk_max_partitions,
+                            prepared_inputs=prepared_batch_inputs,
+                            force_native_select=budget.enable_native_accelerators,
+                        )
+                    )
+                if large_keys:
+                    if hard_deadline is not None and time.perf_counter() >= hard_deadline:
+                        degradation_stage = 2
+                        break
+                    partitions_by_after_hand.update(
+                        self.partitioner.generate_top_beam_batch(
+                            hand_key,
+                            large_keys,
+                            ctx,
+                            chunk_max_partitions,
+                            prepared_inputs=prepared_batch_inputs,
+                            beam_width=chunk_beam_width,
+                            force_super_batch=budget.enable_native_accelerators,
+                            deadline=hard_deadline,
+                        )
+                    )
+
+            for key in chunk:
+                if key in partitions_by_after_hand:
+                    evaluated_after_hands += 1
+                    continue
+                now_item = time.perf_counter()
+                if hard_deadline is not None and now_item >= hard_deadline:
+                    degradation_stage = 2
+                    break
+                if soft_deadline is not None and now_item >= soft_deadline and degradation_stage == 0:
+                    degradation_stage = 1
+                    chunk_beam_width = budget.degraded_beam_width
+                    chunk_max_partitions = min(partition_limit, budget.degraded_max_partitions)
+                    chunk_exhaustive_threshold = 0
+                if isinstance(self.partitioner, FullSearchPartitioner):
+                    sub_groups = (
+                        self.partitioner.filter_masked_super_groups(masked_super_groups, key)
+                        if masked_super_groups is not None
+                        else None
+                    )
+                    partitions_by_after_hand[key] = self.partitioner.generate_top(
+                        key,
+                        ctx,
+                        chunk_max_partitions,
+                        deadline=hard_deadline,
+                        precomputed_groups=sub_groups,
+                        beam_width_override=chunk_beam_width,
+                        exhaustive_threshold_override=chunk_exhaustive_threshold,
+                    )
+                else:
+                    partitions_by_after_hand[key] = self.partitioner.generate(
+                        key, ctx, chunk_max_partitions
+                    )
+                evaluated_after_hands += 1
+            if degradation_stage >= 2:
+                break
+
+        best_by_after_and_kind: dict[tuple[tuple[str, ...], str], tuple[Partition, float, dict[str, float]]] = {
+            (hand_key, before_primary_kind): (before_partition, _before_score, _before_parts),
+        }
+        if native_avail and budget.enable_native_accelerators:
+            needed_best_keys = [
+                best_key
+                for best_key in dict.fromkeys(action_after_primary.values())
+                if best_key not in best_by_after_and_kind
+                and best_key[0] in partitions_by_after_hand
+            ]
+            if needed_best_keys:
+                best_by_after_and_kind.update(
+                    self._batch_best_selected_partitions(
+                        needed_best_keys,
+                        partitions_by_after_hand,
+                        shared_scorer,
+                        force_enabled=True,
+                    )
+                )
+        tempo_features_by_best_key = {}
+        scored: list[ScoredAction] = []
+        residual_fallback_count = 0
+
+        for action in actions:
+            after_key, primary_kind = action_after_primary[action.index]
+            best_key = (after_key, primary_kind)
+            best = best_by_after_and_kind.get(best_key)
+            if best is None:
+                if not after_key:
+                    empty = Partition(groups=(), mode="empty_hand")
+                    total_e, parts_e = shared_scorer.score(empty, primary_kind)
+                    best = (empty, total_e, parts_e)
+                else:
+                    partitions = partitions_by_after_hand.get(after_key)
+                    if partitions is None:
+                        residual_fallback_count += 1
+                        fallback_part = self._residual_partition_from_before(
+                            before_partition, action.cards, after_key, ctx
+                        )
+                        best = self._best_partition([fallback_part], ctx, primary_kind, shared_scorer)
+                    else:
+                        if isinstance(partitions, NativePartitionCovers):
+                            partitions = partitions.materialize()
+                            partitions_by_after_hand[after_key] = partitions
+                        best = self._best_partition(partitions, ctx, primary_kind, shared_scorer)
+                best_by_after_and_kind[best_key] = best
+
+            best_partition, best_score, best_parts = best
+            static_features = action_static_features.get(action.index)
+            if static_features is None:
+                current_control = current_control_value(action, ctx)
+                lead_action = lead_action_value(action, ctx)
+                spend_penalty = action_spend_penalty(action, ctx)
+                escape_penalty = escape_risk_penalty_from_current_control(action, ctx, current_control)
+                overcall_penalty = teammate_overcall_penalty(action, ctx)
+            else:
+                _rank_score, current_control, lead_action, spend_penalty, escape_penalty, overcall_penalty = static_features
+            best_score += self.weights.current_control * current_control
+            best_score += self.weights.lead_action * lead_action
+            is_immediate_finish = action.kind != "PASS" and not after_key
+            if is_immediate_finish:
+                spend_penalty = 0.0
+                overcall_penalty = 0.0
+                pass_penalty = 0.0
+                break_penalty = 0.0
+                escape_penalty = 0.0
+                best_score += IMMEDIATE_FINISH_BONUS
+            else:
+                if action.kind in {"Bomb", "StraightFlush", "FourKings"}:
+                    bomb_spend_scale = max(0.35, 1.0 - 0.50 * tempo_ctx.must_block)
+                    if best_partition.hand_count == 1 and normalize_kind(ctx.current_kind) != "Lead":
+                        bomb_spend_scale = min(bomb_spend_scale, 0.25)
+                    best_score -= self.weights.bomb_spend * spend_penalty * bomb_spend_scale
+                else:
+                    best_score -= self.weights.control_spend * spend_penalty
+                best_score -= self.weights.teammate_overcall * overcall_penalty
+                pass_penalty = 0.0
+                if action.kind == "PASS":
+                    pass_penalty = pass_pressure_penalty(ctx)
+                    best_score -= self.weights.pass_pressure * pass_penalty
+                break_penalty = break_penalties.get(action.index, 0.0)
+                best_score -= self.weights.break_group * break_penalty
+                best_score -= self.weights.escape_risk * escape_penalty
+            cached_tempo_features = tempo_features_by_best_key.get(best_key)
+            if cached_tempo_features is None:
+                retake_count = best_parts.get("retake_count_value")
+                if retake_count is None:
+                    retake_count = shared_scorer.retake_count_value(best_partition)
+                cached_tempo_features = tempo_features_from_context(
+                    best_partition,
+                    tempo_ctx,
+                    retake_count=retake_count,
+                )
+                tempo_features_by_best_key[best_key] = cached_tempo_features
+            tempo_score, action_tempo_features = tempo_action_value_from_context(
+                action,
+                cached_tempo_features,
+                tempo_ctx,
+                before_min_steps=before_min_steps,
+                current_control=current_control / 100.0,
+            )
+            best_score += self.weights.tempo * tempo_score
+            if not is_immediate_finish:
+                if is_lead_trick:
+                    best_score += posterior_lead_potential(
+                        action, best_partition, before_partition, ctx, alpha_carry=alpha_carry,
+                    )
+                else:
+                    best_score += control_deficit_and_role_potential(
+                        action, best_partition, before_partition, hand_counts, ctx, tempo_ctx, alpha_carry=alpha_carry,
+                    )
+            scored.append(
+                ScoredAction(
+                    action=action,
+                    score=best_score,
+                    partition=best_partition,
+                    hand_count_score=best_parts["hand_count_score"],
+                    card_value_score=best_parts["card_value_score"],
+                    retake_score=best_parts["retake_score"],
+                    details={
+                        "after_hand": after_key,
+                        "partition_mode": best_partition.mode,
+                        "raw_hand_count": best_partition.hand_count,
+                        "effective_hand_count": best_partition.effective_hand_count,
+                        "residue_penalty_score": best_parts["residue_penalty_score"],
+                        "current_control_score": current_control,
+                        "lead_action_score": lead_action,
+                        "spend_penalty": spend_penalty,
+                        "teammate_overcall_penalty": overcall_penalty,
+                        "pass_pressure_penalty": pass_penalty,
+                        "break_group_penalty": break_penalty,
+                        "escape_risk_penalty": escape_penalty,
+                        "tempo_score": tempo_score,
+                        "my_min_steps": action_tempo_features.my_min_steps,
+                        "partner_min_steps": action_tempo_features.partner_min_steps,
+                        "opponent_min_steps_min": action_tempo_features.opponent_min_steps_min,
+                        "opponent_short_pressure": action_tempo_features.opponent_short_pressure,
+                        "my_retake_count": action_tempo_features.my_retake_count,
+                        "partner_follow_help": action_tempo_features.partner_follow_help,
+                        "must_block": action_tempo_features.must_block,
+                        "can_race": action_tempo_features.can_race,
+                        "only_bomb_response": only_bomb_response,
+                    },
+                )
+            )
+
+        if approximate_top_k and top_k is not None and top_k > 0 and normalize_kind(ctx.current_kind) != "Lead":
+            result = tactical_topk(self._dedup_scored_actions(scored, ctx), top_k)
+        else:
+            self._apply_low_break_preference(scored)
+            if top_k is not None and top_k > 0:
+                scored = self._dedup_scored_actions(scored, ctx)
+            if normalize_kind(ctx.current_kind) == "Lead":
+                scored = prune_dominated_lead_candidates(scored, ctx)
+                if top_k is not None and top_k > 0:
+                    scored = self._apply_lead_top5_coverage_topk(scored, ctx, top_k)
+                else:
+                    scored.sort(key=lambda row: row.score, reverse=True)
+                    scored = self._apply_lead_top5_coverage(scored, ctx)
+            elif top_k is not None and top_k > 0 and len(scored) > top_k:
+                scored = tactical_topk(scored, top_k)
+            else:
+                scored.sort(key=lambda row: row.score, reverse=True)
+            result = scored if top_k is None else scored[:top_k]
+
+        elapsed_sec = time.perf_counter() - rank_started
+        self.last_rank_stats = {
+            "actions": len(actions),
+            "original_actions": original_action_count,
+            "approx_action_limit": budget.action_limit,
+            "approximated_actions": approximated_actions,
+            "scored": len(scored),
+            "top_k": top_k,
+            "partition_limit": partition_limit,
+            "hand_size": len(hand),
+            "unique_action_card_sets": len(after_hand_by_action_cards),
+            "unique_after_hands": total_after_hands,
+            "evaluated_after_hands": evaluated_after_hands,
+            "residual_fallback_actions": residual_fallback_count,
+            "degradation_stage": degradation_stage,
+            "budget_hit": degradation_stage > 0,
+            "time_budget_sec": total_budget,
+            "elapsed_sec": elapsed_sec,
+            "native_available": native_avail,
+            "effective_exhaustive_threshold": eff_threshold,
+        }
+        return result
+
+
+# Vendored for Guance danks_v3 from DanKS versions/v3/DanKS/retrieval/ranker.py
+# NewRet-v3 source commit 61256febbabe08d107c2e32305e732ea02553a57 (working tree); original sha256 fe46dbdb990b60c50bde3b38463a8b0b06c878690b238580810cc1f7bc290249;
 # only absolute import roots were rewritten (DanKS./guandan. -> vendored package roots).

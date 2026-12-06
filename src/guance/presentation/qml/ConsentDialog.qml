@@ -14,7 +14,7 @@ Dialog {
     onOpened: consent.checked = false
     function accept() { close() }
     function reject() { close() }
-    background: Rectangle { color: Theme.panel; radius: 16; border.color: Theme.line }
+    background: Rectangle { color: Theme.panelElevated; radius: Theme.radiusLg; border.color: Theme.line }
     contentItem: ColumnLayout {
         spacing: 16
         RowLayout {

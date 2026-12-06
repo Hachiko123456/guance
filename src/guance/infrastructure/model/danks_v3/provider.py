@@ -14,6 +14,7 @@ charset which has no ``+``):
 from __future__ import annotations
 
 import json
+import os
 import shutil
 from pathlib import Path
 from time import perf_counter
@@ -52,6 +53,15 @@ DANKS_V3_EXPECTED_READINESS = {"experimental": True, "production_ready": False,
                                "strength_claim": False}
 DANKS_V3_ARTIFACT_FORMAT = "pt"
 
+# Live-gameplay wall-clock retrieval budget guard (reversible via
+# GUANCE_DANKS_LIVE_BUDGET=0 or overridden by DANKS_RETRIEVAL_BUDGET_SEC).
+# Keeps worst-case double-wildcard opening hands comfortably below the
+# controller's 6.0s free-lead / 2.0s follow InferenceClient timeouts without
+# altering offline synthetic parity runs.
+LIVE_BUDGET_ENV = "GUANCE_DANKS_LIVE_BUDGET"
+LIVE_LEAD_BUDGET_SECONDS = 3.8
+LIVE_FOLLOW_BUDGET_SECONDS = 1.20
+
 # DanKS kind -> shared-validator kind and the Chinese display label.
 _KIND_TO_VALIDATOR = {"Single": "single", "Pair": "pair", "Triple": "triple",
                       "TriplePlus": "full", "Straight": "straight",
@@ -73,6 +83,42 @@ class DanksV3ProviderError(ValueError):
         super().__init__(message or code)
 
 
+def _resolve_live_retrieval_budget(
+    *,
+    free_lead: bool,
+    declared_facts: DeclaredFacts | None,
+):
+    """Return a bounded RetrievalBudget for live-capture requests, or None.
+
+    Precedence:
+    1. Explicit upstream ``DANKS_RETRIEVAL_BUDGET_SEC`` -> return ``None`` so
+       ``StructuralCandidateRanker`` honors ``RetrievalBudget.from_env()``.
+    2. Explicit ``GUANCE_DANKS_LIVE_BUDGET=0/false/no/off`` -> disable live budget.
+    3. Explicit ``GUANCE_DANKS_LIVE_BUDGET=1/true/yes/on`` or live desktop traffic
+       (``declared_facts.history_origin == "live_capture"``) -> enforce
+       ``RetrievalBudget.realtime`` inside the controller's 6.0s lead / 2.0s
+       follow worker timeouts.
+    4. Synthetic/offline parity calls (``synthetic_normal_entry``) with env unset
+       -> ``None`` (unbudgeted exact parity).
+    """
+    if os.environ.get("DANKS_RETRIEVAL_BUDGET_SEC", "").strip():
+        return None
+    raw = os.environ.get(LIVE_BUDGET_ENV, "").strip().lower()
+    if raw in {"0", "false", "no", "off"}:
+        return None
+    enabled = raw in {"1", "true", "yes", "on"} or (
+        declared_facts is not None and declared_facts.history_origin == "live_capture"
+    )
+    if not enabled:
+        return None
+    from .vendor.danks.retrieval.budget import RetrievalBudget
+    return RetrievalBudget.realtime(
+        time_budget_sec=(
+            LIVE_LEAD_BUDGET_SECONDS if free_lead else LIVE_FOLLOW_BUDGET_SECONDS
+        ),
+    )
+
+
 def validate_danks_v3_claims(manifest: ModelManifest) -> None:
     if manifest.classification is None and manifest.readiness is None:
         return
@@ -92,6 +138,7 @@ class DanksV3Advisor:
         self._requested_device = requested_device
         self._loaded: Any = None
         self._engine: Any = None
+        self._last_live_game_key: tuple[str, str] | None = None
         self._closed = False
 
     def load(self) -> ModelMetadata:
@@ -110,10 +157,23 @@ class DanksV3Advisor:
             except DanksV3LoaderError as exc:
                 raise ModelBackendError(exc.code) from None
             self.bundle.verify()
+        # B1 verified optional native acceleration: fail closed when
+        # GUANCE_DANKS_NATIVE=1 cannot initialize both verified extensions;
+        # otherwise use native if present and fall back to pure Python + pool.
+        from .native_loader import DanksV3NativeError, ensure_native_ready
+        try:
+            retrieval_backend = ensure_native_ready()
+        except DanksV3NativeError:
+            raise ModelBackendError("MODEL_UNAVAILABLE") from None
         # Restricted-A optimization: pre-spawn the partition pool at load
-        # time so the first opening request stays inside its budget.
+        # time only when pure Python is active (skipped when native is ready).
         from .optimizations import prewarm_parallel_partitions
         prewarm_parallel_partitions()
+        device_evidence = (
+            "danks.v3.cpu.native"
+            if retrieval_backend == "native"
+            else "danks.v3.cpu.python"
+        )
         return ModelMetadata(
             status="loaded", provider=manifest.provider, backend=manifest.backend,
             runtime=manifest.runtime, runtime_version="",
@@ -125,7 +185,7 @@ class DanksV3Advisor:
             public_self_supported=True,
             requested_device=self._requested_device, actual_device="cpu",
             device_fallback=False, device_reason="cpu_only_runtime",
-            device_evidence="danks.v3.cpu.loader.no.gpu.runtime",
+            device_evidence=device_evidence,
             input_contract=manifest.input_contract,
             output_contract=manifest.output_contract,
             wire_input_contract=PUBLIC_GAME_CONTRACT,
@@ -304,7 +364,20 @@ class DanksV3Advisor:
             if exc.code == "FOLLOW_TARGET_UNSUPPORTED":
                 raise ModelBackendError("MODEL_INPUT_UNSUPPORTED") from None
             raise
-        core_result = self._recommend_core(hand_labels, context, legal)
+        budget = _resolve_live_retrieval_budget(
+            free_lead=bool(view.free_lead),
+            declared_facts=declared_facts,
+        )
+        if declared_facts is not None and declared_facts.history_origin == "live_capture":
+            game_key = (view.session_id, view.game_id)
+            if (
+                self._last_live_game_key is not None
+                and game_key != self._last_live_game_key
+                and self._engine is not None
+            ):
+                self._engine.clear_caches()
+            self._last_live_game_key = game_key
+        core_result = self._recommend_core(hand_labels, context, legal, budget=budget)
         candidates = self._display_candidates(view, core_result)
         result = CanonicalAdviceResult(
             view.session_id, view.game_id, view.state_version, request_id,
@@ -317,11 +390,11 @@ class DanksV3Advisor:
         validate_advice_for_view(view, result, declared_facts=declared_facts)
         return result
 
-    def _recommend_core(self, hand_labels, context, legal):
+    def _recommend_core(self, hand_labels, context, legal, *, budget=None):
         from .core import RecommendationEngine
         if self._engine is None:
             self._engine = RecommendationEngine(self._loaded)
-        return self._engine.recommend(hand_labels, context, legal)
+        return self._engine.recommend(hand_labels, context, legal, budget=budget)
 
     def _resolve_target(self, view: CanonicalPublicGameView,
                         declared_facts: DeclaredFacts | None,
@@ -355,8 +428,15 @@ class DanksV3Advisor:
         Scores are raw policy logits - explicitly not win rates.
         """
         from .adapter import wire_cards_to_labels
-        paired = sorted(zip(core_result.logits, core_result.top10),
-                        key=lambda pair: -pair[0])[:5]
+        paired_all = sorted(zip(core_result.logits, core_result.top10),
+                            key=lambda pair: -pair[0])
+        if core_result.details.get("vote_split_override") and core_result.selected is not None:
+            sel_idx = core_result.selected.index
+            promoted = [p for p in paired_all if p[1].index == sel_idx]
+            rest = [p for p in paired_all if p[1].index != sel_idx]
+            paired = (promoted + rest)[:5]
+        else:
+            paired = paired_all[:5]
         label_codes: dict[str, list[int]] = {}
         for code in view.hand:
             label = wire_cards_to_labels([code])[0]
@@ -392,6 +472,12 @@ class DanksV3Advisor:
         self._closed = True
         self._loaded = None
         self._engine = None
+        self._last_live_game_key = None
+        try:
+            from .optimizations import shutdown_parallel_partitions
+            shutdown_parallel_partitions()
+        except Exception:
+            pass
 
 
 class DanksV3Provider(AbstractProviderFactory):
@@ -446,39 +532,56 @@ class DanksV3Provider(AbstractProviderFactory):
         return DanksV3Advisor(bundle, requested_device=requested_device)
 
 
-def build_bundle(checkpoint_path: str | Path, bundle_root: str | Path) -> ModelBundle:
-    """Materialize a schema 2 catalog bundle for the frozen checkpoint.
+def build_bundle(
+    checkpoint_path: str | Path,
+    bundle_root: str | Path,
+    *,
+    expected_sha256: str = CHECKPOINT_SHA256,
+    model_id: str = DANKS_V3_MODEL_ID,
+    model_version: str = FEATURE_VERSION,
+    training_version: str = "online-unknown",
+    artifact_name: str = "top10_selector_v3_online.pt",
+) -> ModelBundle:
+    """Materialize a schema 2 catalog bundle for a strictly verified DanKS V3 checkpoint.
 
     Copies the checkpoint bytes unchanged, writes the manifest with the
-    original SHA-256 and a SHA256SUMS sidecar.  The manifest identity is the
-    phase 1 frozen checkpoint; any other weights fail the loader.
+    original SHA-256 and a SHA256SUMS sidecar.  By default pins the phase 1
+    frozen checkpoint; alternate same-contract checkpoints (such as Phase 2
+    PPO checkpoints) must pass their explicit SHA-256 and pass ``load_selector``.
     """
     source = Path(checkpoint_path)
     if not source.is_file():
         raise ModelBackendError("ARTIFACT_MISSING")
     digest = sha256_file(source)
-    if digest != CHECKPOINT_SHA256:
+    if digest != expected_sha256:
         raise ModelBackendError("ARTIFACT_HASH_MISMATCH")
+    if digest != CHECKPOINT_SHA256:
+        from .loader import DanksV3LoaderError, load_selector
+        try:
+            load_selector(source, expected_sha256=digest)
+        except DanksV3LoaderError as exc:
+            raise ModelBackendError(exc.code) from None
     root = Path(bundle_root)
     artifact_dir = root / "weights"
     artifact_dir.mkdir(parents=True, exist_ok=True)
-    artifact = artifact_dir / "top10_selector_v3_online.pt"
+    artifact_rel = f"weights/{artifact_name}"
+    artifact = artifact_dir / artifact_name
     if not artifact.exists() or sha256_file(artifact) != digest:
         shutil.copyfile(source, artifact)
     manifest = ModelManifest.from_dict({
         "schema_version": 2,
-        "model_id": DANKS_V3_MODEL_ID,
+        "model_id": model_id,
         "backend": DANKS_V3_BACKEND,
         "provider": DANKS_V3_PROVIDER,
-        "artifact": "weights/top10_selector_v3_online.pt",
+        "artifact": artifact_rel,
         "artifact_format": DANKS_V3_ARTIFACT_FORMAT,
         "artifact_sha256": digest,
         "artifact_bytes": source.stat().st_size,
         "input_contract": DANKS_V3_INPUT_CONTRACT,
         "output_contract": ADVICE_CONTRACT,
         "runtime_contract": DANKS_V3_FACTS_CONTRACT,
-        "model_version": FEATURE_VERSION,
-        "training_version": "online-unknown",
+        "model_version": model_version,
+        "training_version": training_version,
         "rules_version": DANKS_V3_RULES_VERSION,
         "action_version": DANKS_V3_ACTION_VERSION,
         "environment_version": DANKS_V3_ENVIRONMENT_VERSION,
@@ -495,7 +598,7 @@ def build_bundle(checkpoint_path: str | Path, bundle_root: str | Path) -> ModelB
                          "public_plus_self": True},
     })
     checksums = root / "SHA256SUMS"
-    checksums.write_text(f"{digest} *weights/top10_selector_v3_online.pt\n",
+    checksums.write_text(f"{digest} *{artifact_rel}\n",
                          encoding="utf-8")
     (root / "manifest.json").write_text(
         json.dumps(manifest.to_dict(), ensure_ascii=False, indent=2) + "\n",

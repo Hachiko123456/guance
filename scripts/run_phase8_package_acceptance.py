@@ -20,6 +20,13 @@ import PySide6
 import shiboken6
 from PySide6.QtCore import qVersion
 
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from scripts.build_release import (
+    DANKS_RUNTIME_DIR_NAME, PROFILE_DANKS_CPU, PROFILE_DEFAULT, PROFILE_MARVEL_GPU,
+    validate_hand_review_package,
+)
+
 PE_SUFFIXES = {".exe", ".dll", ".pyd", ".sys"}
 REQUIRED_QT = {
     "QtCore.pyd", "QtGui.pyd", "QtQml.pyd", "QtQuick.pyd", "QtOpenGL.pyd",
@@ -171,11 +178,25 @@ def _declared_bundle_files(package: Path) -> set[str]:
     return declared
 
 
+def _hand_review_report(internal: Path, profile: str | None) -> dict[str, Any]:
+    has_runtime = (internal / DANKS_RUNTIME_DIR_NAME).is_dir()
+    enabled = has_runtime if profile is None else profile == PROFILE_DANKS_CPU
+    try:
+        if enabled != has_runtime:
+            raise RuntimeError("DanKS runtime presence differs from the requested profile")
+        validate_hand_review_package(ROOT, internal, enabled=enabled)
+    except RuntimeError as exc:
+        return {"required": enabled, "status": "failed", "error": str(exc)}
+    return {"required": enabled, "status": "passed"}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--package-root", type=Path, required=True)
     parser.add_argument("--evidence-root", type=Path, required=True)
     parser.add_argument("--candidate", type=int, default=7)
+    parser.add_argument("--profile", choices=(PROFILE_DEFAULT, PROFILE_MARVEL_GPU, PROFILE_DANKS_CPU),
+                        help="expected build profile for this no-capture audit (default: inspect runtime)")
     args = parser.parse_args()
     package = args.package_root.resolve()
     evidence = args.evidence_root.resolve()
@@ -231,22 +252,28 @@ def main() -> int:
     shiboken_files = sorted(path for path in (internal / "shiboken6").rglob("*") if path.is_file())
     pyside_matches = [source_match(path, package, pyside_root, "PySide6") for path in pyside_files]
     shiboken_matches = [source_match(path, package, shiboken_root, "shiboken6") for path in shiboken_files]
-    qtcore = internal / "PySide6" / "QtCore.pyd"
-    qtcore_record = next(item for item in pe_records if item["path"] == "_internal/PySide6/QtCore.pyd")
+    qtcore_record = next((item for item in pe_records if item["path"] == "_internal/PySide6/QtCore.pyd"),
+                         {"imports": []})
     qt_versions = sorted({item["file_version"] for item in pe_records if item["path"].startswith("_internal/PySide6/") and Path(item["path"]).name.startswith("Qt6") and item["file_version"]})
-    required_missing = sorted(name for name in REQUIRED_QT if not by_name.get(name.lower()))
+    required_missing = sorted(name for name in REQUIRED_QT if not (internal / "PySide6" / name).is_file())
+    hand_review = _hand_review_report(internal, args.profile)
     qt_report = {
         "schema": "guance-phase8-qt-closure-v1", "candidate": args.candidate,
         "python": platform.python_version(), "pointer_bits": struct.calcsize("P") * 8,
         "pyside_version": PySide6.__version__, "shiboken_version": shiboken6.__version__, "qt_version": qVersion(),
         "required_missing": required_missing, "qt_binary_versions": qt_versions,
+        "hand_review": hand_review,
         "qtcore_imports": qtcore_record["imports"],
         "qtcore_requires_shiboken": "shiboken6.abi3.dll" in qtcore_record["imports"],
         "shiboken_discoverable": bool(by_name.get("shiboken6.abi3.dll")),
         "pyside_source_matches": pyside_matches, "shiboken_source_matches": shiboken_matches,
         "source_match_failures": [item for item in [*pyside_matches, *shiboken_matches] if not item["match"]],
     }
-    qt_report["status"] = "passed" if (not required_missing and qt_report["qtcore_requires_shiboken"] and qt_report["shiboken_discoverable"] and qt_versions == ["6.11.1.0"] and not qt_report["source_match_failures"] and pe_report["status"] == "passed") else "failed"
+    qt_ok = (not required_missing and qt_report["qtcore_requires_shiboken"]
+             and qt_report["shiboken_discoverable"] and qt_versions == ["6.11.1.0"]
+             and not qt_report["source_match_failures"] and pe_report["status"] == "passed"
+             and hand_review["status"] == "passed")
+    qt_report["status"] = "passed" if qt_ok else "failed"
     (reports / "qt-closure.json").write_text(json.dumps(qt_report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     crt = {}
@@ -320,10 +347,13 @@ def main() -> int:
     privacy_report["status"] = "passed" if not forbidden_paths and not sensitive_hits and not privacy_report["python314_present"] and not privacy_report["checkpoint_present"] and not privacy_report["capture_helper_present"] else "failed"
     (reports / "privacy-scan.json").write_text(json.dumps(privacy_report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
+    distributions = ["PyInstaller", "PySide6", "shiboken6", "numpy", "psutil", "pywin32"]
+    if hand_review["required"]:
+        distributions.append("opencv-python")
     license_report = {
         "schema": "guance-phase8-license-redistribution-v1", "candidate": args.candidate,
         "python": {"version": platform.python_version(), "license": "Python Software Foundation License"},
-        "packages": [package_metadata(name) for name in ("PyInstaller", "PySide6", "shiboken6", "numpy", "psutil", "pywin32")],
+        "packages": [package_metadata(name) for name in distributions],
         "qt": {"version": qVersion(), "distribution": "PySide6 wheel", "license_review": "LGPL/GPL/commercial terms apply; retain corresponding notices and relinkability obligations before redistribution"},
         "crt": {"version": "14.44.35211.0", "source": "PySide6 wheel", "redistribution_review": "Microsoft Visual C++ runtime redistribution terms apply"},
         "fabledan_model": {"packaged": bool(list(package.rglob("best.npz"))), "redistribution_rights": "unverified"},

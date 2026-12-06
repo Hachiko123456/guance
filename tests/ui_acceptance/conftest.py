@@ -103,6 +103,9 @@ class FakeViewModel(QObject):
     displaySeatRows = Property(list, lambda s: s._recent_plays, notify=observationChanged)
     cardCounter = Property(list, lambda s: [], constant=True)
     counterPublicRemainingTotal = Property(int, lambda s: 0, constant=True)
+    winStats = Property("QVariantMap", lambda s: {}, constant=True)
+    winStatsSummary = Property(str, lambda s: "", constant=True)
+    winStatsExportFeedback = Property(str, lambda s: "", constant=True)
     adviceVisible = Property(bool, lambda s: s._advice_state == "ready" and bool(s._candidates),
                              notify=adviceChanged)
     adviceState = Property(str, lambda s: s._advice_state, notify=adviceChanged)
@@ -114,7 +117,7 @@ class FakeViewModel(QObject):
 
     @Slot(str)
     def navigate(self, page: str) -> None:
-        if page in {"assistant", "settings", "diagnostics"} and page != self._page:
+        if page in {"assistant", "stats", "settings", "diagnostics"} and page != self._page:
             self._page = page
             self.pageChanged.emit()
 

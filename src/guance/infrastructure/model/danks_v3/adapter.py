@@ -233,11 +233,12 @@ def observation_context(view: CanonicalPublicGameView,
                         declared_facts: Any = None) -> dict[str, Any]:
     """Public view + resolved target -> retrieval context for the phase 2 core.
 
-    The frame is GAME-ABSOLUTE in DANKS seats (the reflected wire frame, see
-    :func:`danks_seat`): ``my_seat``/``public_counts``/``known_hand_cards``/
-    ``last_player``/history ``pos`` all use danks seat indices; the vendored
-    featurizer and card memory relativize internally by ``my_seat``
-    (``(actor - my_seat) % 4``) exactly as in the training data.  The
+    The seat frame uses reflected DANKS seats (see :func:`danks_seat`):
+    ``my_seat``/``known_hand_cards``/``last_player``/history ``pos`` use
+    reflected DanKS seat indices (relativized internally by ``my_seat`` in
+    featurizer/card memory), while ``public_counts`` is strictly actor-relative
+    ``(me, next_opp, partner, prev_opp)`` matching DanKS V3's
+    ``featurizer.state_features`` / ``pressure`` / ``tempo`` contract.  The
     current-trick fields come from the CONFIRMED declaration's comparison
     rank when one is resolved; history events use the DECLARED history kinds
     and comparison ranks when the index-aligned facts carry them, with real
@@ -246,8 +247,10 @@ def observation_context(view: CanonicalPublicGameView,
     """
     hand = wire_cards_to_labels(view.hand)
     my_seat = danks_seat(view.my_seat)
-    # counts ordered by danks seats: danks seat s <-> wire seat (-s) % 4.
-    public_counts = [view.remaining[(-s) % 4] for s in range(4)]
+    # Strictly relative public counts (me, next_opp, partner, prev_opp) in DanKS
+    # clockwise play order: DanKS seat (my_seat + offset) % 4 corresponds to
+    # Guance counter-clockwise wire seat (view.my_seat - offset) % 4.
+    public_counts = [view.remaining[(view.my_seat - offset) % 4] for offset in range(4)]
     current_kind, current_rank, current_size = "Lead", None, 0
     if target_declaration is not None:
         kind, _moves_rank, cards = declaration_to_follow_target(target_declaration)

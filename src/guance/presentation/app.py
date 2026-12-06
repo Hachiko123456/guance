@@ -10,6 +10,7 @@ from PySide6.QtQml import QQmlApplicationEngine
 
 # Register the presentation-only floating window type before QML loads it.
 from .floating_window import FloatingWindow  # noqa: F401
+from .live_hand import HandImageProvider
 
 
 def _qml_root() -> Path:
@@ -36,6 +37,7 @@ def create_ui(app: Any, viewmodel: Any, *, qml_root: Path | None = None) -> QQml
     QML; infrastructure and platform services stay behind the controller.
     """
     engine = QQmlApplicationEngine(app)
+    engine.addImageProvider("livehand", HandImageProvider(viewmodel))
     engine.rootContext().setContextProperty("viewModel", viewmodel)
     main_qml = (qml_root if qml_root is not None else _qml_root()) / "Main.qml"
     if not main_qml.exists():

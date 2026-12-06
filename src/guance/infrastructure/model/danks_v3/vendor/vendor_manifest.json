@@ -27,8 +27,9 @@
     {
       "source_path": "versions/v3/DanKS/retrieval/__init__.py",
       "vendored_path": "src/guance/infrastructure/model/danks_v3/vendor/danks/retrieval/__init__.py",
-      "original_sha256": "fa6260eb76fede9491327a39395388b8cce0baedfd7fe3a4ff6d2ecb90763ec8",
-      "vendored_sha256": "07bfec5ab9b58b63a375446f551c2fd6ca152f6b0f0a7264a843a2278ec7c329"
+      "original_sha256": "9b9609e4d16026a43260ec28c108095112d73a0606901cbefaff9b572bc957e8",
+      "vendored_sha256": "29b209e39a0d78dc1aae9109a12736bd8c76597da37be620a95f0a972549bd21",
+      "source_commit": "61256febbabe08d107c2e32305e732ea02553a57+newret-v2"
     },
     {
       "source_path": "versions/v3/DanKS/retrieval/action_generator.py",
@@ -37,10 +38,18 @@
       "vendored_sha256": "207e8f652ee351bd9d973ff0ee8dc537cd546cdf31e024d53de414b0eb8f9cd6"
     },
     {
+      "source_path": "versions/v3/DanKS/retrieval/budget.py",
+      "vendored_path": "src/guance/infrastructure/model/danks_v3/vendor/danks/retrieval/budget.py",
+      "original_sha256": "e9e0fca29096ed386d26c2b4667f21fb13bebe245528abeb335458a5a5cbeb66",
+      "vendored_sha256": "6442ce19f57eea21ec78580324aad3c8e36900a4721753e4d9d6c383a06bfeba",
+      "source_commit": "61256febbabe08d107c2e32305e732ea02553a57+newret-v2"
+    },
+    {
       "source_path": "versions/v3/DanKS/retrieval/candidate_coverage.py",
       "vendored_path": "src/guance/infrastructure/model/danks_v3/vendor/danks/retrieval/candidate_coverage.py",
-      "original_sha256": "6f27dfb41d85c0cd4d7be3a553f628daf782e0672522a3cc3134a99ce669be65",
-      "vendored_sha256": "6478d53ff025d47ce0308289fa1ddac3bc65bd7d04079bb7316149eec90eb44e"
+      "original_sha256": "0bda56df618530b91785c53b34e2d1e68cee6dedd219bbc008c4464e2ef1453c",
+      "vendored_sha256": "8fc1ccb9e1e58c6c976ccc11cdb3f54a33d8eef0a1f9ef493e060b71ed4a4bc6",
+      "source_commit": "61256febbabe08d107c2e32305e732ea02553a57+newret-v2"
     },
     {
       "source_path": "versions/v3/DanKS/retrieval/cards.py",
@@ -69,32 +78,44 @@
     {
       "source_path": "versions/v3/DanKS/retrieval/native_actor_core.py",
       "vendored_path": "src/guance/infrastructure/model/danks_v3/vendor/danks/retrieval/native_actor_core.py",
-      "original_sha256": "32c24fcf8ff6b7d72c607be5c5190b92e9c15cbdcd990ab6f24ebda99047b948",
-      "vendored_sha256": "08f78242e8d75e9e19473c8e5b9baefa29cac812d884db43d3c564f2db9f9e93"
+      "original_sha256": "e3efbe10c19666fdb1d13cf6069475e775d4fae6931ae0a920a4e4f96dd2a687",
+      "vendored_sha256": "de14615f17712300e11f9138eeb43840a6ad24f45523b8856469969cac03c8b6",
+      "source_commit": "61256febbabe08d107c2e32305e732ea02553a57+newret-v2"
     },
     {
       "source_path": "versions/v3/DanKS/retrieval/native_cover.py",
       "vendored_path": "src/guance/infrastructure/model/danks_v3/vendor/danks/retrieval/native_cover.py",
-      "original_sha256": "32c24fcf8ff6b7d72c607be5c5190b92e9c15cbdcd990ab6f24ebda99047b948",
-      "vendored_sha256": "899ecc073eef2c6e392741fa03356b357d720cadfa733bc271a1e87465f53c09"
+      "original_sha256": "8c99ba1b6c3c5e1a7fc435f4b6b902f505f5cb36320bb528de9d7cdc8ce9f7f7",
+      "vendored_sha256": "f97a7639ee5f8f33e1326df883737afb56250d8d86926f0ff312a0923022c0ff",
+      "source_commit": "61256febbabe08d107c2e32305e732ea02553a57+newret-v2"
     },
     {
       "source_path": "versions/v3/DanKS/retrieval/partitioner.py",
       "vendored_path": "src/guance/infrastructure/model/danks_v3/vendor/danks/retrieval/partitioner.py",
-      "original_sha256": "0e89d967e7f746fcf103f3b4dd7c262ddc266bb1226ca7ef07e4c46c464c96b6",
-      "vendored_sha256": "25c255beff49259dd7833714c8a533c1b2394f98cfb1d268f2b991c0967acebb"
+      "original_sha256": "197db3448ff89825261337ded67613ce4460a9cf6c33c2da7d9e3acf9ed9a702",
+      "vendored_sha256": "c4d3d489bd7b2af8f7c5be37ece563b0bdbcb1a2759a0704a2aea4e8c309c2dc",
+      "source_commit": "61256febbabe08d107c2e32305e732ea02553a57+newret-v3"
+    },
+    {
+      "source_path": "versions/v3/DanKS/retrieval/potentials.py",
+      "vendored_path": "src/guance/infrastructure/model/danks_v3/vendor/danks/retrieval/potentials.py",
+      "original_sha256": "843619854946180385d419e8eb7c03d7df941ef52434eef7e28d53394be9b9a5",
+      "vendored_sha256": "e3e9ed1990cb7555bb08fdfcd189f4b4ffe46507affb00f69bd089de4eb2ad3e",
+      "source_commit": "61256febbabe08d107c2e32305e732ea02553a57+newret-v3"
     },
     {
       "source_path": "versions/v3/DanKS/retrieval/pressure.py",
       "vendored_path": "src/guance/infrastructure/model/danks_v3/vendor/danks/retrieval/pressure.py",
-      "original_sha256": "06ced6d738bd2271512b979b735cfb939aac75e08f13bbbcf4145ca4b04b5f81",
-      "vendored_sha256": "37b1ad124b9b043bb1957b27a231133a113818d88e3656b40c62d93fdc483604"
+      "original_sha256": "4684180f8b36131b57127a485bb517f8025fe06526df65011fea6d2c996eeab2",
+      "vendored_sha256": "cafccc23fed2d83ba824374dbe097abd4e5a2fff4381cc5d31a9767074f11902",
+      "source_commit": "61256febbabe08d107c2e32305e732ea02553a57+newret-v2"
     },
     {
       "source_path": "versions/v3/DanKS/retrieval/ranker.py",
       "vendored_path": "src/guance/infrastructure/model/danks_v3/vendor/danks/retrieval/ranker.py",
-      "original_sha256": "e47f90e91a8c9ab02c4f470cc33b8c7ae642df0dc5380e8d337a79b22ba8d262",
-      "vendored_sha256": "4628a29039f399762cc93ee9e6898b60df92bf6bc6479b03d7624f8cf963d54f"
+      "original_sha256": "fe46dbdb990b60c50bde3b38463a8b0b06c878690b238580810cc1f7bc290249",
+      "vendored_sha256": "e7d7cd8e6eb6c63d1d6e85a2b4df04f1e071b4d358693ae0ed788b3b6ccd1388",
+      "source_commit": "61256febbabe08d107c2e32305e732ea02553a57+newret-v3"
     },
     {
       "source_path": "versions/v3/DanKS/retrieval/rules.py",
@@ -105,8 +126,9 @@
     {
       "source_path": "versions/v3/DanKS/retrieval/scoring.py",
       "vendored_path": "src/guance/infrastructure/model/danks_v3/vendor/danks/retrieval/scoring.py",
-      "original_sha256": "7dcc99dc74a5f03a620ad4144dc8216b4dbbf034377898f9d67ea8d9e1955d6c",
-      "vendored_sha256": "829bc00531cfa44f3a4e503eaa63a8ce613a7605630ee9947320debb9a833f6d"
+      "original_sha256": "6dc8c10793167320e2c553ed7f65cdc2ab112730c9ff59e84c91a9d3d2fa6deb",
+      "vendored_sha256": "f9193e310f64774559571ccf9ae928037341d916f6f94807627a73d53d15fac7",
+      "source_commit": "61256febbabe08d107c2e32305e732ea02553a57+newret-v2"
     },
     {
       "source_path": "versions/v3/DanKS/retrieval/structural_calibration.py",
@@ -117,8 +139,9 @@
     {
       "source_path": "versions/v3/DanKS/retrieval/tempo.py",
       "vendored_path": "src/guance/infrastructure/model/danks_v3/vendor/danks/retrieval/tempo.py",
-      "original_sha256": "877e1e006eaf30e97d67b8f8c1119ced76bd71b7ef0b5de2db8519124281fcdc",
-      "vendored_sha256": "b60f5e19204ac2dadcd0aa1e46e0fe9e26c9ebb6b103b8d214693552be0eecff"
+      "original_sha256": "1f066b410f6a9a5ff62555e80f5570f7600f688d9e78f1e207224d6d36c4fb7a",
+      "vendored_sha256": "bdaf67b6ea515884b6ca937738287253d7820c0c0acc7496b5690c5d0805ca71",
+      "source_commit": "61256febbabe08d107c2e32305e732ea02553a57+newret-v3"
     },
     {
       "source_path": "versions/v3/DanKS/training/schema.py",
@@ -145,5 +168,40 @@
       "vendored_sha256": "a2611ca7dd75547df078124a01d82a675da08be603e66dd47f279207e87c355f"
     }
   ],
-  "note": "Byte-preserved except import-root rewrites and the trailing provenance comment; native acceleration stays guarded by available() checks and falls back to pure Python."
+  "note": "Byte-preserved except import-root rewrites, trailing provenance comment, and Guance verified optional native_loader routing (B1); no .pyd binaries are tracked in Git and pure Python remains the complete fallback.",
+  "retrieval_upgrade": {
+    "name": "NewRet-v3",
+    "source_repo": "DanKS",
+    "source_commit": "61256febbabe08d107c2e32305e732ea02553a57",
+    "working_tree_dirty": true,
+    "synced_files": [
+      "versions/v3/DanKS/retrieval/__init__.py",
+      "versions/v3/DanKS/retrieval/budget.py",
+      "versions/v3/DanKS/retrieval/candidate_coverage.py",
+      "versions/v3/DanKS/retrieval/native_actor_core.py",
+      "versions/v3/DanKS/retrieval/native_cover.py",
+      "versions/v3/DanKS/retrieval/partitioner.py",
+      "versions/v3/DanKS/retrieval/potentials.py",
+      "versions/v3/DanKS/retrieval/pressure.py",
+      "versions/v3/DanKS/retrieval/ranker.py",
+      "versions/v3/DanKS/retrieval/scoring.py",
+      "versions/v3/DanKS/retrieval/tempo.py"
+    ]
+  },
+  "optional_native_binaries": {
+    "danks_cover": {
+      "filename": "danks_cover.cp312-win_amd64.pyd",
+      "sha256": "ceaa16b8f1dbcf58703d2a135f90b22b85ecadc5a3812277a1799d4208e4acc4",
+      "bytes": 1496894,
+      "abi": "cp312-win_amd64",
+      "source_path": "versions/v3/DanKS/retrieval/native_cpp/danks_cover.cp312-win_amd64.pyd"
+    },
+    "danks_actor_core": {
+      "filename": "danks_actor_core.cp312-win_amd64.pyd",
+      "sha256": "203c39a875ec236cda62a8d07eba6244a0f3406d4f8b8b8dfd64d42852a70f61",
+      "bytes": 1058882,
+      "abi": "cp312-win_amd64",
+      "source_path": "versions/v3/DanKS/retrieval/native_cpp/danks_actor_core.cp312-win_amd64.pyd"
+    }
+  }
 }

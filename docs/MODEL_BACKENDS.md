@@ -1,28 +1,25 @@
 # Guance model backends
 
-> 当前阶段状态：Phase 1–6 与 GPU Repair-1 已独立通过；Phase 7 为
-> **PAUSED / NOT STARTED / NOT AUTHORIZED**。`production_ready=false`、
-> `strength_claim=false`，推荐分数不是胜率。权威能力矩阵见
-> [PROJECT_STATUS.md](PROJECT_STATUS.md)。
+> 当前状态（2026-12-04）：模型平台同时承载 `danks_v3`（实盘经典房普通开局与已确认进/还贡连续局候选选择器）、`fabledan`（纯 NumPy 兼容后端）与 `guandan_marvel_v2`（Phase 1–6 及 GPU Repair-1 已通过离线核验；MARVEL 实盘采集 Phase 7 仍为 **PAUSED / NOT AUTHORIZED**）。所有后端均保持 `production_ready=false`、`strength_claim=false`，任何推荐分数均**不是经过校准的胜率**。权威能力矩阵见 [PROJECT_STATUS.md](PROJECT_STATUS.md)。
 
 ## 目的与边界
 
-Guance 的模型接入现在通过一个模型无关的应用层 facade 运行：
+Guance 的模型接入通过模型无关的应用层门面（`ModelService`）与隔离 worker 进程运行：
 
 ```text
-Capture / SessionEngine
+Capture / SessionEngine / NormalExchangeLiveSubsetProvider
   -> GameObservation
-  -> CanonicalPublicGameView
+  -> CanonicalPublicGameView (+ DeclaredFacts / PublicRecommendationRequestV2)
   -> ModelService
-  -> InferenceClient (latest-only JSON Lines transport)
-  -> generic worker
+  -> InferenceClient (latest-only JSON Lines transport, maxsize=1)
+  -> generic worker (python -I -X utf8 isolated subprocess)
   -> manifest + ProviderRegistry + AbstractFactory
   -> provider Adapter/ACL + Runtime + Strategy
-  -> CanonicalAdviceResult
-  -> Controller / ViewModel / QML
+  -> CanonicalAdviceResult (own-hand & beating re-validated)
+  -> Controller / ViewModel / QML (及显式开启时的受控评测核验桥接)
 ```
 
-Controller、SessionEngine 和 UI 不依赖 FableDan、Guandan、NumPy、PyTorch、ONNX、`.npz`、`.pt` 或某个 provider 的 claim 语义。推荐只是一项建议；没有自动点击、自动出牌、请求重放或流量修改。
+Controller、SessionEngine 和 UI 不直接依赖 FableDan、DanKS、MARVEL、NumPy、PyTorch、ONNX、`.npz` 或 `.pt` 的内部张量结构。模型子进程与 Provider 层严格保持无网络、无代理修改、无窗口/鼠标操作（`SendInput`）；默认运行态下推荐仅作为只读建议展示（仅当用户按 [AGENTS.md](../AGENTS.md) 为当次运行显式开启受控评测自动出牌时，才由独立的视觉与回合状态机对已接纳候选做槽位二次核验后提交）。
 
 ## CanonicalPublicGameView
 
@@ -36,11 +33,11 @@ Guandan 训练项目当前的 `StepwiseActionState/RoundState` 编码器虽然�
 
 `CanonicalAdviceResult` 保留旧 AdviceResult 的 session/game/state/request identity、候选、耗时、错误和 model fingerprint，同时为候选和结果增加：
 
-- `score_kind`：例如 `fabledan_q` 或 `marvel_v2_policy_path_score`；后者只表示策略/路径排序分数，**不是胜率**；
+- `score_kind`：例如 `danks_v3_selector_logit`（DanKS 选择器 logit）、`fabledan_q`（FableDan Q 值）或 `marvel_v2_policy_path_score`（MARVEL 完整动作对数路径概率和）；三者仅表示各自模型内部的候选排序偏好，**均不是胜率**；
 - `metadata`：受限的 provider/model/runtime provenance；
 - provider/model version。
 
-FableDan 的 Q value、Guandan logits/token score、概率不是同一量纲。UI 不比较不同 provider 的 raw score；`claim` 只作为兼容字段，provider 不支持时可以为空。
+FableDan 的 Q value、DanKS selector logit、MARVEL 路径对数概率不是同一物理量纲。UI 仅在单回合候选内部展示相对偏好条，绝不跨 provider 混比 raw score；`claim` 只作为声明或兼容字段，provider 不支持时可以为空。
 
 ## ModelService 与 Generic Worker
 
@@ -50,11 +47,12 @@ FableDan 的 Q value、Guandan logits/token score、概率不是同一量纲。U
 
 ## Provider Registry / Abstract Factory / Strategy / Adapter
 
-Provider 通过显式注册表解析，当前注册：
+Provider 通过显式注册表（`src/guance/infrastructure/model/registry.py`）解析，当前注册：
 
-- `fabledan`：生产兼容 provider，包裹现有 NumPy `FableDanAdvisor`；不改变旧编码、牌型解析或 `.npz` 推理算法；
-- `guandan` / `builtin.guandan`：0.1 接口 scaffold。真实 runtime 缺失时不可用，不报告 ready；
-- `guandan_marvel_v2`：独立的 0.2-MARVEL experimental/evaluation-only provider；只接受显式 deployment bundle，不借用 `guandan` 或 FableDan compatibility policy；
+- `danks_v3`（`DanksV3Provider`）：面向实盘经典房（普通开局及已确认进/还贡连续局）与离线案例复算的 Top-10 候选检索/选择器后端；消费携带 `DeclaredFacts` 的 `PublicRecommendationRequestV2`，输出 `score_kind="danks_v3_selector_logit"`；
+- `fabledan`（`FableDanProvider`）：零 PyTorch 依赖兼容 provider，包裹现有 NumPy `FableDanAdvisor`；不改变旧编码、牌型解析或 `.npz` 推理算法；
+- `guandan` / `builtin.guandan`（`GuandanProvider`）：0.1 接口 scaffold。真实 runtime 缺失时不可用，不报告 ready；
+- `guandan_marvel_v2`（`GuandanMarvelV2Provider`）：独立的 0.2-MARVEL experimental/evaluation-only provider；只接受显式 deployment bundle，不借用 `guandan` 或 FableDan compatibility policy；
 - fake runtime：只通过测试依赖注入使用，不注册到默认生产 registry。
 
 Factory 根据 manifest 创建 Adapter、Runtime 和 Strategy。Adapter 是 Anti-Corruption Layer：把 canonical public view 转成 provider-specific input；provider tensor/token 不进入公共 contracts。Strategy 为 top-N、beam/search 或未来其他搜索替换点；它不改变 canonical state。
@@ -85,15 +83,15 @@ legacy `best.npz` 仍支持，但只通过显式 legacy FableDan bundle wrapper�
 
 ## 模型目录（catalog）与 active selection
 
-Phase 1 起，模型来源由数据驱动的 catalog 决定，代码不再固定 checkpoint 身份：
+Phase 1 起，模型来源由数据驱动的 catalog 决定，代码不再固定单一全局 checkpoint 身份：
 
 ```text
-<app-data>/Guance/models/
-  catalog/<bundle-directory>/     # 直接子目录，每个是一个完整 bundle
+<data_dir>/models/                  # 默认位于 local_data/models/，可用 GUANCE_DATA_DIR 覆盖
+  catalog/<bundle-directory>/       # 直接子目录，每个是一个完整 bundle
     manifest.json
-    artifact                      # FableDan: artifact.npz；MARVEL: deployment.json
+    artifact                        # FableDan: artifact.npz；DanKS: *.pt；MARVEL: deployment.json
     SHA256SUMS
-  active_model.json               # 显式选择记录（schema 1）
+  active_model.json                 # 显式选择记录（schema 1，配对 active_model.commit.json）
 ```
 
 - catalog 只扫描该根目录的直接子目录，不扫全盘；文件、隐藏目录（`.` 开头）和嵌套目录被忽略。每个候选目录独立校验 manifest、artifact、SHA256SUMS、路径安全（symlink/junction/reparse/ADS/reserved 拒绝）和 provider family contract；单个坏包只记录问题（`catalogProblems`），不影响其他条目的发现。
@@ -120,6 +118,15 @@ MARVEL 只保证可发现（iter100/iter2000 同时列出）。加载仍走 prov
 - 旧 `FableDanAdvisor` 与旧 AdviceResult 接口保留；
 - FableDan provider 加载失败只返回 error/unavailable，不切换 Guandan 或规则推荐；
 - QML 只显示通用模型摘要和导入入口，不再硬编码 FableDan 文案或仅允许 `.npz`。
+
+## DanKS V3（`danks_v3`）实盘与离线复算架构
+
+`danks_v3`（`src/guance/infrastructure/model/danks_v3/`）是当前接入实时牌局与离线手牌案例复算的主力选择器后端：
+
+- **输入契约（`PublicRecommendationRequestV2`）**：由 `NormalExchangeLiveSubsetProvider`（`src/guance/infrastructure/capture/live_subset.py`）结合已校验牌规源（`danks_runtime/rules` 下的 4 个哈希锁定模块：`cards.py`、`combos.py`、`round.py`、`state.py`）将实时公开事件整理为 `CanonicalPublicGameView` + `DeclaredFacts`（记录当前压制声明、动作声明历史、逢人配解释及 `history_origin` 连续性事实）。支持完整发牌普通开局，以及进贡/还贡（`3011`–`3015`）已确认完成的连续对局；遇到抗贡、歧义声明或证据不足时严格延迟或 fail-closed（`DANKS_REQUEST_FAILURES`），绝不凭猜测拼凑输入。
+- **推理管线与输出校验**：vendored 检索/拆牌器（`partitioner.py` / `ranker.py` / `scoring.py`，冻结包内通过 `multiprocessing.freeze_support()` 安全派生预计算进程）生成合法候选集并提取特征，交由 PyTorch Top-10 选择器打分，返回 `score_kind="danks_v3_selector_logit"`（**仅代表候选偏好 logit，非胜率**）。结果返回客户端与应用层时再次执行 `validate_advice_for_view()`，强制核验每张推荐实体牌属于当前本人手牌、且跟牌动作严格压过当前桌面赢家声明（否则以 `MODEL_OUTPUT_NOT_BEATING` / `MODEL_OUTPUT_INVALID` 拒绝）。
+- **模型包与便携交付**：通过 `guance.infrastructure.model.danks_v3.provider.build_bundle` 生成含 `manifest.json`、权重与 `SHA256SUMS` 的标准 catalog 模型包（如 `danks-v3-top10-v1` / `danks-v3-phase2-*`）；`scripts/build_release.py --profile danks-cpu` 将已核验模型包与牌规打包进 `_internal/`，首次启动在空 catalog 中自动完成幂等预置（`seed_packaged_catalog_bundles`，不覆盖已有用户包）。
+- **离线案例批量复算**：`DanksCaseBatch`（`src/guance/infrastructure/danks_case_batch.py`）与 `application/case_batch.py` 支持在不干扰实时会话的前提下，对最多 8 个签名手牌归档包（`--case-batch` 或「诊断」页入口）按权重指纹与 `SCORE_ABS_TOLERANCE = 1e-4` 逐例复算对账。
 
 ## Guandan MARVEL V2 experimental 状态
 
@@ -231,8 +238,8 @@ py -3.12 scripts/run_local_capture_acceptance.py
 3. 独立验证 fresh no-capture 包、许可、依赖与 Windows smoke；默认包不得强依赖
    Torch/native。自包含 frozen CUDA 与跨机交付仍需单独工程与授权。
 4. 正式 evaluation/champion 建立之前始终 `experimental=true`、`production_ready=false`，
-   不得做强度或默认推荐声明。
-5. 任一失败都不得 fallback、自动点击/出牌、请求重放或流量修改。
+   不得做强度或胜率承诺声明。
+5. 模型后端与 worker 层在任何失败下均不得静默回退模型、不得发起网络请求重放或流量修改，也不包含任何窗口/鼠标输入代码。
 
 ## 模型选择事务与失败语义
 

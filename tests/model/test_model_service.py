@@ -5,7 +5,8 @@ import threading
 import pytest
 
 from guance.application.model_service import ModelService
-from guance.contracts import (AdviceCandidate, CanonicalAdviceResult, ModelLifecycleState,
+from guance.contracts import (AdviceCandidate, CanonicalAdviceResult, CurrentWinningDeclarationFact,
+                               DeclaredFacts, ModelLifecycleState,
                                ModelStatusSnapshot)
 from guance.infrastructure.model.errors import ModelBackendError
 
@@ -101,6 +102,44 @@ def test_synchronous_callback_during_submit_is_delivered_after_request_identity_
     assert isinstance(results[0], CanonicalAdviceResult)
     assert results[0].request_id == "sync-request"
     service.close()
+
+
+def test_bound_danks_result_retains_only_the_accepted_request(tmp_path, view):
+    clients, bound, plain = [], [], []
+
+    class NumberedClient(FakeClient):
+        def submit(self, request, *, timeout_seconds=None):
+            self.submitted.append(request)
+            return f"req-{len(self.submitted)}"
+
+    def factory(*args, **kwargs):
+        client = NumberedClient(*args, **kwargs)
+        clients.append(client)
+        return client
+
+    service = ModelService(tmp_path / "model", client_factory=factory, on_result=plain.append,
+                           on_danks_result=lambda advice, req: bound.append((advice, req)))
+    facts = DeclaredFacts("Guandan.DeclaredFacts.v2", CurrentWinningDeclarationFact("absent"),
+                          history_origin="synthetic_normal_entry", transport_contiguous="known",
+                          public_history_complete="known", history_complete_value=True,
+                          transport_value=True)
+    try:
+        service.submit(view, declared_facts=facts)
+        revised = replace(view, state_version=view.state_version + 1)
+        service.submit(revised, declared_facts=facts)
+        old = replace(result(view, "req-1"), provider="danks_v3")
+        active = replace(result(revised, "req-2"), provider="danks_v3")
+        clients[0].on_result(old)
+        clients[0].on_result(replace(active, request_id="req-1"))
+        assert not plain and not bound
+        clients[0].on_result(active)
+        assert bound == [(active, clients[0].submitted[1])] and not plain
+        assert bound[0][1].view == revised and bound[0][1].declared_facts == facts
+        service.invalidate()
+        clients[0].on_result(active)
+        assert len(bound) == 1
+    finally:
+        service.close()
 
 
 def test_import_model_closes_old_and_ignores_old_callbacks_even_same_key(tmp_path, view):

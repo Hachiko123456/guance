@@ -69,7 +69,9 @@ def _reference_recipe_context(view: CanonicalPublicGameView,
     kind, rank, cards = declaration_to_follow_target(declaration)
     kind = normalize_kind(kind)
     my_danks = danks_seat(view.my_seat)
-    counts_danks = [view.remaining[(-s) % 4] for s in range(4)]
+    # Actor-relative public counts (me, next_opp, partner, prev_opp) matching
+    # DanKS V3 env_adapter / kscb_replay / featurizer.state_features.
+    counts_danks = [view.remaining[(view.my_seat - offset) % 4] for offset in range(4)]
     history = []
     for action in view.public_history:
         if action.kind == "pass":
@@ -127,9 +129,10 @@ def test_policy_core_tensors_are_frame_identical():
     ranked_a = ranker_a.rank(hand_labels, legal, reference_ctx, top_k=TOPK)
     state_a, candidates_a, mask_a = featurize_topk(hand_labels, reference_ctx,
                                                    ranked_a, top_k=TOPK)
+    from guance.infrastructure.model.danks_v3.adapter import danks_seat
     history_a = history_features(_reference_recipe_context(view, declaration,
                                                            hand_labels)["history"],
-                                 my_seat=view.my_seat)
+                                 my_seat=danks_seat(view.my_seat))
     engine = RecommendationEngine(load_selector(CHECKPOINT_PATH))
     ours_ctx_dict = observation_context(view, declaration)
     result = engine.recommend(hand_labels, ours_ctx_dict, legal)

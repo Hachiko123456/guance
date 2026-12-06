@@ -47,17 +47,19 @@ def display_card(value: Any, level: int = 0) -> dict[str, Any]:
             "rank": rank, "suit": suit, "red": bool(value.get("red", suit in "♥♦" and bool(suit))),
             "wild": bool(value.get("wild", False)), "label": f"{suit}{rank}",
             "joker": bool(value.get("joker", False)),
+            "code": int(value["code"]) if isinstance(value.get("code"), int) else -1,
         }
     try:
         suit, rank, _ = card_parts(value)
     except (ValueError, TypeError):
         return {"rank": "?", "suit": "", "red": False, "wild": False,
-                "label": "无法识别的牌", "joker": False}
+                "label": "无法识别的牌", "joker": False, "code": -1}
     joker = suit == 0
     rank_text = ("大王" if rank == 15 else "小王") if joker else RANKS.get(rank, str(rank))
     symbol = "" if joker else SUITS[suit]
     return {"rank": rank_text, "suit": symbol, "red": rank == 15 if joker else suit in (2, 4),
-            "wild": suit == 2 and rank == level, "label": f"{symbol}{rank_text}", "joker": joker}
+            "wild": suit == 2 and rank == level, "label": f"{symbol}{rank_text}", "joker": joker,
+            "code": int(value)}
 
 
 def seat_name(seat: int, my_seat: int) -> str:

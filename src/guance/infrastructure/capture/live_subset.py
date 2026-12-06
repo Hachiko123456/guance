@@ -54,6 +54,45 @@ _ALLOWED_SETTLEMENT_SHAPES = {
 }
 
 
+def _deal_shape_valid(shape: str) -> bool:
+    """Validate required 3001 deal core fields while tolerating peripheral additions."""
+    if shape in _ALLOWED_DEAL_SHAPES:
+        return True
+    tokens = [tok for tok in shape.split(",") if tok]
+    if not tokens:
+        return False
+    counts: dict[str, int] = {}
+    by_field: dict[str, list[str]] = {}
+    for tok in tokens:
+        if ":" not in tok:
+            return False
+        num, wt = tok.split(":", 1)
+        counts[tok] = counts.get(tok, 0) + 1
+        by_field.setdefault(num, []).append(wt)
+    # Require single scalar count(1), single packed hand(2), single scalar level(4).
+    return (
+        by_field.get("1") == ["0"]
+        and by_field.get("2") == ["2"]
+        and by_field.get("4") == ["0"]
+    )
+
+
+def _settlement_shape_valid(shape: str) -> bool:
+    """Validate required 3008 core fields (ranks + 4 hands) while tolerating peripheral additions."""
+    if shape in _ALLOWED_SETTLEMENT_SHAPES:
+        return True
+    tokens = [tok for tok in shape.split(",") if tok]
+    if not tokens:
+        return False
+    by_field: dict[str, list[str]] = {}
+    for tok in tokens:
+        if ":" not in tok:
+            return False
+        num, wt = tok.split(":", 1)
+        by_field.setdefault(num, []).append(wt)
+    return by_field.get("3") == ["2"] and by_field.get("13") == ["2", "2", "2", "2"]
+
+
 class NormalExchangeLiveSubsetProvider:
     """Strict experimental semantic/history/decision provider for the normal subset."""
 
@@ -214,6 +253,7 @@ class NormalExchangeLiveSubsetProvider:
         self._opening_marker = None
         self._opening_evidence = None
         self._opening_public = None
+        self.danks_defer_code = code
         raise GameScopedUnavailable(code, message)
 
     def _rules(self) -> VerifiedGuandanRulesOracle:
@@ -360,22 +400,33 @@ class NormalExchangeLiveSubsetProvider:
             self._require_meta(event)
         if isinstance(event, DealEvent):
             self._session_id = session_id
-            if event.meta.group_shape not in _ALLOWED_DEAL_SHAPES:
+            if not _deal_shape_valid(event.meta.group_shape):
                 self._invalidate("LIVE_PROTOCOL_VARIANT_UNSUPPORTED", "unsupported deal shape")
             self._start_game(event, state)
-            if self._allow_danks_opening and self._candidate_previous is None:
+            if self._allow_danks_opening:
                 self._opening_marker = event.meta
             return (event,)
         if isinstance(event, ExchangeInitializationEvent):
             if state is None or state.phase != "waiting_start" or self._stage != "none":
                 self._invalidate("LIVE_EXCHANGE_VARIANT_UNSUPPORTED", "exchange initialization out of order")
             self._stage = "initialized"
-            if self._candidate_previous is not None:
-                self._rules()
-                self._eligible = True
-            if self._opening_follows(event.meta) and event.meta.group_shape == _OPENING_INIT_SHAPE:
-                self._opening_marker = event.meta
+            if event.meta.group_shape == _OPENING_INIT_SHAPE:
+                # Classic single-round / no-tribute opening (including when the
+                # game server reuses the same WebSocket connection after a prior
+                # settled game): detach previous-result exchange coupling so
+                # StartEvent is not mistaken for unsupported anti-tribute, and
+                # preserve contiguous deal->init->start opening proof for DanKS.
+                self._candidate_previous = None
+                self._chain = None
+                self._eligible = False
+                if self._opening_follows(event.meta):
+                    self._opening_marker = event.meta
+                else:
+                    self._opening_marker = None
             else:
+                if self._candidate_previous is not None:
+                    self._rules()
+                    self._eligible = True
                 self._opening_marker = None
             return ()
         if isinstance(event, TributeSelectionEvent):
@@ -614,7 +665,7 @@ class NormalExchangeLiveSubsetProvider:
         if self._opening_evidence is not None and not self._eligible:
             self._observe_opening(state, session_id)
         if isinstance(event, SettlementEvent):
-            if event.meta.group_shape not in _ALLOWED_SETTLEMENT_SHAPES or len(event.remaining_hands) != 4:
+            if not _settlement_shape_valid(event.meta.group_shape) or len(event.remaining_hands) != 4:
                 self._current_invalid = True
                 self._last_settlement = None
                 return

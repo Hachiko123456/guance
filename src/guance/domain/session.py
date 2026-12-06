@@ -37,11 +37,22 @@ def _empty_aggregate_parser(_payload: bytes, _meta: SourceMeta) -> tuple[object,
 parse_aggregate: AggregateParser = _empty_aggregate_parser
 
 
+_RECOVERABLE_PAUSE_CODES = frozenset({
+    "capture_paused",
+    "protocol_rejected",
+    "state_invalid",
+    "state_out_of_order",
+})
+
+
 class SessionEngine:
     """Convert captured live frames into safe observations and state updates.
 
     The engine is intentionally fail-closed. It never advances a game after an
     unknown command, reconnect, missing action, or state invariant failure.
+    When ``recover_paused_on_next_deal`` is enabled for live desktop sessions,
+    game-scoped protocol/state errors still halt the broken game immediately
+    but recover cleanly on the next fresh ``DealEvent``.
     """
 
     def __init__(self, session_id: str | None = None, *,
@@ -49,21 +60,25 @@ class SessionEngine:
                  accepted_host: str | None = None,
                  event_adapter: EventAdapter | None = None,
                  event_observer: EventObserver | None = None,
-                 reset_observer: SessionResetObserver | None = None) -> None:
+                 reset_observer: SessionResetObserver | None = None,
+                 recover_paused_on_next_deal: bool = False) -> None:
         self.session_id = session_id or "session"
         self._aggregate_parser = aggregate_parser
         self._accepted_host = accepted_host
         self._event_adapter = event_adapter
         self._event_observer = event_observer
         self._reset_observer = reset_observer
+        self._recover_paused_on_next_deal = bool(recover_paused_on_next_deal)
         self._state: GameState | None = None
         self._game_counter = 0
         self._latest_observation = None
         self._latest_public_state_v2: CanonicalGuandanPublicState | None = None
         self._paused_reason = ""
+        self._paused_code = ""
         self._connection_id = ""
         self._last_sequence = -1
         self._game_invalid_reason = ""
+        self._seen_peripheral_fields: set[tuple[str, int, str]] = set()
 
     @property
     def latest_observation(self):
@@ -87,9 +102,11 @@ class SessionEngine:
         self._latest_observation = None
         self._latest_public_state_v2 = None
         self._paused_reason = reason
+        self._paused_code = ""
         self._connection_id = ""
         self._last_sequence = -1
         self._game_invalid_reason = ""
+        self._seen_peripheral_fields.clear()
         if self._reset_observer is not None:
             self._reset_observer()
 
@@ -120,6 +137,11 @@ class SessionEngine:
                                  error_code="manual_seat_invalid")]
 
         when = 0.0 if captured_at is None else float(captured_at)
+        if self._event_observer is not None:
+            try:
+                self._event_observer(None, self._state, self.session_id)
+            except GameScopedUnavailable:
+                pass
         updates = [self._state_update("manual-seat-confirmation",
                                       max(self._last_sequence, 0), when)]
         observation = self._state.observation(self.session_id, when)
@@ -136,65 +158,199 @@ class SessionEngine:
             self._latest_observation = None
         return updates
 
-    def feed(self, frame: SourceFrame) -> list[EngineUpdate]:
-        if self._paused_reason:
-            return [EngineUpdate(kind="error", message=self._paused_reason,
-                                 error_code="engine_paused")]
-        if self._accepted_host is not None and frame.host != self._accepted_host:
-            return []
-        if type(frame.sequence) is not int or not 0 <= frame.sequence < 2**63:
-            return self._pause("capture sequence invalid", "frame_sequence_invalid")
-        if type(frame.connection_id) is not str:
-            return self._pause("capture connection invalid", "frame_connection_invalid")
-        if self._last_sequence >= 0 and frame.connection_id != self._connection_id:
-            # A terminal game is a safe boundary: accept a new transport, but
-            # never append its events to the completed game.  A live game must
-            # remain fail-closed until the caller explicitly resets the engine.
-            if self._state is None or self._state.phase in {"ended", "settled"}:
-                # Drop the terminal aggregate before accepting the new
-                # transport.  A delayed action/settlement from the old socket
-                # must not be applied to it; the next DealEvent establishes the
-                # new game boundary.
-                self._state = None
-                self._latest_observation = None
-                self._latest_public_state_v2 = None
-                self._connection_id = frame.connection_id
-                self._last_sequence = -1
-            else:
-                return self._pause("capture connection changed; reconnect requires a fresh game")
-        else:
-            self._connection_id = frame.connection_id
-        if self._last_sequence >= 0:
-            if frame.sequence <= self._last_sequence:
-                return self._pause("capture frame sequence repeated or went backwards", "frame_sequence_repeated")
-            if frame.sequence != self._last_sequence + 1:
-                return self._pause("capture frame sequence gap", "frame_sequence_gap")
-        self._last_sequence = frame.sequence
+    def confirm_my_seat_from_active_turn(
+        self,
+        *,
+        expected_game_id: str,
+        expected_state_version: int,
+        expected_free_lead: bool,
+        captured_at: float | None = None,
+    ) -> list[EngineUpdate]:
+        """Confirm ``my_seat == current_seat`` from verified active-turn visual buttons.
 
-        # Both transport directions are recorded for offline forensics, but only
-        # server frames are authoritative game input.  A missing/unknown
-        # direction must fail closed instead of silently becoming server data.
-        if frame.direction == "client":
+        Stale frames (game/version already moved on, or seat already confirmed) are
+        ignored benignly without pausing the session.
+        """
+        if self._paused_reason or self._state is None:
             return []
+        if not expected_game_id or self._state.game_id != expected_game_id:
+            return []
+        try:
+            confirmed = self._state.confirm_my_seat_from_active_turn(
+                expected_state_version=int(expected_state_version),
+                expected_free_lead=bool(expected_free_lead),
+            )
+        except StateError:
+            return []
+        if not confirmed:
+            return []
+
+        when = 0.0 if captured_at is None else float(captured_at)
+        if self._event_observer is not None:
+            try:
+                self._event_observer(None, self._state, self.session_id)
+            except GameScopedUnavailable:
+                pass
+        updates = [self._state_update("visual-turn-seat-confirmation",
+                                      max(self._last_sequence, 0), when)]
+        observation = self._state.observation(self.session_id, when)
+        if observation is not None and observation.current_seat == observation.my_seat:
+            self._latest_observation = observation
+            updates.append(EngineUpdate(
+                kind="observation", observation=observation,
+                data={"state_version": observation.state_version}))
+        else:
+            self._latest_observation = None
+        return updates
+
+    def _try_recover_on_next_deal(self, frame: SourceFrame) -> tuple[bool, list[EngineUpdate], tuple[object, ...]]:
+        """Attempt clean recovery from a game-scoped pause on a brand-new DealEvent."""
+        if (
+            not self._recover_paused_on_next_deal
+            or self._paused_code not in _RECOVERABLE_PAUSE_CODES
+        ):
+            return False, [EngineUpdate(kind="error", message=self._paused_reason,
+                                        error_code="engine_paused")], ()
+        if self._accepted_host is not None and frame.host != self._accepted_host:
+            return False, [], ()
+        if type(frame.sequence) is not int or not 0 <= frame.sequence < 2**63:
+            return False, self._pause("capture sequence invalid", "frame_sequence_invalid"), ()
+        if type(frame.connection_id) is not str:
+            return False, self._pause("capture connection invalid", "frame_connection_invalid"), ()
+        self._connection_id = frame.connection_id
+        self._last_sequence = frame.sequence
+        if frame.direction == "client":
+            return False, [], ()
         if frame.direction != "server":
-            return self._pause(
+            return False, self._pause(
                 "capture frame direction is unknown; refusing to parse",
                 "frame_direction_unknown",
-            )
+            ), ()
         try:
             parser = self._aggregate_parser or parse_aggregate
-            # Materialize before mutation: lazy parser failures cannot publish
-            # a partially accepted aggregate or echo untrusted exception text.
             events = tuple(islice(parser(
                 frame.payload,
                 SourceMeta(received_at=frame.received_at, sequence=frame.sequence,
                            connection_id=frame.connection_id, message_index=frame.sequence),
             ), 129))
             if len(events) > 128:
-                raise ValueError("aggregate event limit exceeded")
+                return False, [EngineUpdate(kind="error", message=self._paused_reason,
+                                            error_code="engine_paused")], ()
         except (ValueError, TypeError):
-            return self._pause("protocol frame rejected", "protocol_rejected")
-        updates: list[EngineUpdate] = []
+            return False, [EngineUpdate(kind="error", message=self._paused_reason,
+                                        error_code="engine_paused")], ()
+        deal_idx = next((idx for idx, ev in enumerate(events) if isinstance(ev, DealEvent)), -1)
+        if deal_idx < 0:
+            return False, [EngineUpdate(kind="error", message=self._paused_reason,
+                                        error_code="engine_paused")], ()
+        prev_code = self._paused_code
+        self._state = None
+        self._latest_observation = None
+        self._latest_public_state_v2 = None
+        self._paused_reason = ""
+        self._paused_code = ""
+        self._game_invalid_reason = ""
+        if self._reset_observer is not None:
+            self._reset_observer()
+        notice = EngineUpdate(
+            kind="diagnostic",
+            message="recovered on fresh deal",
+            error_code="session_auto_recovered",
+            data={"previous_error_code": prev_code},
+        )
+        return True, [notice], events[deal_idx:]
+
+    def feed(self, frame: SourceFrame) -> list[EngineUpdate]:
+        recovered_updates: list[EngineUpdate] = []
+        recovered_events: tuple[object, ...] | None = None
+        if self._paused_reason:
+            ok, prefix, events_slice = self._try_recover_on_next_deal(frame)
+            if not ok:
+                return prefix
+            recovered_updates = prefix
+            recovered_events = events_slice
+        if recovered_events is not None:
+            events = recovered_events
+        else:
+            if self._accepted_host is not None and frame.host != self._accepted_host:
+                return []
+            if type(frame.sequence) is not int or not 0 <= frame.sequence < 2**63:
+                return self._pause("capture sequence invalid", "frame_sequence_invalid")
+            if type(frame.connection_id) is not str:
+                return self._pause("capture connection invalid", "frame_connection_invalid")
+            if self._last_sequence >= 0 and frame.connection_id != self._connection_id:
+                # A terminal game is a safe boundary: accept a new transport, but
+                # never append its events to the completed game.  A live game must
+                # remain fail-closed until the caller explicitly resets the engine
+                # or (in live desktop mode) a brand-new DealEvent begins a fresh game.
+                if self._state is None or self._state.phase in {"ended", "settled"}:
+                    # Drop the terminal aggregate before accepting the new
+                    # transport.  A delayed action/settlement from the old socket
+                    # must not be applied to it; the next DealEvent establishes the
+                    # new game boundary.
+                    self._state = None
+                    self._latest_observation = None
+                    self._latest_public_state_v2 = None
+                    self._connection_id = frame.connection_id
+                    self._last_sequence = -1
+                else:
+                    pause_updates = self._pause("capture connection changed; reconnect requires a fresh game")
+                    if self._recover_paused_on_next_deal and frame.direction == "server":
+                        ok, prefix, events_slice = self._try_recover_on_next_deal(frame)
+                        if ok:
+                            recovered_updates = prefix
+                            recovered_events = events_slice
+                        else:
+                            return pause_updates
+                    else:
+                        return pause_updates
+            else:
+                self._connection_id = frame.connection_id
+            if recovered_events is not None:
+                events = recovered_events
+            else:
+                if self._last_sequence >= 0:
+                    if frame.sequence <= self._last_sequence:
+                        return self._pause("capture frame sequence repeated or went backwards", "frame_sequence_repeated")
+                    if frame.sequence != self._last_sequence + 1:
+                        return self._pause("capture frame sequence gap", "frame_sequence_gap")
+                self._last_sequence = frame.sequence
+
+                # Both transport directions are recorded for offline forensics, but only
+                # server frames are authoritative game input.  A missing/unknown
+                # direction must fail closed instead of silently becoming server data.
+                if frame.direction == "client":
+                    return []
+                if frame.direction != "server":
+                    return self._pause(
+                        "capture frame direction is unknown; refusing to parse",
+                        "frame_direction_unknown",
+                    )
+                try:
+                    parser = self._aggregate_parser or parse_aggregate
+                    # Materialize before mutation: lazy parser failures cannot publish
+                    # a partially accepted aggregate or echo untrusted exception text.
+                    events = tuple(islice(parser(
+                        frame.payload,
+                        SourceMeta(received_at=frame.received_at, sequence=frame.sequence,
+                                   connection_id=frame.connection_id, message_index=frame.sequence),
+                    ), 129))
+                    if len(events) > 128:
+                        raise ValueError("aggregate event limit exceeded")
+                except (ValueError, TypeError) as exc:
+                    detail = getattr(exc, "safe_protocol_detail", "")
+                    safe = (
+                        detail
+                        if isinstance(detail, str) and 0 < len(detail) <= 96
+                        and all(ch.isalnum() or ch in " =,:_-" for ch in detail)
+                        else ""
+                    )
+                    return self._pause(
+                        "protocol frame rejected",
+                        "protocol_rejected",
+                        data={"protocol_detail": safe} if safe else None,
+                    )
+        updates: list[EngineUpdate] = list(recovered_updates)
         for event in events:
             if self._game_invalid_reason:
                 if not isinstance(event, DealEvent):
@@ -229,7 +385,32 @@ class SessionEngine:
                         updates.extend(self._invalidate_game("live subset unavailable",
                                                              "LIVE_STATE_UNAVAILABLE"))
                         break
+                peripheral_diag = self._peripheral_field_diagnostic(accepted)
+                if peripheral_diag is not None:
+                    updates.append(peripheral_diag)
         return updates
+
+    def _peripheral_field_diagnostic(self, event: object) -> EngineUpdate | None:
+        meta = getattr(event, "meta", None)
+        peripheral = str(getattr(meta, "peripheral_fields", "") or "")[:64]
+        if not peripheral:
+            return None
+        variant = int(getattr(meta, "command_variant", 0) or 0)
+        game_id = self._state.game_id if self._state is not None else ""
+        key = (game_id, variant, peripheral)
+        if key in self._seen_peripheral_fields or len(self._seen_peripheral_fields) >= 64:
+            return None
+        self._seen_peripheral_fields.add(key)
+        return EngineUpdate(
+            kind="diagnostic",
+            message="peripheral protocol field ignored",
+            error_code="unknown_protocol_field",
+            data={
+                "variant": variant,
+                "peripheral_fields": peripheral,
+                "shape": str(getattr(meta, "group_shape", "") or "")[:64],
+            },
+        )
 
     def _apply_event(self, event: object, captured_at: float, source_sequence: int) -> list[EngineUpdate]:
         try:
@@ -240,6 +421,17 @@ class SessionEngine:
     def _apply_event_checked(self, event: object, captured_at: float,
                              source_sequence: int) -> list[EngineUpdate]:
         if isinstance(event, InformationalEvent):
+            if event.unknown_command:
+                return [EngineUpdate(
+                    kind="diagnostic",
+                    message="unknown live command ignored",
+                    error_code="unknown_live_command",
+                    data={
+                        "command": int(event.command),
+                        "variant": int(event.meta.command_variant),
+                        "shape": str(event.meta.group_shape or "")[:64],
+                    },
+                )]
             # 3010 has only an observed structural contract.  It is not a
             # verified reconnect marker and must not sever a same-connection
             # game chain or mutate state.  Transport connection IDs and
@@ -249,9 +441,6 @@ class SessionEngine:
                 # Evidence is display-only. Do not emit an observation or
                 # advance state_version/model eligibility for this update.
                 return [self._state_update("information", source_sequence, captured_at)]
-            # Known keepalive/status commands are safe to ignore. Unknown
-            # commands never reach this branch: the protocol parser rejects
-            # them.
             return []
         if isinstance(event, OwnSeatCandidateEvent):
             if self._state is None:
@@ -341,6 +530,7 @@ class SessionEngine:
 
     def _new_game_id(self) -> str:
         self._game_counter += 1
+        self._seen_peripheral_fields.clear()
         return f"game-{self._game_counter:04d}"
 
     def _state_update(
@@ -375,8 +565,15 @@ class SessionEngine:
         return [EngineUpdate(kind="error", message=message, error_code=code,
                              data={"scope": "game", "recover_on_next_deal": True})]
 
-    def _pause(self, message: str, code: str = "capture_paused") -> list[EngineUpdate]:
+    def _pause(
+        self, message: str, code: str = "capture_paused", *, data: dict[str, object] | None = None
+    ) -> list[EngineUpdate]:
         self._paused_reason = message
+        self._paused_code = str(code or "")
         self._latest_observation = None
         self._latest_public_state_v2 = None
-        return [EngineUpdate(kind="error", message=message, error_code=code)]
+        payload = dict(data) if data else {}
+        if self._recover_paused_on_next_deal and self._paused_code in _RECOVERABLE_PAUSE_CODES:
+            payload.setdefault("scope", "game")
+            payload.setdefault("recover_on_next_deal", True)
+        return [EngineUpdate(kind="error", message=message, error_code=code, data=payload)]

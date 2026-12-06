@@ -36,6 +36,7 @@ class SourceMeta:
     record_version: int = 0
     command_variant: int = 0
     group_shape: str = ""
+    peripheral_fields: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,6 +160,7 @@ class InformationalEvent:
     reported_seat_snapshot: tuple[int, ...] | None = None
     reported_values: tuple[float, ...] | None = None
     reported_flag: int | None = None
+    unknown_command: bool = False
     meta: SourceMeta = field(default_factory=SourceMeta)
 
 

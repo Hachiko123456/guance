@@ -38,6 +38,13 @@ PAYLOAD_KEYS = {
     "history_protocol", "kind", "model_config", "model_state_dict",
     "model_type", "state_dim", "team_belief_protocol",
 }
+PHASE2_PAYLOAD_KEYS = PAYLOAD_KEYS | {
+    "metadata", "optimizer_continuity", "training_state_file",
+}
+_SCHEMA_BY_KIND = {
+    "top10_online": PAYLOAD_KEYS,
+    "top10_ppo_phase2": PHASE2_PAYLOAD_KEYS,
+}
 
 
 class DanksV3LoaderError(ValueError):
@@ -84,7 +91,18 @@ def load_selector(checkpoint_path: str | Path, *,
     except Exception as exc:
         raise DanksV3LoaderError("MODEL_SOURCE_INVALID",
                                  "checkpoint is not a weights_only payload") from exc
-    if not isinstance(payload, dict) or set(payload) != PAYLOAD_KEYS:
+    if not isinstance(payload, dict):
+        raise DanksV3LoaderError("MODEL_CHECKPOINT_INVALID",
+                                 "checkpoint payload must be a dict")
+    kind = payload.get("kind")
+    expected_keys = _SCHEMA_BY_KIND.get(kind)
+    if expected_keys is None:
+        if set(payload) == PAYLOAD_KEYS:
+            raise DanksV3LoaderError("MODEL_VERSION_UNSUPPORTED",
+                                     f"payload kind={kind!r} is unsupported")
+        raise DanksV3LoaderError("MODEL_CHECKPOINT_INVALID",
+                                 "payload keys do not match the frozen schema")
+    if set(payload) != expected_keys:
         raise DanksV3LoaderError("MODEL_CHECKPOINT_INVALID",
                                  "payload keys do not match the frozen schema")
     _check_contract_fields(payload)
@@ -136,8 +154,11 @@ def _check_contract_fields(payload: dict[str, Any]) -> None:
         "candidate_capacity": schema.TOPK,
         "model_type": schema.FEATURE_VERSION,
         "team_belief_protocol": schema.TEAM_BELIEF_PROTOCOL,
-        "kind": "top10_online",
     }
+    if payload.get("kind") not in _SCHEMA_BY_KIND:
+        raise DanksV3LoaderError(
+            "MODEL_VERSION_UNSUPPORTED",
+            f"payload kind={payload.get('kind')!r} is unsupported")
     for key, value in expected.items():
         if payload.get(key) != value:
             raise DanksV3LoaderError(

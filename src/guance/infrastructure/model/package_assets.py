@@ -141,8 +141,18 @@ def _validated_packaged_catalog_bundle(bundle: Path) -> list[Path]:
     return sorted(allowed)
 
 
-def seed_packaged_catalog_bundles(paths: dict[str, Path]) -> dict[str, object]:
-    """Copy packaged catalog bundles into the user's models catalog (frozen only).
+def seed_packaged_catalog_bundles(
+    paths: dict[str, Path],
+    *,
+    include_source: bool = False,
+) -> dict[str, object]:
+    """Copy packaged catalog bundles into the unified runtime models catalog.
+
+    By default only frozen packages seed from ``_MEIPASS/data/models/catalog``.
+    When ``include_source=True`` (used by the desktop composition root),
+    unfrozen source checkouts also seed missing verified bundles from
+    ``root_dir/data/models/catalog`` into ``paths["catalog_dir"]`` so all
+    shipped models live in the same runtime directory.
 
     Only bundles that pass the strict packaged validation are seeded, only
     into an ABSENT target directory (an existing user bundle is never
@@ -150,11 +160,19 @@ def seed_packaged_catalog_bundles(paths: dict[str, Path]) -> dict[str, object]:
     records every decision; a skipped bundle degrades to "not in catalog",
     never to unverified data.
     """
-    base = Path(getattr(sys, "_MEIPASS", "")) if getattr(sys, "frozen", False) else None
+    is_frozen = bool(getattr(sys, "frozen", False))
+    base = Path(getattr(sys, "_MEIPASS", "")) if is_frozen else (
+        paths.get("root_dir") if include_source else None
+    )
     packaged_catalog = base / "data" / "models" / "catalog" if base is not None else None
     if packaged_catalog is None or not packaged_catalog.is_dir():
-        return {"seeded": [], "skipped": {}, "frozen": False}
-    target_catalog = paths.get("models_dir") / "catalog"
+        return {"seeded": [], "skipped": {}, "frozen": is_frozen}
+    target_catalog = paths.get("catalog_dir") or (paths["models_dir"] / "catalog")
+    try:
+        if packaged_catalog.resolve() == target_catalog.resolve():
+            return {"seeded": [], "skipped": {}, "frozen": is_frozen}
+    except OSError:
+        pass
     seeded: list[str] = []
     skipped: dict[str, str] = {}
     for bundle in sorted(path for path in packaged_catalog.iterdir() if path.is_dir()):
@@ -186,12 +204,13 @@ def seed_packaged_catalog_bundles(paths: dict[str, Path]) -> dict[str, object]:
             _remove_quietly(target)
             continue
         seeded.append(bundle.name)
-    return {"seeded": seeded, "skipped": skipped, "frozen": True}
+    return {"seeded": seeded, "skipped": skipped, "frozen": is_frozen}
 
 
 def _copy_verified(source: Path, destination: Path) -> None:
     import shutil
-    shutil.copyfile(source, destination)
+    # Preserve mtime so newest-bundle ordering stays accurate after fresh seeding.
+    shutil.copy2(source, destination)
 
 
 def _remove_quietly(target: Path) -> None:

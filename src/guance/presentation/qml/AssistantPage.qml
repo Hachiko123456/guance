@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls.Basic
+import QtQuick.Window
 
 Item {
     id: page
@@ -8,18 +9,113 @@ Item {
     signal startClicked()
     signal floatingRequested()
     signal splitRequested(string layout)
+    signal autoFitRequested()
+
+    property int selectedVectorCandidate: 0
+    property bool historyExpanded: false
 
     readonly property bool stackedWindow: viewModel.splitLayout === "stacked"
-    readonly property int spacingUnit: Math.max(3, Math.min(8, Math.floor(Math.min(width / 95, height / 95))))
-    readonly property bool tight: height < bodyFont.height * 34
-    readonly property int panelPadding: tight ? 3 : spacingUnit * 2
+    readonly property bool tight: stackedWindow
+        ? (height < bodyFont.height * 34)
+        : ((Window.window && Window.window.mainSizeMode === "fit")
+           ? false
+           : (height < bodyFont.height * (width < 480 ? 41 : 36)))
+    readonly property int spacingUnit: Math.max(tight ? 2 : 6, Math.min(8, Math.floor(Math.min(width / 80, height / 84))))
+    readonly property int panelPadding: tight ? 3 : 9
+    readonly property int desiredContentHeight: Math.ceil(
+        header.implicitHeight + (tight ? 2 : spacingUnit) + content.implicitHeight
+    )
     readonly property bool hasHand: (viewModel.displayHandCards || []).length > 0
+    readonly property var rematchSession: viewModel.rematch || null
+    readonly property var rematchInfo: rematchSession ? rematchSession.snapshot : ({})
+    readonly property bool canStopRematch: !!rematchSession && rematchInfo.enabled === true
+    readonly property bool showRematchHeader: !!rematchSession && (
+        canStopRematch
+        || Number(rematchInfo.reserved || 0) > 0
+        || Number(rematchInfo.confirmed || 0) > 0
+    )
+    readonly property var autoplaySession: viewModel.autoplay || null
+    readonly property var autoplayInfo: autoplaySession ? autoplaySession.snapshot : ({})
+    readonly property bool autoplayEnabled: !!autoplaySession && autoplayInfo.enabled === true
+    readonly property var winStatsData: viewModel.winStats || ({})
+    readonly property var winStatsSession: winStatsData.session || ({})
+    readonly property var winStatsTotal: winStatsData.total || ({})
+    readonly property var livePresenter: viewModel.liveHand || null
+    readonly property var liveReading: livePresenter ? livePresenter.snapshot : ({})
+    readonly property bool canChoose: !!livePresenter && viewModel.myTurn && viewModel.adviceVisible
+                                      && liveReading.candidate_count === viewModel.adviceCandidates.length
+    readonly property bool showLiveHand: canChoose && (liveReading.status === "ready" || liveReading.status === "pass")
+    readonly property bool handOnScreen: handPanel.visible && !!Window.window && Window.window.visible
+                                         && Window.window.visibility !== Window.Minimized
+    readonly property int activeCandidateIndex: canChoose
+        ? Number(liveReading.candidate_index || 0)
+        : (selectedVectorCandidate < (viewModel.adviceCandidates || []).length ? selectedVectorCandidate : 0)
+    readonly property var activeHighlightCodes: {
+        if (!viewModel.adviceVisible || !viewModel.adviceCandidates || viewModel.adviceCandidates.length === 0)
+            return []
+        const cand = viewModel.adviceCandidates[activeCandidateIndex] || viewModel.adviceCandidates[0]
+        return (cand && !cand.pass && cand.cardCodes) ? cand.cardCodes : []
+    }
+    readonly property var historyItems: (viewModel && viewModel.handHistoryItems) ? viewModel.handHistoryItems : []
+    readonly property string leadSummary: (viewModel && viewModel.leadActionSummary) ? viewModel.leadActionSummary : ""
     readonly property bool settled: viewModel.phase === "ended" || viewModel.phase === "settled"
     readonly property int panelColumns: {
         const unit = bodyFont.height
         if (hasHand && height < unit * 32 && width >= unit * 52)
             return 3
-        return width >= unit * 42 ? 2 : 1
+        return width >= unit * 44 ? 2 : 1
+    }
+
+    Connections {
+        target: viewModel
+        function onAdviceChanged() { page.selectedVectorCandidate = 0 }
+    }
+
+    function isCardHighlighted(card) {
+        if (!card || activeHighlightCodes.length === 0)
+            return false
+        const code = Number(card.code !== undefined ? card.code : -1)
+        return code >= 0 && activeHighlightCodes.indexOf(code) >= 0
+    }
+
+    function reportDisplay() {
+        if (!livePresenter || !handOnScreen)
+            return
+        const strip = liveStrip.visible ? liveStrip : hand
+        const bounds = strip.mapToItem(gameViewport, 0, 0, strip.width, strip.height)
+        if (bounds.y < -1 || bounds.y + bounds.height > gameViewport.height + 1)
+            return
+        const marks = liveStrip.visible ? liveStrip.visibleMarkers() : {targets: [], selected: []}
+        if (!marks || (!liveStrip.visible && !hand.visible))
+            return
+        livePresenter.acknowledge_display({
+            epoch: liveReading.epoch, frame_seq: liveReading.frame_seq,
+            candidate_index: liveReading.candidate_index,
+            status: liveStrip.visible ? liveReading.status : "waiting",
+            target_slots: marks.targets, selected_slots: marks.selected,
+            display_width: Window.window.width, display_height: Window.window.height
+        })
+    }
+    function scheduleDisplay() { Qt.callLater(page.reportDisplay) }
+    onLiveReadingChanged: scheduleDisplay()
+    onHandOnScreenChanged: scheduleDisplay()
+    onWidthChanged: scheduleDisplay()
+    onHeightChanged: scheduleDisplay()
+
+    function rematchSummary() {
+        const s = rematchInfo
+        const parts = []
+        if (s.reserved > 0)
+            parts.push("待确认 " + s.reserved + " 局")
+        if (canStopRematch || s.reserved > 0 || s.confirmed > 0) {
+            const limit = s.mode === "count" && s.limit > 0 ? "/" + s.limit : ""
+            parts.push("已续 " + (s.confirmed || 0) + limit + " 局")
+            if (s.room)
+                parts.push(s.room)
+        }
+        if (s.message)
+            parts.push(s.message)
+        return parts.join(" · ") || "连续对局未开启"
     }
 
     FontMetrics {
@@ -28,77 +124,844 @@ Item {
         font.pixelSize: 12
     }
 
+    component PillSwitch: Item {
+        id: sw
+        property bool checked: false
+        property bool pendingStop: false
+        property bool hovered: false
+        property bool interactiveEnabled: true
+        implicitWidth: 30
+        implicitHeight: 16
+
+        Rectangle {
+            anchors.fill: parent
+            radius: 8
+            color: !sw.interactiveEnabled ? Theme.inset
+                 : sw.pendingStop ? Theme.amber
+                 : sw.checked ? Theme.accent
+                 : (sw.hovered ? Theme.surfaceHover : Theme.inset)
+            border.width: (sw.checked || sw.pendingStop) ? 0 : 1
+            border.color: sw.hovered ? Theme.muted : Theme.line
+            Behavior on color { ColorAnimation { duration: 140 } }
+
+            Rectangle {
+                width: 12
+                height: 12
+                radius: 6
+                y: 2
+                x: (sw.checked || sw.pendingStop) ? (parent.width - width - 2) : 2
+                color: "#FFFFFF"
+                opacity: sw.interactiveEnabled ? 1.0 : 0.55
+                Behavior on x { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
+            }
+        }
+    }
+
     ColumnLayout {
-        id: content
-        objectName: "assistantContent"
+        id: header
         anchors.top: parent.top
         anchors.left: parent.left
         anchors.right: parent.right
-        spacing: page.tight ? 3 : page.spacingUnit
+        spacing: page.tight ? 2 : 4
 
-        RowLayout {
+        // Modern Tactical Control Dock (Row 1: Dual Pill Switches + Strategy Chip + PiP Icon; Row 2: High-Signal Status Strip)
+        Rectangle {
+            id: controlBar
             Layout.fillWidth: true
-            spacing: page.spacingUnit
-            Text {
-                Layout.fillWidth: true
-                text: viewModel.demoMode ? "离线演示" : viewModel.statusTitle
-                color: viewModel.demoMode ? Theme.amber : Theme.ink
-                font.family: Theme.family
-                font.pixelSize: page.tight ? 12 : 15
-                font.bold: true
-                elide: Text.ElideRight
-            }
-            ActionButton {
-                id: splitButton
-                objectName: "splitLayoutButton"
-                text: page.stackedWindow ? "上下分屏" : "左右分屏"
-                subtle: true
-                implicitHeight: 27
-                implicitWidth: contentItem.implicitWidth + 8
-                onClicked: splitMenu.open()
-                Menu {
-                    id: splitMenu
-                    y: splitButton.height
-                    MenuItem {
-                        objectName: "sideSplitMenuItem"
-                        text: "左右分屏"
-                        checkable: true
-                        checked: !page.stackedWindow
-                        onTriggered: page.splitRequested("side")
+            readonly property int commandFontSize: page.tight ? 11 : 12
+            readonly property bool captureStopping: !!(viewModel && viewModel.stopAfterGame)
+            readonly property bool autoplayPaused: !page.autoplayEnabled && page.autoplayInfo.phase === "paused"
+            readonly property bool autoplayStopping: page.autoplayEnabled && page.autoplayInfo.stop_after_game === true
+            readonly property bool anyPendingStop: captureStopping || autoplayStopping
+            implicitHeight: dockCol.implicitHeight + (page.tight ? 0 : 4)
+            radius: Theme.radiusMd
+            color: controlBar.anyPendingStop || controlBar.autoplayPaused ? Theme.amberSoft
+                 : page.autoplayEnabled ? Theme.accentSoft
+                 : Theme.panel
+            border.width: 1
+            border.color: controlBar.anyPendingStop || controlBar.autoplayPaused
+                ? Qt.rgba(Theme.amber.r, Theme.amber.g, Theme.amber.b, 0.72)
+                : page.autoplayEnabled
+                    ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.45)
+                    : Theme.lineSubtle
+            Behavior on color { ColorAnimation { duration: 150 } }
+            Behavior on border.color { ColorAnimation { duration: 150 } }
+
+            ColumnLayout {
+                id: dockCol
+                anchors.fill: parent
+                anchors.leftMargin: page.tight ? 7 : 9
+                anchors.rightMargin: page.tight ? 6 : 8
+                anchors.topMargin: page.tight ? 1 : 2
+                anchors.bottomMargin: page.tight ? 1 : 2
+                spacing: page.tight ? 0 : 2
+
+                // Row 1: Primary Switches (Capture + AutoPlay + Strategy Chip) & PiP Icon
+                RowLayout {
+                    id: controlRow
+                    Layout.fillWidth: true
+                    spacing: page.tight ? 5 : 8
+
+                    // Capture Toggle Switch Capsule (objectName: startButton preserved)
+                    Button {
+                        id: startButton
+                        objectName: "startButton"
+                        implicitHeight: page.tight ? 20 : 25
+                        implicitWidth: startContentRow.implicitWidth + (page.tight ? 8 : 12)
+                        text: viewModel.demoMode ? "退出演示"
+                            : viewModel.busy ? "请稍候…"
+                            : controlBar.captureStopping ? "局末停采集"
+                            : viewModel.running ? "停止"
+                            : "开始使用"
+                        enabled: !viewModel.busy
+                        focusPolicy: Qt.StrongFocus
+                        Accessible.role: Accessible.Button
+                        Accessible.name: text
+                        hoverEnabled: true
+                        opacity: enabled ? 1.0 : 0.55
+
+                        contentItem: RowLayout {
+                            id: startContentRow
+                            spacing: 6
+
+                            Rectangle {
+                                width: 6; height: 6; radius: 3
+                                color: viewModel.demoMode || controlBar.captureStopping ? Theme.amber
+                                     : viewModel.running ? Theme.accent
+                                     : Theme.faint
+                                Behavior on color { ColorAnimation { duration: 140 } }
+                            }
+
+                            Text {
+                                text: viewModel.demoMode ? "退出演示"
+                                    : viewModel.busy ? "请稍候…"
+                                    : "采集"
+                                color: viewModel.demoMode ? Theme.amber
+                                     : controlBar.captureStopping ? Theme.amber
+                                     : viewModel.running ? Theme.ink
+                                     : Theme.muted
+                                font.family: Theme.family
+                                font.pixelSize: controlBar.commandFontSize
+                                font.weight: Font.DemiBold
+                                verticalAlignment: Text.AlignVCenter
+                            }
+
+                            Rectangle {
+                                visible: controlBar.captureStopping && !viewModel.demoMode
+                                radius: Theme.radiusPill
+                                color: Qt.rgba(Theme.amber.r, Theme.amber.g, Theme.amber.b, Theme.dark ? 0.22 : 0.16)
+                                implicitHeight: 16
+                                implicitWidth: capStopTag.implicitWidth + 8
+                                Text {
+                                    id: capStopTag
+                                    anchors.centerIn: parent
+                                    text: "局末停"
+                                    color: Theme.amber
+                                    font.family: Theme.family
+                                    font.pixelSize: 10
+                                    font.weight: Font.DemiBold
+                                }
+                            }
+
+                            PillSwitch {
+                                visible: !viewModel.demoMode
+                                checked: viewModel.running
+                                pendingStop: controlBar.captureStopping
+                                hovered: startButton.hovered
+                                interactiveEnabled: startButton.enabled
+                            }
+                        }
+
+                        background: Rectangle {
+                            radius: Theme.radiusSm + 2
+                            color: startButton.down ? Theme.inset
+                                 : startButton.hovered ? Theme.surfaceHover
+                                 : (viewModel.demoMode ? Theme.amberSoft : Theme.panelElevated)
+                            border.width: startButton.visualFocus ? 2 : 1
+                            border.color: startButton.visualFocus ? Theme.accent
+                                        : controlBar.captureStopping || viewModel.demoMode
+                                            ? Qt.rgba(Theme.amber.r, Theme.amber.g, Theme.amber.b, 0.55)
+                                        : viewModel.running
+                                            ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.35)
+                                        : Theme.lineSubtle
+                            Behavior on color { ColorAnimation { duration: 130 } }
+                        }
+
+                        ToolTip.visible: hovered
+                        ToolTip.text: viewModel.demoMode ? "退出离线演示模式"
+                                    : controlBar.captureStopping ? "已预约本局结束后停止采集并恢复代理 · 再次点击立即强制停止"
+                                    : viewModel.running ? "点击关闭采集（对局进行中时将等本局结束后自动停止，再点立即强停）"
+                                    : "开启对局采集并自动接入本机代理"
+                        onClicked: {
+                            if (viewModel.running || viewModel.demoMode)
+                                viewModel.request_stop()
+                            else
+                                page.startClicked()
+                        }
                     }
-                    MenuItem {
-                        objectName: "stackedSplitMenuItem"
-                        text: "上下分屏"
-                        checkable: true
-                        checked: page.stackedWindow
-                        onTriggered: page.splitRequested("stacked")
+
+                    // Hairline divider between Capture and AutoPlay controls
+                    Rectangle {
+                        visible: autoplayBar.visible
+                        implicitWidth: 1
+                        implicitHeight: 16
+                        color: Theme.line
+                        opacity: 0.7
+                    }
+
+                    // AutoPlay Switch + Strategy Ghost Chip (objectNames preserved)
+                    Item {
+                        id: autoplayBar
+                        objectName: "autoplayBar"
+                        visible: !!page.autoplaySession && !viewModel.demoMode
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: autoplayControl.implicitWidth
+                        implicitWidth: autoplayControl.implicitWidth
+                        implicitHeight: autoplayControl.implicitHeight
+                        readonly property bool autoplayPaused: !page.autoplayEnabled && page.autoplayInfo.phase === "paused"
+                        readonly property bool autoplayCompleted: !page.autoplayEnabled && page.autoplayInfo.phase === "completed"
+                        readonly property bool autoplayStopping: page.autoplayEnabled && page.autoplayInfo.stop_after_game === true
+                        readonly property string continueMode: page.autoplayInfo.continue_mode || "continuous"
+                        readonly property int gameLimit: Number(page.autoplayInfo.game_limit || 0)
+                        readonly property string doubleMode: {
+                            if (page.autoplayInfo && page.autoplayInfo.double_mode)
+                                return String(page.autoplayInfo.double_mode)
+                            return page.autoplayInfo.auto_no_double === false ? "manual" : "selective_2x"
+                        }
+                        readonly property bool autoNoDouble: doubleMode !== "manual"
+                        readonly property string doubleShortLabel: {
+                            if (doubleMode === "selective_2x") return "2×"
+                            if (doubleMode === "always_no_double") return "不加倍"
+                            return "手加倍"
+                        }
+                        readonly property string doubleTooltipLabel: {
+                            if (doubleMode === "selective_2x") return "强牌 2× 加倍（≥7.30）"
+                            if (doubleMode === "always_no_double") return "开局默认不加倍"
+                            return "开局手动处理加倍"
+                        }
+                        readonly property string modeShortLabel: {
+                            if (continueMode === "continuous") return "持续连打"
+                            if (continueMode === "count" && gameLimit > 0) return "连打" + gameLimit + "局"
+                            return "仅本局"
+                        }
+                        function isModeSelected(mode, limit) {
+                            return continueMode === mode && (mode !== "count" || gameLimit === limit)
+                        }
+
+                        RowLayout {
+                            id: autoplayControl
+                            objectName: "autoplayControl"
+                            anchors.left: parent.left
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: page.tight ? 4 : 6
+
+                            // AutoPlay Pill Toggle Switch Button (objectName: autoplayToggleButton preserved)
+                            Button {
+                                id: autoplayToggleButton
+                                objectName: "autoplayToggleButton"
+                                implicitHeight: page.tight ? 20 : 25
+                                implicitWidth: apToggleRow.implicitWidth + (page.tight ? 8 : 12)
+                                text: page.autoplayEnabled
+                                    ? (autoplayBar.autoplayStopping
+                                        ? ("局末停 · " + autoplayBar.modeShortLabel)
+                                        : ("停止自动 (F9) · " + autoplayBar.modeShortLabel))
+                                    : (autoplayBar.autoplayPaused
+                                        ? ("重新开启 · " + autoplayBar.modeShortLabel)
+                                        : ("自动 · " + autoplayBar.modeShortLabel))
+                                enabled: page.autoplayEnabled || (
+                                    viewModel.running && !viewModel.busy && viewModel.phase !== "error"
+                                )
+                                focusPolicy: Qt.StrongFocus
+                                Accessible.role: Accessible.Button
+                                Accessible.name: text
+                                opacity: enabled ? 1.0 : 0.45
+                                hoverEnabled: true
+
+                                contentItem: RowLayout {
+                                    id: apToggleRow
+                                    spacing: 6
+
+                                    Text {
+                                        text: autoplayBar.autoplayPaused ? "恢复自动" : "自动"
+                                        color: autoplayBar.autoplayStopping || autoplayBar.autoplayPaused ? Theme.amber
+                                             : page.autoplayEnabled ? Theme.accent
+                                             : Theme.ink
+                                        font.family: Theme.family
+                                        font.pixelSize: controlBar.commandFontSize
+                                        font.weight: Font.DemiBold
+                                        verticalAlignment: Text.AlignVCenter
+                                    }
+
+                                    Rectangle {
+                                        visible: autoplayBar.autoplayStopping
+                                        radius: Theme.radiusPill
+                                        color: Qt.rgba(Theme.amber.r, Theme.amber.g, Theme.amber.b, Theme.dark ? 0.22 : 0.16)
+                                        implicitHeight: 16
+                                        implicitWidth: apStopTag.implicitWidth + 8
+                                        Text {
+                                            id: apStopTag
+                                            anchors.centerIn: parent
+                                            text: "局末停"
+                                            color: Theme.amber
+                                            font.family: Theme.family
+                                            font.pixelSize: 10
+                                            font.weight: Font.DemiBold
+                                        }
+                                    }
+
+                                    PillSwitch {
+                                        checked: page.autoplayEnabled
+                                        pendingStop: autoplayBar.autoplayStopping
+                                        hovered: autoplayToggleButton.hovered
+                                        interactiveEnabled: autoplayToggleButton.enabled
+                                    }
+                                }
+
+                                background: Rectangle {
+                                    radius: Theme.radiusSm + 2
+                                    color: autoplayToggleButton.down ? Theme.inset
+                                         : autoplayToggleButton.hovered ? Theme.surfaceHover
+                                         : Theme.panelElevated
+                                    border.width: autoplayToggleButton.visualFocus ? 2 : 1
+                                    border.color: autoplayToggleButton.visualFocus ? Theme.accent
+                                                : (autoplayBar.autoplayStopping || autoplayBar.autoplayPaused)
+                                                    ? Qt.rgba(Theme.amber.r, Theme.amber.g, Theme.amber.b, 0.60)
+                                                : page.autoplayEnabled
+                                                    ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.45)
+                                                : Theme.lineSubtle
+                                    Behavior on color { ColorAnimation { duration: 130 } }
+                                }
+
+                                ToolTip.visible: hovered
+                                ToolTip.text: autoplayBar.autoplayStopping
+                                    ? "已预约本局结束后停止自动出牌（不换桌）· 再次点击或按 F9 立即急停"
+                                    : page.autoplayEnabled
+                                        ? "点击关闭自动出牌（对局进行中时等本局结束后停，再点或按 F9 立即急停）"
+                                        : ("开启自动出牌（" + autoplayBar.modeShortLabel
+                                           + " · " + autoplayBar.doubleTooltipLabel
+                                           + "，按 F9 随时急停）")
+                                onClicked: page.autoplaySession.toggle()
+                            }
+
+                            // Strategy Ghost Pill (always readable; interactive when stopped)
+                            Button {
+                                id: autoplayModeMenuButton
+                                objectName: "autoplayModeMenuButton"
+                                implicitHeight: page.tight ? 21 : 23
+                                implicitWidth: modeChipRow.implicitWidth + (page.tight ? 10 : 14)
+                                text: autoplayBar.modeShortLabel + " · " + autoplayBar.doubleShortLabel
+                                enabled: !page.autoplayEnabled
+                                focusPolicy: Qt.StrongFocus
+                                Accessible.role: Accessible.Button
+                                Accessible.name: "选择自动出牌模式与选项：" + text
+                                opacity: enabled ? 1.0 : 0.78
+                                hoverEnabled: true
+
+                                contentItem: RowLayout {
+                                    id: modeChipRow
+                                    spacing: 4
+                                    Text {
+                                        text: autoplayBar.modeShortLabel + " · " + autoplayBar.doubleShortLabel
+                                        color: page.autoplayEnabled ? Theme.muted : Theme.ink
+                                        font.family: Theme.family
+                                        font.pixelSize: page.tight ? 10 : 11
+                                        font.weight: Font.Medium
+                                        verticalAlignment: Text.AlignVCenter
+                                    }
+                                    Text {
+                                        visible: !page.autoplayEnabled
+                                        text: "▾"
+                                        color: Theme.muted
+                                        font.family: Theme.family
+                                        font.pixelSize: 10
+                                        verticalAlignment: Text.AlignVCenter
+                                    }
+                                }
+
+                                background: Rectangle {
+                                    radius: Theme.radiusPill
+                                    color: autoplayModeMenuButton.down ? Theme.inset
+                                         : (autoplayModeMenuButton.hovered && autoplayModeMenuButton.enabled) ? Theme.surfaceHover
+                                         : Theme.inset
+                                    border.width: 1
+                                    border.color: (autoplayModeMenuButton.hovered && autoplayModeMenuButton.enabled)
+                                        ? Theme.line : Theme.lineSubtle
+                                    Behavior on color { ColorAnimation { duration: 120 } }
+                                }
+
+                                ToolTip.visible: hovered
+                                ToolTip.text: page.autoplayEnabled
+                                    ? ("当前策略：" + autoplayBar.modeShortLabel + " · " + autoplayBar.doubleTooltipLabel + "（停止自动后可调整）")
+                                    : ("点击切换连打模式与开局加倍策略（当前：" + autoplayBar.modeShortLabel + " · " + autoplayBar.doubleTooltipLabel + "）")
+                                onClicked: autoplayModeMenu.open()
+
+                                Menu {
+                                    id: autoplayModeMenu
+                                    objectName: "autoplayModeMenu"
+                                    y: autoplayModeMenuButton.height + 3
+
+                                    MenuItem {
+                                        objectName: "autoplayModeItem-continuous"
+                                        text: "持续连打"
+                                        checkable: true
+                                        checked: autoplayBar.isModeSelected("continuous", 0)
+                                        onTriggered: {
+                                            if (page.autoplaySession) page.autoplaySession.set_continue_mode("continuous", 0)
+                                            checked = Qt.binding(function() { return autoplayBar.isModeSelected("continuous", 0) })
+                                        }
+                                    }
+                                    MenuItem {
+                                        objectName: "autoplayModeItem-single"
+                                        text: "仅本局"
+                                        checkable: true
+                                        checked: autoplayBar.isModeSelected("single", 0)
+                                        onTriggered: {
+                                            if (page.autoplaySession) page.autoplaySession.set_continue_mode("single", 0)
+                                            checked = Qt.binding(function() { return autoplayBar.isModeSelected("single", 0) })
+                                        }
+                                    }
+                                    MenuItem {
+                                        objectName: "autoplayModeItem-count-3"
+                                        text: "连打 3 局"
+                                        checkable: true
+                                        checked: autoplayBar.isModeSelected("count", 3)
+                                        onTriggered: {
+                                            if (page.autoplaySession) page.autoplaySession.set_continue_mode("count", 3)
+                                            checked = Qt.binding(function() { return autoplayBar.isModeSelected("count", 3) })
+                                        }
+                                    }
+                                    MenuItem {
+                                        objectName: "autoplayModeItem-count-5"
+                                        text: "连打 5 局"
+                                        checkable: true
+                                        checked: autoplayBar.isModeSelected("count", 5)
+                                        onTriggered: {
+                                            if (page.autoplaySession) page.autoplaySession.set_continue_mode("count", 5)
+                                            checked = Qt.binding(function() { return autoplayBar.isModeSelected("count", 5) })
+                                        }
+                                    }
+                                    MenuItem {
+                                        objectName: "autoplayModeItem-count-10"
+                                        text: "连打 10 局"
+                                        checkable: true
+                                        checked: autoplayBar.isModeSelected("count", 10)
+                                        onTriggered: {
+                                            if (page.autoplaySession) page.autoplaySession.set_continue_mode("count", 10)
+                                            checked = Qt.binding(function() { return autoplayBar.isModeSelected("count", 10) })
+                                        }
+                                    }
+                                    MenuSeparator {}
+                                    MenuItem {
+                                        objectName: "autoplayDoubleSelectiveMenuItem"
+                                        text: "强牌 2× 加倍（≥7.30）"
+                                        checkable: true
+                                        checked: autoplayBar.doubleMode === "selective_2x"
+                                        onTriggered: {
+                                            if (page.autoplaySession && typeof page.autoplaySession.set_double_mode === "function")
+                                                page.autoplaySession.set_double_mode("selective_2x")
+                                            checked = Qt.binding(function() { return autoplayBar.doubleMode === "selective_2x" })
+                                        }
+                                    }
+                                    MenuItem {
+                                        objectName: "autoplayNoDoubleMenuItem"
+                                        text: "开局默认不加倍"
+                                        checkable: true
+                                        checked: autoplayBar.doubleMode === "always_no_double"
+                                        onTriggered: {
+                                            if (page.autoplaySession) {
+                                                if (typeof page.autoplaySession.set_double_mode === "function")
+                                                    page.autoplaySession.set_double_mode("always_no_double")
+                                                else
+                                                    page.autoplaySession.set_auto_no_double(true)
+                                            }
+                                            checked = Qt.binding(function() { return autoplayBar.doubleMode === "always_no_double" })
+                                        }
+                                    }
+                                    MenuItem {
+                                        objectName: "autoplayDoubleManualMenuItem"
+                                        text: "开局手动处理加倍"
+                                        checkable: true
+                                        checked: autoplayBar.doubleMode === "manual"
+                                        onTriggered: {
+                                            if (page.autoplaySession) {
+                                                if (typeof page.autoplaySession.set_double_mode === "function")
+                                                    page.autoplaySession.set_double_mode("manual")
+                                                else
+                                                    page.autoplaySession.set_auto_no_double(false)
+                                            }
+                                            checked = Qt.binding(function() { return autoplayBar.doubleMode === "manual" })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Item {
+                        visible: !autoplayBar.visible
+                        Layout.fillWidth: true
+                    }
+
+                    // Icon-only PiP Ghost Button (objectName: floatingButton + onClicked: page.floatingRequested() preserved)
+                    Button {
+                        id: floatingButton
+                        objectName: "floatingButton"
+                        implicitWidth: page.tight ? 20 : 26
+                        implicitHeight: page.tight ? 20 : 26
+                        focusPolicy: Qt.StrongFocus
+                        Accessible.role: Accessible.Button
+                        Accessible.name: "切换为置顶迷你小窗"
+                        hoverEnabled: true
+
+                        contentItem: Item {
+                            implicitWidth: 16
+                            implicitHeight: 14
+                            // Vector Picture-in-Picture icon (pure QtQuick primitives, crisp on any DPI)
+                            Rectangle {
+                                anchors.centerIn: parent
+                                width: 15
+                                height: 12
+                                radius: 2.5
+                                color: "transparent"
+                                border.width: 1.5
+                                border.color: floatingButton.hovered ? Theme.ink : Theme.muted
+                                Rectangle {
+                                    width: 6
+                                    height: 4.5
+                                    radius: 1.2
+                                    anchors.right: parent.right
+                                    anchors.bottom: parent.bottom
+                                    anchors.rightMargin: 2
+                                    anchors.bottomMargin: 2
+                                    color: floatingButton.hovered ? Theme.accent : Theme.muted
+                                }
+                            }
+                        }
+
+                        background: Rectangle {
+                            radius: Theme.radiusSm + 2
+                            color: floatingButton.down ? Theme.inset
+                                 : floatingButton.hovered ? Theme.surfaceHover
+                                 : "transparent"
+                            border.width: floatingButton.visualFocus ? 2 : (floatingButton.hovered ? 1 : 0)
+                            border.color: floatingButton.visualFocus ? Theme.accent : Theme.line
+                            Behavior on color { ColorAnimation { duration: 120 } }
+                        }
+
+                        ToolTip.visible: hovered
+                        ToolTip.text: "切换为置顶迷你小窗"
+                        onClicked: page.floatingRequested()
                     }
                 }
-            }
-            ActionButton {
-                objectName: "floatingButton"
-                text: "小窗 ↗"
-                subtle: true
-                implicitHeight: 27
-                implicitWidth: contentItem.implicitWidth + 8
-                onClicked: page.floatingRequested()
-            }
-            ActionButton {
-                objectName: "startButton"
-                text: viewModel.demoMode ? "退出演示" : viewModel.busy ? "请稍候…" : viewModel.running ? "停止并恢复网络" : "开始使用"
-                primary: !viewModel.demoMode
-                enabled: !viewModel.busy
-                implicitHeight: 27
-                implicitWidth: contentItem.implicitWidth + 10
-                onClicked: {
-                    if (viewModel.running || viewModel.demoMode)
-                        viewModel.request_stop()
-                    else
-                        page.startClicked()
+
+                // Subtle separator inside unified dock
+                Rectangle {
+                    visible: !page.tight
+                    Layout.fillWidth: true
+                    implicitHeight: 1
+                    color: controlBar.anyPendingStop || controlBar.autoplayPaused
+                        ? Qt.rgba(Theme.amber.r, Theme.amber.g, Theme.amber.b, 0.25)
+                        : Theme.lineSubtle
+                    opacity: 0.75
+                }
+
+                // Row 2: High-Signal Tactical Status Strip (replaces low-value play/pass counters!)
+                RowLayout {
+                    id: statusStripRow
+                    Layout.fillWidth: true
+                    spacing: 6
+
+                    Text {
+                        id: statusTitleText
+                        objectName: "assistantStatusTitle"
+                        text: viewModel.demoMode ? "离线演示" : viewModel.statusTitle
+                        color: viewModel.demoMode ? Theme.amber
+                             : controlBar.anyPendingStop ? Theme.amber
+                             : (viewModel.myTurn ? Theme.accent : Theme.ink)
+                        font.family: Theme.family
+                        font.pixelSize: page.tight ? 9 : 11
+                        font.weight: Font.DemiBold
+                        verticalAlignment: Text.AlignVCenter
+                    }
+
+                    Text {
+                        visible: autoplayStatus.text !== ""
+                        text: "·"
+                        color: Theme.faint
+                        font.family: Theme.family
+                        font.pixelSize: 11
+                    }
+
+                    Text {
+                        id: autoplayStatus
+                        objectName: "autoplayStatusText"
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        text: {
+                            if (viewModel.demoMode)
+                                return viewModel.statusDetail || "离线静态演示局面"
+                            if (controlBar.captureStopping)
+                                return "本局结束后自动停止采集并恢复代理"
+                            if (!page.autoplaySession)
+                                return viewModel.statusDetail || ""
+                            const s = page.autoplayInfo || ({})
+                            const rawMsg = String(s.message || "自动待机")
+                            if (autoplayBar.autoplayPaused)
+                                return "已暂停 · " + rawMsg
+                            if (autoplayBar.autoplayCompleted)
+                                return rawMsg
+                            if (autoplayBar.autoplayStopping)
+                                return "本局结束后自动停止（不换桌）"
+
+                            const cleanMsg = rawMsg
+                                .replace(/（F9\s*急停）/g, "")
+                                .replace(/（按\s*F9\s*随时急停）/g, "")
+                                .replace(/\(F9急停\)/g, "")
+                                .trim()
+
+                            const parts = []
+                            // 1. Run progress (games completed / target limit)
+                            const doneGames = Number(s.games_completed || 0)
+                            if (page.autoplayEnabled && autoplayBar.continueMode === "count" && autoplayBar.gameLimit > 0) {
+                                parts.push("进度 " + doneGames + "/" + autoplayBar.gameLimit + " 局")
+                            } else if (doneGames > 0) {
+                                parts.push("已完 " + doneGames + " 局")
+                            }
+
+                            // 2. Current-game opening strength & 2x doubling outcome (high-signal!)
+                            const curScore = s.current_opening_strength
+                            const curDec = String(s.current_double_decision || "")
+                            const hasScore = curScore !== undefined && curScore !== null && curScore !== ""
+                            if (curDec === "double_2x") {
+                                parts.push(hasScore ? ("本局 2× (" + Number(curScore).toFixed(2) + "分)") : "本局 2×")
+                            } else if (hasScore) {
+                                parts.push("起手 " + Number(curScore).toFixed(2) + "分")
+                            } else if (Number(s.doubles || 0) > 0) {
+                                parts.push("本轮 2× " + Number(s.doubles) + "局")
+                            }
+
+                            // 3. Current tactical action / state
+                            if (cleanMsg)
+                                parts.push(cleanMsg)
+                            return parts.join(" · ")
+                        }
+                        color: controlBar.anyPendingStop || autoplayBar.autoplayPaused ? Theme.amber
+                             : page.autoplayEnabled ? Theme.accent
+                             : Theme.muted
+                        font.family: Theme.family
+                        font.pixelSize: page.tight ? 10 : 11
+                        font.weight: (controlBar.anyPendingStop || autoplayBar.autoplayPaused) ? Font.DemiBold : Font.Normal
+                        textFormat: Text.PlainText
+                        verticalAlignment: Text.AlignVCenter
+                        elide: Text.ElideRight
+                        HoverHandler { id: autoplayStatusHover }
+                        ToolTip.visible: autoplayStatusHover.hovered && autoplayStatus.text !== ""
+                        ToolTip.text: autoplayStatus.text
+                    }
+
+                    // Immediate force-stop action chip (appears only when pending stop-after-game)
+                    Button {
+                        id: stopNowButton
+                        objectName: "stopNowButton"
+                        visible: controlBar.anyPendingStop && !viewModel.demoMode
+                        implicitHeight: 19
+                        implicitWidth: stopNowLbl.implicitWidth + 12
+                        focusPolicy: Qt.StrongFocus
+                        hoverEnabled: true
+                        Accessible.role: Accessible.Button
+                        Accessible.name: "立即停止"
+                        contentItem: Text {
+                            id: stopNowLbl
+                            text: "立即停止"
+                            color: Theme.danger
+                            font.family: Theme.family
+                            font.pixelSize: 10
+                            font.weight: Font.DemiBold
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                        background: Rectangle {
+                            radius: Theme.radiusPill
+                            color: stopNowButton.down || stopNowButton.hovered
+                                ? Qt.rgba(Theme.danger.r, Theme.danger.g, Theme.danger.b, Theme.dark ? 0.25 : 0.16)
+                                : Theme.dangerSoft
+                            border.width: 1
+                            border.color: Qt.rgba(Theme.danger.r, Theme.danger.g, Theme.danger.b, 0.45)
+                        }
+                        onClicked: {
+                            if (controlBar.captureStopping) {
+                                if (viewModel && typeof viewModel.request_stop_immediately === "function")
+                                    viewModel.request_stop_immediately()
+                                else
+                                    viewModel.request_stop()
+                            } else if (page.autoplaySession) {
+                                if (typeof page.autoplaySession.stop_immediately === "function")
+                                    page.autoplaySession.stop_immediately()
+                                else
+                                    page.autoplaySession.set_enabled(false)
+                            }
+                        }
+                    }
+
+                    // Subtle F9 hotkey keycap badge (shown when AutoPlay active & not pending stop)
+                    Rectangle {
+                        visible: page.autoplayEnabled && !controlBar.anyPendingStop && !viewModel.demoMode
+                        radius: 4
+                        color: Theme.inset
+                        border.width: 1
+                        border.color: Theme.lineSubtle
+                        implicitHeight: 17
+                        implicitWidth: f9HintLbl.implicitWidth + 10
+                        Text {
+                            id: f9HintLbl
+                            anchors.centerIn: parent
+                            text: "F9 急停"
+                            color: Theme.faint
+                            font.family: Theme.monoFamily
+                            font.pixelSize: 9
+                            font.weight: Font.Medium
+                        }
+                    }
                 }
             }
         }
 
+        // Compact conditional rematch strip (only appears when standalone rematch session is active/confirmed)
+        RowLayout {
+            visible: page.showRematchHeader
+            Layout.fillWidth: true
+            spacing: 6
+
+            Text {
+                id: rematchStatus
+                objectName: "rematchStatusText"
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                text: page.rematchSummary()
+                color: page.canStopRematch ? Theme.accent : Theme.muted
+                font.family: Theme.family
+                font.pixelSize: 11
+                textFormat: Text.PlainText
+                verticalAlignment: Text.AlignVCenter
+                elide: Text.ElideRight
+                Accessible.name: text
+                HoverHandler { id: statusHover }
+                ToolTip.visible: statusHover.hovered && rematchStatus.truncated
+                ToolTip.text: text
+            }
+
+            ActionButton {
+                id: stopButton
+                objectName: "rematchStopButton"
+                text: "本局后停止"
+                font.pixelSize: page.tight ? 11 : 12
+                enabled: page.canStopRematch
+                implicitHeight: page.tight ? 22 : 25
+                horizontalPadding: page.tight ? 6 : 8
+                onClicked: page.rematchSession.stop()
+            }
+        }
+    }
+
+    // Non-scrolling tactical viewport: prevents accidental mouse wheel / drag contention with AutoPlay
+    Flickable {
+        id: gameViewport
+        objectName: "assistantGameViewport"
+        anchors.top: header.bottom
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        anchors.topMargin: page.tight ? 2 : page.spacingUnit
+        contentWidth: width
+        contentHeight: content.implicitHeight
+        interactive: false
+        flickableDirection: Flickable.VerticalFlick
+        boundsBehavior: Flickable.StopAtBounds
+        clip: true
+        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AlwaysOff }
+        onContentYChanged: page.scheduleDisplay()
+    }
+
+    ColumnLayout {
+        id: content
+        objectName: "assistantContent"
+        parent: gameViewport.contentItem
+        width: gameViewport.width
+        spacing: page.tight ? 2 : page.spacingUnit
+
+        Rectangle {
+            objectName: "statusErrorBanner"
+            readonly property bool isAlert: viewModel.statusTone === "danger" || viewModel.statusTone === "warning"
+            visible: isAlert && viewModel.lastError !== ""
+            Layout.fillWidth: true
+            implicitHeight: errorContent.implicitHeight + 10
+            radius: Theme.radiusMd
+            color: Theme.toneSoft(viewModel.statusTone)
+            border.color: Theme.toneColor(viewModel.statusTone)
+            RowLayout {
+                id: errorContent
+                anchors.fill: parent
+                anchors.margins: 5
+                spacing: 8
+                SelectableText {
+                    objectName: "statusErrorText"
+                    text: viewModel.lastError
+                    color: Theme.toneColor(viewModel.statusTone)
+                    font.family: Theme.family
+                    font.pixelSize: 12
+                    Layout.fillWidth: true
+                    maxVisibleHeight: 50
+                }
+                ActionButton { objectName: "viewDiagnosticsButton"; text: "查看诊断"; subtle: true; implicitHeight: 26; onClicked: viewModel.navigate("diagnostics") }
+            }
+        }
+
+        Rectangle {
+            objectName: "waitingConnectionGuide"
+            visible: !viewModel.boardAvailable
+                && !((viewModel.statusTone === "danger" || viewModel.statusTone === "warning") && viewModel.lastError !== "")
+            Layout.fillWidth: true
+            implicitHeight: waitingContent.implicitHeight + 20
+            radius: Theme.radiusLg
+            color: Theme.panel
+            border.color: (viewModel.statusTone === "danger" || viewModel.statusTone === "warning")
+                ? Theme.toneColor(viewModel.statusTone) : Theme.line
+            ColumnLayout {
+                id: waitingContent
+                anchors.fill: parent
+                anchors.margins: 12
+                spacing: 5
+                RowLayout {
+                    spacing: 8
+                    Rectangle {
+                        width: 8; height: 8; radius: 4
+                        color: (viewModel.statusTone === "danger" || viewModel.statusTone === "warning")
+                            ? Theme.toneColor(viewModel.statusTone)
+                            : (viewModel.running ? Theme.accent : Theme.faint)
+                    }
+                    Text {
+                        text: (viewModel.statusTone === "danger" || viewModel.statusTone === "warning")
+                            ? viewModel.statusTitle
+                            : (viewModel.running ? "等待进入大掼蛋牌桌" : "本地对局战术助手")
+                        color: Theme.ink
+                        font.family: Theme.family
+                        font.pixelSize: 14
+                        font.weight: Font.DemiBold
+                    }
+                }
+                Text {
+                    text: viewModel.statusDetail
+                    color: Theme.muted
+                    font.family: Theme.family
+                    font.pixelSize: 12
+                    wrapMode: Text.WordWrap
+                    lineHeight: 1.35
+                    Layout.fillWidth: true
+                }
+            }
+        }
+
+        // SMART CARD COUNTER (combat high-to-low order, two-zone poker headers)
         CardCounter {
             objectName: "mainCardCounter"
             visible: viewModel.running || viewModel.boardAvailable
@@ -109,51 +972,12 @@ Item {
             compact: page.tight
             activeTurn: viewModel.myTurn
             roundSummary: viewModel.boardAvailable ?
-                "级牌 " + viewModel.displayLevel + " · 第 " + Math.max(1, viewModel.tableTrick) + " 轮 · "
+                "打 " + (viewModel.displayLevel === 1 ? "A" : viewModel.displayLevel === 11 ? "J" : viewModel.displayLevel === 12 ? "Q" : viewModel.displayLevel === 13 ? "K" : String(viewModel.displayLevel))
+                + " · 第 " + Math.max(1, viewModel.tableTrick) + " 轮 · "
                 + (page.settled ? "已结算" : !viewModel.seatConfirmed ? "座位待确认" : viewModel.myTurn ? "轮到你" : viewModel.turnLabel) : ""
         }
 
-        Rectangle {
-            objectName: "statusErrorBanner"
-            visible: viewModel.statusTone === "danger" && viewModel.lastError !== ""
-            Layout.fillWidth: true
-            implicitHeight: errorContent.implicitHeight + 8
-            radius: 6
-            color: Theme.dangerSoft
-            border.color: Theme.danger
-            RowLayout {
-                id: errorContent
-                anchors.fill: parent
-                anchors.margins: 4
-                spacing: 6
-                SelectableText {
-                    objectName: "statusErrorText"
-                    text: viewModel.lastError
-                    color: Theme.danger
-                    font.family: Theme.family
-                    font.pixelSize: 12
-                    Layout.fillWidth: true
-                    maxVisibleHeight: 55
-                }
-                ActionButton { objectName: "viewDiagnosticsButton"; text: "查看诊断"; subtle: true; implicitHeight: 28; onClicked: viewModel.navigate("diagnostics") }
-            }
-        }
-
-        Rectangle {
-            objectName: "waitingConnectionGuide"
-            visible: !viewModel.boardAvailable
-            Layout.fillWidth: true
-            implicitHeight: waitingContent.implicitHeight + 12
-            radius: 6
-            color: Theme.accentSoft
-            ColumnLayout {
-                id: waitingContent
-                anchors.fill: parent
-                anchors.margins: 6
-                Text { text: viewModel.statusDetail; color: Theme.ink; font.family: Theme.family; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
-            }
-        }
-
+        // Primary tactical play area: Hero Advice + Four Seats -> Single-Row Overlapped Hand at Bottom
         GridLayout {
             id: play
             visible: viewModel.boardAvailable
@@ -163,6 +987,7 @@ Item {
             columnSpacing: page.spacingUnit
             uniformCellWidths: true
 
+            // HERO RECOMMENDATION CARD
             Rectangle {
                 id: advicePanel
                 objectName: "mainAdvicePanel"
@@ -171,9 +996,13 @@ Item {
                 Layout.row: 0
                 Layout.column: 0
                 implicitHeight: adviceContent.implicitHeight + page.panelPadding * 2
-                radius: page.tight ? 6 : 10
-                color: Theme.panel
-                border.color: viewModel.adviceVisible ? Theme.accent : Theme.line
+                radius: page.tight ? Theme.radiusMd : Theme.radiusLg
+                gradient: Gradient {
+                    GradientStop { position: 0.0; color: viewModel.adviceVisible ? Theme.heroStart : Theme.panel }
+                    GradientStop { position: 1.0; color: viewModel.adviceVisible ? Theme.heroEnd : Theme.panel }
+                }
+                border.width: 1
+                border.color: viewModel.adviceVisible ? Theme.heroBorder : Theme.line
 
                 ColumnLayout {
                     id: adviceContent
@@ -181,19 +1010,58 @@ Item {
                     anchors.left: parent.left
                     anchors.right: parent.right
                     anchors.margins: page.panelPadding
-                    spacing: page.tight ? 2 : 7
-                    Text { text: "当前建议"; color: Theme.ink; font.family: Theme.family; font.pixelSize: page.tight ? 13 : 16; font.bold: true }
+                    spacing: page.tight ? 2 : 5
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+                        Text {
+                            text: "当前建议"
+                            color: viewModel.adviceVisible ? Theme.heroInk : Theme.ink
+                            font.family: Theme.family
+                            font.pixelSize: page.tight ? 11 : 14
+                            font.weight: Font.DemiBold
+                        }
+                        Rectangle {
+                            visible: viewModel.adviceVisible && viewModel.adviceCandidates.length > 0 && !!(viewModel.adviceCandidates[0].claimText)
+                            implicitHeight: page.tight ? 15 : 18
+                            implicitWidth: heroClaimTxt.implicitWidth + 10
+                            radius: Theme.radiusPill
+                            color: Theme.amberSoft
+                            border.width: 1
+                            border.color: Qt.rgba(Theme.amber.r, Theme.amber.g, Theme.amber.b, 0.55)
+                            Text {
+                                id: heroClaimTxt
+                                anchors.centerIn: parent
+                                text: (viewModel.adviceCandidates.length > 0 && viewModel.adviceCandidates[0].claimText) || ""
+                                color: Theme.amber
+                                font.family: Theme.family
+                                font.pixelSize: page.tight ? 9 : 10
+                                font.bold: true
+                            }
+                        }
+                        Item { Layout.fillWidth: true }
+                        Text {
+                            visible: viewModel.adviceVisible && Number(viewModel.adviceElapsedMs || 0) > 0
+                            text: Math.round(Number(viewModel.adviceElapsedMs || 0)) + " ms"
+                            color: Theme.heroMuted
+                            font.family: Theme.family
+                            font.pixelSize: page.tight ? 9 : 11
+                        }
+                    }
+
                     Text {
                         objectName: "mainAdviceMessage"
                         visible: !viewModel.adviceVisible
                         Layout.fillWidth: true
-                        text: viewModel.phase === "thinking" ? "正在计算建议" :
-                              viewModel.adviceSubtitle || viewModel.statusDetail
-                        color: Theme.ink
+                        text: viewModel.phase === "thinking" ? "正在计算最优策略…"
+                            : (viewModel.adviceSubtitle || viewModel.statusDetail)
+                        color: Theme.muted
                         font.family: Theme.family
-                        font.pixelSize: 12
+                        font.pixelSize: page.tight ? 11 : 12
                         wrapMode: Text.WordWrap
                     }
+
                     GridLayout {
                         id: suggestions
                         objectName: "visibleAdviceCandidates"
@@ -205,8 +1073,9 @@ Item {
                         ))
                         columns: Math.ceil(alternatives / Math.ceil(alternatives / capacity))
                         uniformCellWidths: true
-                        rowSpacing: page.tight ? 2 : 5
-                        columnSpacing: page.tight ? 3 : 6
+                        rowSpacing: page.tight ? 2 : 4
+                        columnSpacing: page.tight ? 3 : 5
+
                         Repeater {
                             model: viewModel.adviceVisible ? viewModel.adviceCandidates : []
                             Rectangle {
@@ -219,127 +1088,154 @@ Item {
                                 Layout.column: index === 0 ? 0 : (index - 1) % suggestions.columns
                                 Layout.columnSpan: index === 0 ? suggestions.columns : 1
                                 Layout.alignment: Qt.AlignTop
-                                readonly property int innerPadding: page.tight ? 2 : 6
+                                readonly property int innerPadding: page.tight ? 2 : (index === 0 ? 7 : 5)
+                                readonly property bool chosen: index === page.activeCandidateIndex
                                 implicitHeight: candidateContent.implicitHeight + innerPadding * 2
-                                radius: page.tight ? 4 : 7
-                                color: index === 0 ? Theme.accentSoft : Theme.inset
-                                border.color: index === 0 ? Theme.accent : Theme.line
-                                GridLayout {
+                                radius: page.tight ? 4 : Theme.radiusMd
+                                color: index === 0
+                                    ? (chosen ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.16) : Qt.rgba(1, 1, 1, 0.06))
+                                    : (chosen ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.14) : Qt.rgba(0, 0, 0, 0.22))
+                                border.width: chosen ? 1.5 : 1
+                                border.color: chosen ? Theme.accent : Qt.rgba(1, 1, 1, 0.12)
+                                activeFocusOnTab: true
+                                Accessible.role: page.canChoose ? Accessible.RadioButton : Accessible.StaticText
+                                Accessible.name: "候选 " + (index + 1) + " " + modelData.kind
+                                Accessible.checked: chosen
+
+                                function choose() {
+                                    page.selectedVectorCandidate = index
+                                    if (page.canChoose)
+                                        page.livePresenter.choose_candidate(index)
+                                }
+                                Accessible.onPressAction: choose()
+                                Keys.onSpacePressed: choose()
+                                Keys.onReturnPressed: choose()
+
+                                ColumnLayout {
                                     id: candidateContent
                                     anchors.top: parent.top
                                     anchors.left: parent.left
                                     anchors.right: parent.right
                                     anchors.margins: candidate.innerPadding
-                                    columns: candidate.index === 0 || (page.tight &&
-                                        width >= candidateLabel.implicitWidth + columnSpacing
-                                                + candidate.modelData.cards.length * 14) ? 2 : 1
-                                    rowSpacing: 0
-                                    columnSpacing: page.spacingUnit
-                                    Text {
-                                        id: candidateLabel
-                                        Layout.fillWidth: candidateContent.columns === 1
-                                        text: (candidate.index === 0 ? "首选 " : "") + candidate.modelData.kind
-                                        color: candidate.index === 0 ? Theme.accent : Theme.ink
-                                        font.family: Theme.family
-                                        font.pixelSize: page.tight ? 11 : candidate.index === 0 ? 14 : 12
-                                        font.bold: candidate.index === 0
-                                        elide: Text.ElideRight
-                                    }
-                                    Flow {
-                                        id: candidateCards
-                                        objectName: candidate.index === 0 ? "currentRecommendationFlow" : "candidateCards-" + candidate.index
-                                        visible: candidate.modelData.cards.length > 0
+                                    spacing: page.tight ? 1 : 3
+
+                                    // Inline row: candidate rank/kind on left + cards on right (saves ~45px vertically!)
+                                    GridLayout {
                                         Layout.fillWidth: true
-                                        spacing: page.tight ? 1 : 2
-                                        readonly property int cardCount: Math.max(1, candidate.modelData.cards.length)
-                                        readonly property int desiredWidth: page.tight ? 16 : candidate.index === 0 ? 29 : 22
-                                        readonly property int tileWidth: Math.max(13, Math.min(
-                                            desiredWidth, Math.floor((width + spacing) / cardCount - spacing)
-                                        ))
-                                        Repeater {
-                                            model: candidate.modelData.cards
-                                            CardFace {
-                                                required property var modelData
-                                                cardData: modelData
-                                                displayWidth: candidateCards.tileWidth
-                                                displayHeight: Math.round(displayWidth * 1.27)
+                                        readonly property bool fitsInline: candidate.index === 0
+                                            || candidate.modelData.cards.length === 0
+                                            || width >= candidateLabelRow.implicitWidth + 6 + candidate.modelData.cards.length * (page.tight ? 14 : 18)
+                                        columns: fitsInline ? 2 : 1
+                                        rowSpacing: 1
+                                        columnSpacing: page.tight ? 4 : 7
+
+                                        RowLayout {
+                                            id: candidateLabelRow
+                                            Layout.fillWidth: parent.columns === 1 || candidate.modelData.cards.length === 0
+                                            spacing: 4
+                                            Rectangle {
+                                                visible: candidate.index === 0
+                                                implicitHeight: page.tight ? 14 : 18
+                                                implicitWidth: topTag.implicitWidth + (page.tight ? 7 : 9)
+                                                radius: Theme.radiusPill
+                                                color: Theme.accent
+                                                Text {
+                                                    id: topTag
+                                                    anchors.centerIn: parent
+                                                    text: "首选"
+                                                    color: Theme.accentText
+                                                    font.family: Theme.family
+                                                    font.pixelSize: page.tight ? 9 : 10
+                                                    font.bold: true
+                                                }
+                                            }
+                                            Text {
+                                                id: candidateLabel
+                                                text: (candidate.index === 0 ? "" : ("#" + (candidate.index + 1) + " ")) + candidate.modelData.kind
+                                                color: candidate.index === 0 ? Theme.heroInk : (candidate.chosen ? Theme.accent : Theme.heroMuted)
+                                                font.family: Theme.family
+                                                font.pixelSize: page.tight ? 10 : (candidate.index === 0 ? 14 : 11)
+                                                font.weight: candidate.index === 0 ? Font.Bold : Font.DemiBold
+                                                elide: Text.ElideRight
+                                            }
+                                            Text {
+                                                visible: candidate.index > 0 && !!(candidate.modelData.claimText)
+                                                text: candidate.modelData.claimText || ""
+                                                color: Theme.amber
+                                                font.family: Theme.family
+                                                font.pixelSize: 10
+                                                elide: Text.ElideRight
+                                            }
+                                        }
+
+                                        Flow {
+                                            id: candidateCards
+                                            objectName: candidate.index === 0 ? "currentRecommendationFlow" : "candidateCards-" + candidate.index
+                                            visible: candidate.modelData.cards.length > 0
+                                            Layout.fillWidth: true
+                                            spacing: page.tight ? 2 : 3
+                                            readonly property int cardCount: Math.max(1, candidate.modelData.cards.length)
+                                            readonly property int desiredWidth: page.tight ? 15 : (candidate.index === 0 ? 32 : 21)
+                                            readonly property int tileWidth: Math.max(13, Math.min(
+                                                desiredWidth, Math.floor((width + spacing) / cardCount - spacing)
+                                            ))
+                                            Repeater {
+                                                model: candidate.modelData.cards
+                                                CardFace {
+                                                    required property var modelData
+                                                    cardData: modelData
+                                                    displayWidth: candidateCards.tileWidth
+                                                    displayHeight: Math.round(displayWidth * (page.tight ? 1.25 : 1.32))
+                                                }
                                             }
                                         }
                                     }
+
+                                    // Subtle intra-turn relative strategy preference bar (strictly non-win-rate)
+                                    Rectangle {
+                                        visible: !page.tight && candidate.index === 0 && Number(candidate.modelData.scoreRatio || 0) > 0
+                                        Layout.fillWidth: true
+                                        implicitHeight: 2
+                                        radius: 1
+                                        color: Qt.rgba(1, 1, 1, 0.12)
+                                        Rectangle {
+                                            anchors.left: parent.left
+                                            anchors.top: parent.top
+                                            anchors.bottom: parent.bottom
+                                            width: Math.max(4, Math.round(parent.width * Number(candidate.modelData.scoreRatio || 0)))
+                                            radius: 1
+                                            color: candidate.chosen ? Theme.accent : Theme.heroMuted
+                                            opacity: 0.95
+                                        }
+                                    }
                                 }
+
                                 ToolTip.visible: candidateMouse.containsMouse && modelData.score !== null && modelData.score !== undefined
                                 ToolTip.text: modelData.scoreLabel + " " + Number(modelData.score).toFixed(4)
-                                MouseArea { id: candidateMouse; anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.NoButton }
+                                MouseArea {
+                                    id: candidateMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    acceptedButtons: Qt.LeftButton
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: candidate.choose()
+                                }
                             }
                         }
                     }
                 }
             }
 
-            Rectangle {
-                id: handPanel
-                objectName: "mainHandPanel"
-                visible: page.hasHand
-                Layout.fillWidth: true
-                Layout.fillHeight: page.panelColumns === 3
-                Layout.row: page.panelColumns === 3 ? 0 : 1
-                Layout.column: page.panelColumns === 3 ? 1 : 0
-                Layout.columnSpan: page.panelColumns === 2 ? 2 : 1
-                implicitHeight: handContent.implicitHeight + page.panelPadding * 2
-                radius: page.tight ? 6 : 10
-                color: Theme.panel
-                border.color: Theme.line
-
-                ColumnLayout {
-                    id: handContent
-                    anchors.top: parent.top
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.margins: page.panelPadding
-                    spacing: page.tight ? 2 : 8
-                    RowLayout {
-                        Layout.fillWidth: true
-                        Text { text: viewModel.seatConfirmed ? "我的手牌" : "收到的手牌"; color: Theme.ink; font.family: Theme.family; font.pixelSize: page.tight ? 13 : 16; font.bold: true; Layout.fillWidth: true }
-                        Text { text: (viewModel.displayHandCards || []).length + " 张"; color: Theme.muted; font.family: Theme.family; font.pixelSize: 11 }
-                    }
-                    Flow {
-                        id: hand
-                        objectName: "displayHandFlow"
-                        Layout.fillWidth: true
-                        Layout.maximumWidth: (hand.cardWidth + spacing) * cardsPerRow - spacing
-                        Layout.alignment: Qt.AlignHCenter
-                        spacing: page.tight ? 2 : 4
-                        readonly property int cardCount: Math.max(1, viewModel.displayHandCards.length)
-                        readonly property int desiredWidth: page.tight ? 23 : 36
-                        readonly property int capacity: Math.max(1, Math.floor(
-                            (handContent.width + spacing) / (desiredWidth + spacing)
-                        ))
-                        readonly property int cardsPerRow: Math.ceil(cardCount / Math.ceil(cardCount / capacity))
-                        readonly property int cardWidth: Math.max(14, Math.min(
-                            desiredWidth, Math.floor((handContent.width + spacing) / cardsPerRow - spacing)
-                        ))
-                        Repeater {
-                            model: viewModel.displayHandCards || []
-                            CardFace {
-                                required property var modelData
-                                cardData: modelData
-                                displayWidth: hand.cardWidth
-                                displayHeight: Math.round(displayWidth * (page.tight ? 1.2 : 1.35))
-                            }
-                        }
-                    }
-                }
-            }
-
+            // FOUR-SEAT COMPACT BOARD (with floating popup trick history pill!)
             Rectangle {
                 id: publicGameBoard
                 objectName: "publicGameBoard"
                 Layout.fillWidth: true
                 Layout.fillHeight: page.panelColumns > 1
-                Layout.row: page.panelColumns > 1 ? 0 : page.hasHand ? 2 : 1
+                Layout.row: page.panelColumns > 1 ? 0 : 1
                 Layout.column: page.panelColumns - 1
                 implicitHeight: boardContent.implicitHeight + page.panelPadding * 2
-                radius: page.tight ? 6 : 10
+                radius: page.tight ? Theme.radiusMd : Theme.radiusLg
                 color: Theme.panel
                 border.color: Theme.line
 
@@ -349,17 +1245,331 @@ Item {
                     anchors.left: parent.left
                     anchors.right: parent.right
                     anchors.margins: page.panelPadding
-                    spacing: page.tight ? 2 : 8
-                    Text { text: "四家出牌"; color: Theme.ink; font.family: Theme.family; font.pixelSize: page.tight ? 13 : 16; font.bold: true }
+                    spacing: page.tight ? 2 : 6
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+                        Text {
+                            text: "四家出牌"
+                            color: Theme.ink
+                            font.family: Theme.family
+                            font.pixelSize: page.tight ? 11 : 13
+                            font.weight: Font.DemiBold
+                        }
+                        Text {
+                            visible: page.leadSummary !== ""
+                            text: page.leadSummary
+                            color: Theme.muted
+                            font.family: Theme.family
+                            font.pixelSize: page.tight ? 10 : 11
+                            Layout.fillWidth: true
+                            elide: Text.ElideRight
+                        }
+                        Item { visible: page.leadSummary === ""; Layout.fillWidth: true }
+
+                        // On-demand floating trick history badge (never stretches page height!)
+                        Rectangle {
+                            id: historyDrawer
+                            objectName: "handHistoryDrawer"
+                            visible: viewModel.boardAvailable && page.historyItems.length > 0 && !page.tight
+                            implicitHeight: 20
+                            implicitWidth: historyBadgeTxt.implicitWidth + 12
+                            radius: Theme.radiusPill
+                            color: page.historyExpanded ? Theme.accentSoft : (historyBadgeMouse.containsMouse ? Theme.surfaceHover : Theme.inset)
+                            border.width: 1
+                            border.color: page.historyExpanded ? Theme.accent : Theme.lineSubtle
+
+                            Text {
+                                id: historyBadgeTxt
+                                anchors.centerIn: parent
+                                text: "流水 " + page.historyItems.length + (page.historyExpanded ? " ×" : " ›")
+                                color: page.historyExpanded ? Theme.accent : Theme.muted
+                                font.family: Theme.family
+                                font.pixelSize: 11
+                                font.weight: Font.Medium
+                            }
+
+                            MouseArea {
+                                id: historyBadgeMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: page.historyExpanded = !page.historyExpanded
+                            }
+
+                            Popup {
+                                id: historyPopup
+                                visible: page.historyExpanded && page.historyItems.length > 0
+                                x: Math.min(0, historyDrawer.width - width)
+                                y: historyDrawer.height + 4
+                                width: Math.min(320, Math.max(220, publicGameBoard.width - 16))
+                                padding: 10
+                                closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
+                                onClosed: {
+                                    if (page.historyExpanded)
+                                        page.historyExpanded = false
+                                }
+                                background: Rectangle {
+                                    radius: Theme.radiusMd
+                                    color: Theme.panelElevated
+                                    border.width: 1
+                                    border.color: Theme.line
+                                }
+                                contentItem: ColumnLayout {
+                                    spacing: 4
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        Text {
+                                            text: "本局最近出牌流水"
+                                            color: Theme.ink
+                                            font.family: Theme.family
+                                            font.pixelSize: 12
+                                            font.weight: Font.DemiBold
+                                            Layout.fillWidth: true
+                                        }
+                                        Text {
+                                            text: "共 " + page.historyItems.length + " 手"
+                                            color: Theme.faint
+                                            font.family: Theme.family
+                                            font.pixelSize: 10
+                                        }
+                                    }
+                                    Repeater {
+                                        model: page.historyExpanded ? page.historyItems.slice(0, 12) : []
+                                        RowLayout {
+                                            required property var modelData
+                                            Layout.fillWidth: true
+                                            spacing: 6
+                                            Text {
+                                                text: "R" + modelData.trick
+                                                color: Theme.faint
+                                                font.family: Theme.family
+                                                font.pixelSize: 10
+                                                Layout.preferredWidth: 24
+                                            }
+                                            Text {
+                                                text: modelData.name
+                                                color: modelData.isSelf ? Theme.accent : Theme.ink
+                                                font.family: Theme.family
+                                                font.pixelSize: 11
+                                                font.weight: modelData.isSelf ? Font.DemiBold : Font.Normal
+                                                Layout.preferredWidth: 34
+                                            }
+                                            Text {
+                                                Layout.fillWidth: true
+                                                text: modelData.cardText
+                                                color: modelData.kind === "pass" ? Theme.amber : Theme.muted
+                                                font.family: Theme.family
+                                                font.pixelSize: 11
+                                                elide: Text.ElideRight
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     SeatPlayRows {
                         objectName: "gameOverviewSeats"
                         Layout.fillWidth: true
                         rows: viewModel.displaySeatRows || []
                         compact: true
                         inlineCards: true
-                        inlineColumns: width >= bodyFont.height * 24 ? 2 : 1
+                        inlineColumns: width >= bodyFont.height * 22 ? 2 : 1
                         seatTiles: !page.tight
-                        rowPadding: page.tight ? 2 : page.spacingUnit
+                        rowPadding: page.tight ? 2 : 6
+                    }
+                }
+            }
+
+            // TENCENT DAGUANDAN STYLE SINGLE-ROW OVERLAPPED HAND STRIP (pinned at bottom of table!)
+            Rectangle {
+                id: handPanel
+                objectName: "mainHandPanel"
+                visible: page.hasHand
+                Layout.fillWidth: true
+                Layout.fillHeight: page.panelColumns === 3
+                Layout.row: page.panelColumns === 3 ? 0 : (page.panelColumns === 2 ? 1 : 2)
+                Layout.column: page.panelColumns === 3 ? 1 : 0
+                Layout.columnSpan: page.panelColumns === 2 ? 2 : 1
+                implicitHeight: handContent.implicitHeight + page.panelPadding * 2
+                radius: page.tight ? Theme.radiusMd : Theme.radiusLg
+                color: Theme.panel
+                border.color: Theme.line
+
+                ColumnLayout {
+                    id: handContent
+                    anchors.top: parent.top
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.margins: page.panelPadding
+                    spacing: page.tight ? 2 : 5
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+                        Text {
+                            text: page.showLiveHand ? "窗口手牌核对" : (viewModel.seatConfirmed ? "我的手牌" : "收到的手牌")
+                            color: Theme.ink
+                            font.family: Theme.family
+                            font.pixelSize: page.tight ? 11 : 13
+                            font.weight: Font.DemiBold
+                            Layout.fillWidth: !page.canChoose
+                        }
+                        Text {
+                            objectName: "liveHandStatus"
+                            visible: page.canChoose
+                            Layout.fillWidth: true
+                            text: !page.showLiveHand ? (page.liveReading.message || "")
+                                : (page.liveReading.status === "pass" ? "建议过牌" : "蓝框目标 " + page.liveReading.target_slots.length)
+                                  + " · 绿框已选 " + page.liveReading.selected_slots.length
+                            color: page.showLiveHand ? Theme.accent : Theme.muted
+                            font.family: Theme.family
+                            font.pixelSize: page.tight ? 10 : 11
+                            elide: Text.ElideRight
+                        }
+
+                        // Contextual hand-issue mark pill (out of top toolbar, right next to hand!)
+                        ActionButton {
+                            id: markButton
+                            objectName: "markHandCaseButton"
+                            visible: viewModel.running && !viewModel.demoMode
+                            text: "标记"
+                            font.pixelSize: page.tight ? 9 : 11
+                            subtle: true
+                            implicitHeight: page.tight ? 16 : 20
+                            horizontalPadding: page.tight ? 5 : 7
+                            ToolTip.visible: hovered
+                            ToolTip.text: viewModel.handCaseFeedback || "保存最近的手牌识别问题"
+                            onClicked: viewModel.request_mark_hand_case()
+                        }
+
+                        Rectangle {
+                            implicitHeight: page.tight ? 16 : 20
+                            implicitWidth: handCountTxt.implicitWidth + (page.tight ? 8 : 10)
+                            radius: Theme.radiusPill
+                            color: Theme.inset
+                            Text {
+                                id: handCountTxt
+                                anchors.centerIn: parent
+                                text: (viewModel.displayHandCards || []).length + " 张"
+                                color: Theme.muted
+                                font.family: Theme.family
+                                font.pixelSize: page.tight ? 9 : 11
+                                font.weight: Font.Medium
+                            }
+                        }
+                    }
+
+                    Item {
+                        id: handStripHost
+                        Layout.fillWidth: true
+                        readonly property int expectedLiveHeight: {
+                            if (!page.livePresenter || !viewModel.myTurn || !viewModel.adviceVisible)
+                                return 0
+                            const cnt = (viewModel.displayHandCards || []).length
+                            if (cnt <= 0) return 0
+                            const g = page.tight ? 2 : 4
+                            const dw = page.tight ? 20 : 31
+                            const w = Math.max(1, handContent.width)
+                            const cap = Math.max(1, Math.floor((w + g) / (dw + g)))
+                            const cols = Math.max(1, Math.ceil(cnt / Math.max(1, Math.ceil(cnt / cap))))
+                            const rows = Math.max(1, Math.ceil(cnt / cols))
+                            const th = page.tight ? 28 : 49
+                            return rows * th + (rows - 1) * g
+                        }
+                        implicitHeight: Math.max(
+                            page.showLiveHand ? liveStrip.implicitHeight : hand.implicitHeight,
+                            expectedLiveHeight
+                        )
+
+                        LiveHandStrip {
+                            id: liveStrip
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            visible: page.showLiveHand
+                            reading: page.liveReading
+                            previewUrl: page.showLiveHand ? page.livePresenter.previewUrl : ""
+                            compact: page.tight
+                            onVisibleChanged: page.scheduleDisplay()
+                            onDisplayChanged: page.scheduleDisplay()
+                        }
+
+                        // Single-Row Overlapped Poker Strip (1..27 cards always on 1 horizontal line!)
+                        Item {
+                            id: hand
+                            objectName: "displayHandFlow"
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            anchors.verticalCenter: parent.verticalCenter
+                            visible: !page.showLiveHand
+                            readonly property var handCards: viewModel.displayHandCards || []
+                            readonly property int cardCount: Math.max(1, handCards.length)
+                            readonly property int cardHeight: page.tight ? 34 : 58
+                            readonly property int cardWidth: page.tight ? 24 : 42
+                            readonly property int liftOffset: page.tight ? 4 : 10
+                            readonly property int availWidth: Math.max(cardWidth, handContent.width)
+                            readonly property var fanMetrics: {
+                                const cards = handCards
+                                const n = cards.length
+                                const cw = cardWidth
+                                const aw = availWidth
+                                if (n <= 0)
+                                    return {xs: [], exposed: [], totalWidth: cw}
+                                if (n === 1)
+                                    return {xs: [0], exposed: [cw], totalWidth: cw}
+                                let breaks = 0
+                                for (let i = 1; i < n; ++i) {
+                                    if (String(cards[i].rank) !== String(cards[i - 1].rank))
+                                        breaks += 1
+                                }
+                                const baseGap = page.tight ? 1 : 3
+                                const minSpine = page.tight ? 10 : 15
+                                const gGap = ((aw - cw - breaks * baseGap) / (n - 1) >= minSpine) ? baseGap : 0
+                                const maxStep = page.tight ? 18 : 28
+                                const rawStep = (aw - cw - breaks * gGap) / (n - 1)
+                                const step = Math.max(6, Math.min(maxStep, rawStep))
+                                const xs = [0]
+                                let cur = 0
+                                for (let i = 1; i < n; ++i) {
+                                    const extra = String(cards[i].rank) !== String(cards[i - 1].rank) ? gGap : 0
+                                    cur += step + extra
+                                    xs.push(Math.round(cur))
+                                }
+                                const totalW = xs[n - 1] + cw
+                                const exposed = []
+                                for (let i = 0; i < n - 1; ++i)
+                                    exposed.push(Math.max(9, xs[i + 1] - xs[i]))
+                                exposed.push(cw)
+                                return {xs: xs, exposed: exposed, totalWidth: totalW}
+                            }
+                            width: Math.min(availWidth, fanMetrics.totalWidth)
+                            height: implicitHeight
+                            implicitWidth: width
+                            implicitHeight: cardHeight + liftOffset
+
+                            Repeater {
+                                model: Math.max(27, hand.handCards.length)
+                                CardFace {
+                                    required property int index
+                                    objectName: "displayHandCard-" + index
+                                    visible: index < hand.handCards.length
+                                    x: visible && index < hand.fanMetrics.xs.length ? hand.fanMetrics.xs[index] : 0
+                                    y: visible && highlighted ? 0 : hand.liftOffset
+                                    z: index
+                                    Behavior on y { NumberAnimation { duration: 120; easing.type: Easing.OutQuad } }
+                                    overlapped: true
+                                    suppressLiftTransform: true
+                                    exposedWidth: visible && index < hand.fanMetrics.exposed.length ? hand.fanMetrics.exposed[index] : hand.cardWidth
+                                    cardData: visible
+                                        ? hand.handCards[index]
+                                        : ({rank: "", suit: "", red: false, wild: false, joker: false, label: "", code: -1})
+                                    highlighted: visible && page.isCardHighlighted(cardData)
+                                    displayWidth: hand.cardWidth
+                                    displayHeight: hand.cardHeight
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -368,9 +1578,16 @@ Item {
         RowLayout {
             visible: viewModel.demoMode || (!viewModel.running && !viewModel.boardAvailable)
             Layout.fillWidth: true
-            Text { text: viewModel.demoMode ? "示例数据 · 未连接游戏 · 未调用模型" : "本地显示建议 · 由你在游戏中出牌"; color: Theme.muted; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
-            ActionButton { objectName: "demoButton"; visible: !viewModel.demoMode; text: "先看看界面"; subtle: true; implicitHeight: 27; onClicked: viewModel.enable_demo() }
-            ActionButton { objectName: "exitDemoButton"; visible: viewModel.demoMode; text: "退出演示"; subtle: true; implicitHeight: 27; onClicked: viewModel.exit_demo() }
+            Text {
+                text: viewModel.demoMode ? "示例数据 · 未连接游戏 · 未调用模型" : "本地实时推荐 · 护眼深色战术 HUD"
+                color: Theme.faint
+                font.family: Theme.family
+                font.pixelSize: 12
+                Layout.fillWidth: true
+                elide: Text.ElideRight
+            }
+            ActionButton { objectName: "demoButton"; visible: !viewModel.demoMode; text: "先看看界面"; subtle: true; font.pixelSize: 12; implicitHeight: 28; onClicked: viewModel.enable_demo() }
+            ActionButton { objectName: "exitDemoButton"; visible: viewModel.demoMode; text: "退出演示"; subtle: true; font.pixelSize: 12; implicitHeight: 28; onClicked: viewModel.exit_demo() }
         }
     }
 }

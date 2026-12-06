@@ -270,6 +270,52 @@ class GameState:
                            derivation="observed_first_seat_relation")
         self._touch_v2(evidence, "observer")
 
+    def confirm_my_seat_from_active_turn(
+        self, *, expected_state_version: int, expected_free_lead: bool
+    ) -> bool:
+        """Confirm the observer seat as ``current_seat`` when visual active-turn buttons appear.
+
+        Used only when the server omitted pre-start ``3019`` and the observer has not
+        yet acted in the opening round. Strictly checks ``state_version`` and
+        ``free_lead`` against the visual frame, never overwrites a confirmed seat,
+        and preserves fail-closed ``SeatConfirmationConflict`` checks on the first
+        observed public play.
+        """
+        if self.my_seat in range(4):
+            return False
+        require(self.phase == "active", "active-turn seat confirmation requires an active game")
+        require(
+            self.state_version == expected_state_version,
+            "active-turn seat confirmation state version mismatch",
+        )
+        require(
+            self.free_lead == bool(expected_free_lead),
+            "active-turn seat confirmation lead/follow mismatch",
+        )
+        require(self.current_seat in range(4), "active-turn seat confirmation requires current seat")
+        require(
+            len(self.history) <= 3,
+            "active-turn seat confirmation is only valid during the opening round",
+        )
+        require(
+            all(action.player != self.current_seat for action in self.history),
+            "active-turn seat confirmation requires an unacted current seat",
+        )
+        require(
+            len(self.hand) == 27 and self.remaining[self.current_seat] == 27,
+            "active-turn seat confirmation requires a full 27-card hand",
+        )
+        self.my_seat = self.current_seat
+        self.seat_confirmation_source = "manual"
+        self.state_version += 1
+        evidence = replace(
+            self._v2_evidence["position"],
+            source="visual.active_turn",
+            derivation="observed_active_turn_buttons",
+        )
+        self._touch_v2(evidence, "observer")
+        return True
+
     def apply_informational(self, event: InformationalEvent) -> None:
         """Record safe pre-play evidence without changing game state.
 
@@ -369,9 +415,22 @@ class GameState:
         else:
             raise StateError("unsupported action kind")
         if event.own_hand_snapshot is not None:
+            checked_cards(event.own_hand_snapshot)
+            if (
+                self.my_seat == UNCONFIRMED_SEAT
+                and event.kind == "pass"
+                and self.remaining[event.player] == len(self.hand)
+                and set(event.own_hand_snapshot) == self.hand
+            ):
+                # Fallback if 3019 was absent before play and the observer's
+                # first action is a pass carrying their exact private hand.
+                self.my_seat = event.player
+                self.seat_confirmation_source = "inferred"
+                self._v2_evidence["observer"] = replace(
+                    evidence, derivation="own_private_snapshot"
+                )
             require(self.my_seat in range(4), "own seat not confirmed for private snapshot")
             require(event.player == self.my_seat, "private snapshot attached to another actor")
-            checked_cards(event.own_hand_snapshot)
             require(set(event.own_hand_snapshot) == self.hand, "own-hand snapshot mismatch")
 
         public = PublicAction(index=ordinal, player=event.player, kind=event.kind,
@@ -759,6 +818,32 @@ class GameState:
             state_version=self.state_version,
             seat_confirmation_source=self.seat_confirmation_source)
 
+    def _exchange_status(self) -> str:
+        """Return 'none', 'pending', or 'resolved' for tribute/return exchange guardrails."""
+        if (
+            self._v2_phase.status is KnowledgeStatus.KNOWN
+            and self._v2_phase.value in {"TRIBUTE", "RETURN"}
+        ):
+            return "pending"
+        if self._exchange_active_seat is not None:
+            return "pending"
+        if (
+            self._v2_exchange.tribute_donors.status is KnowledgeStatus.KNOWN
+            and bool(self._v2_exchange.tribute_donors.value)
+        ):
+            if (
+                self._v2_exchange.resolved_transfers.status is KnowledgeStatus.KNOWN
+                and bool(self._v2_exchange.resolved_transfers.value)
+            ):
+                return "resolved"
+            return "pending"
+        if (
+            self._v2_exchange.resolved_transfers.status is KnowledgeStatus.KNOWN
+            and bool(self._v2_exchange.resolved_transfers.value)
+        ) or bool(self._exchange_card_locations):
+            return "resolved"
+        return "none"
+
     def table_snapshot(self, session_id: str, captured_at: float) -> dict[str, object]:
         """Detached display data, available from deal without model eligibility.
 
@@ -774,6 +859,7 @@ class GameState:
             "state_version": self.state_version,
             "captured_at": captured_at,
             "phase": self.phase,
+            "exchange_status": self._exchange_status(),
             "level": self.level,
             "my_seat": self.my_seat,
             "first_seat": self.first_seat if self.first_seat is not None else -1,

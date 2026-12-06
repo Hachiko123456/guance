@@ -2,13 +2,14 @@
 
 ## 构建单元
 
-发布物是完整的 `release/Guance/` onedir 目录，不是单独的 `Guance.exe`。目录依赖 `_internal/` 中的 Qt/QML、Python runtime、模型和采集 helper。
+主发布物是完整的 `Guance/` onedir 目录（通过 [Guance.spec](../Guance.spec) 与 `scripts/build_release.py` 构建），不是单独的 `Guance.exe`；目录依赖同级 `_internal/` 中的 Qt/QML、Python runtime、视觉模板（`hand_glyphs.json`、`play_button_templates.json`、`rematch_templates.json`）、允许随包的模型目录与（采集包中的）采集 helper。此外，[HandReview.spec](../HandReview.spec) 用于构建独立单文件窗口预览工具 `掼策手牌核对.exe`。
 
 ## 环境
 
 ```powershell
 py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -e '.[dev]'
+# 含开发测试与整窗 OpenCV 视觉识别依赖（推荐）：
+.\.venv\Scripts\python.exe -m pip install -e ".[dev,vision]"
 ```
 
 确认 64 位：
@@ -110,9 +111,15 @@ py -3.12 -B scripts/build_release.py --profile danks-cpu `
 .\.venv\Scripts\python.exe -m PyInstaller --noconfirm --distpath release --workpath build/pyinstaller Guance.spec
 ```
 
-`Guance.spec` 显式收集应用 QML、使用到的 Qt/QML 子集、FableDan 模型、图标和完整
-runtime，并排除不需要的 Qt 大模块。`--exclude-capture-runtime` 通过
-`GUANCE_EXPERIMENTAL_PACKAGE_NO_CAPTURE_RUNTIME=1` 同时约束 spec 和构建后验证。
+`Guance.spec` 显式收集应用 QML、受控 Qt/QML 子集（严格限定在 `QtQuick`、`QtQuick.Controls.Basic`、`QtQuick.Layouts`、`QtQuick.Window` 与 Canvas，禁止引入 `QtCharts`/`QtGraphs`/`QtQuick.Effects`/`QtSvg`）、视觉模板 JSON、图标和对应 profile 允许的模型/runtime，并排除不需要的 Qt 大模块。`--exclude-capture-runtime` 通过 `GUANCE_EXPERIMENTAL_PACKAGE_NO_CAPTURE_RUNTIME=1` 同时约束 spec 和构建后验证。
+
+### 构建独立手牌核对单文件工具（`HandReview.spec`）
+
+独立窗口手牌预览器仅收集 `src/guance/hand_preview.py` 与 `hand_glyphs.json`，显式排除 Torch 与 `QtQml`/`QtQuick`：
+
+```powershell
+.\.venv\Scripts\python.exe -m PyInstaller --noconfirm --distpath release --workpath build/pyinstaller HandReview.spec
+```
 
 ## 资源检查
 

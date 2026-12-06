@@ -1,20 +1,16 @@
 """Qt-agnostic application controller connecting runtime, state, and model."""
 from __future__ import annotations
 
-import base64
-import hashlib
-import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
 import shutil
 import socket
-import subprocess
 import sys
 import threading
 import time
 from typing import Any
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 from guance.config import (
     app_paths,
@@ -24,11 +20,27 @@ from guance.config import (
     save_preferences,
 )
 from guance.contracts import (
-    CanonicalAdviceResult, EngineUpdate, ModelLifecycleState, ModelStatusSnapshot, SourceFrame,
+    CanonicalAdviceResult, EngineUpdate, ModelLifecycleState, ModelStatusSnapshot,
+    PublicRecommendationRequestV2, SourceFrame,
 )
 from guance.domain.session import AggregateParser, SessionEngine
+from guance.domain.win_stats import MatchRecord
 from guance.diagnostics import DiagnosticLog
+from guance.application.debug_capture import DebugCaptureError, DebugFrameRecorder
+from guance.application.diagnostics_service import (
+    build_diagnostic_snapshot,
+    export_diagnostics_zip,
+    open_local_directory,
+)
+from guance.application.model_catalog_coordinator import (
+    build_catalog_presentation,
+    migrate_legacy_selection,
+)
 from guance.application.model_service import ModelService
+from guance.application.stats_telemetry_coordinator import (
+    InMemoryWinStats as _InMemoryWinStats,
+    StatsTelemetryCoordinator,
+)
 from guance.application.trusted_replay import project_trusted_replay_facts
 from guance.application.runtime.service import RuntimeOptions
 from guance.ports.capture import RuntimePaths
@@ -36,6 +48,19 @@ from guance.ports.model import ActiveSelectionDTO, ModelBackendError, ModelCatal
 
 # Test/embedding compatibility hook; production supplies factories from bootstrap.
 TrainingDataRecorder = None
+
+
+def _trace_hand_model(viewmodel, observation, kind: str, *, verified=None, reason="") -> None:
+    notify = getattr(viewmodel, "trace_hand_event", None)
+    if notify is None:
+        return
+    event = {"kind": kind, "session_id": observation.session_id, "game_id": observation.game_id,
+             "state_version": observation.state_version, "reason": reason,
+             "request_id": getattr(observation, "request_id", "")}
+    if verified is not None:
+        view, facts = verified
+        event["source"] = {"view": view.to_dict(), "declared_facts": facts.to_dict()}
+    notify(event)
 
 
 class _NoLiveSubsetProvider:
@@ -57,332 +82,6 @@ class _NoLiveSubsetProvider:
         return ()
 
 
-class DebugCaptureError(RuntimeError):
-    """Raised when an enabled local debug capture cannot be written."""
-
-
-class DebugFrameRecorder:
-    """Persist validated source frames before the protocol parser sees them.
-
-    This deliberately records only the already allow-listed WebSocket frames
-    delivered by the capture supervisor. It never sees headers, cookies, or
-    proxy credentials. The file is local-only and ignored by Git.
-    """
-
-    MAX_BYTES = 256 * 1024 * 1024
-    SIDECAR_SCHEMA = "guance-capture-closed-sidecar-v1"
-    CAPTURE_SCHEMA = "guance-debug-frame-jsonl-v1"
-    PRODUCER = "guance.DebugFrameRecorder"
-    PRODUCER_VERSION = "1"
-    PROTOCOL_IDENTITY = "TencentDaguandanObservedProtocol.v20261014"
-
-    def __init__(self, root: Path) -> None:
-        self.root = Path(root)
-        self.session_dir: Path | None = None
-        self.path: Path | None = None
-        self.games_dir: Path | None = None
-        self.status_path: Path | None = None
-        self._stream = None
-        self._bytes_written = 0
-        self._frame_count = 0
-        self._direction_counts: dict[str, int] = {}
-        self._host_counts: dict[str, int] = {}
-        self._games: dict[str, dict[str, Any]] = {}
-        self._current_game_id = ""
-        self._connection_epochs: list[dict[str, Any]] = []
-        self._current_connection_id = ""
-        self._final_sequence: int | None = None
-
-    @property
-    def enabled(self) -> bool:
-        return self._stream is not None
-
-    def start(self) -> Path:
-        if self._stream is not None:
-            return self.path or self.root
-        session = datetime.now().strftime("%Y%m%d-%H%M%S")
-        session_dir = self.root / session
-        suffix = 1
-        while session_dir.exists():
-            suffix += 1
-            session_dir = self.root / f"{session}-{suffix:02d}"
-        session_dir.mkdir(parents=True, exist_ok=False)
-        path = session_dir / "frames.jsonl"
-        try:
-            self._stream = path.open("a", encoding="utf-8", newline="\n")
-        except OSError as exc:
-            raise DebugCaptureError(f"无法创建调试报文文件：{exc}") from exc
-        self.session_dir = session_dir
-        self.path = path
-        self.games_dir = session_dir / "games"
-        self.status_path = session_dir / "capture_status.json"
-        self._bytes_written = 0
-        self._frame_count = 0
-        self._direction_counts = {}
-        self._host_counts = {}
-        self._games = {}
-        self._current_game_id = ""
-        self._connection_epochs = []
-        self._current_connection_id = ""
-        self._final_sequence = None
-        self._write_status("waiting_for_frames")
-        return path
-
-    def _write_status(self, state: str, *, close_reason: str = "") -> None:
-        """Atomically persist bounded capture status without source contents."""
-        if self.session_dir is None or self.status_path is None:
-            return
-        source_sha256 = ""
-        source_bytes = self._bytes_written
-        closed_at = ""
-        if state == "closed":
-            if self.path is None or not self.path.is_file():
-                return
-            try:
-                digest = hashlib.sha256()
-                source_bytes = 0
-                with self.path.open("rb") as stream:
-                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                        source_bytes += len(chunk)
-                        digest.update(chunk)
-                source_sha256 = digest.hexdigest()
-            except OSError:
-                return
-            closed_at = datetime.now().astimezone().isoformat(timespec="seconds")
-        value = {
-            "schema": self.SIDECAR_SCHEMA,
-            "schema_version": 1,
-            "capture_schema": self.CAPTURE_SCHEMA,
-            "producer": self.PRODUCER,
-            "producer_version": self.PRODUCER_VERSION,
-            "protocol_identity": self.PROTOCOL_IDENTITY,
-            "capture_id": self.session_dir.name,
-            "source_filename": self.path.name if self.path is not None else "frames.jsonl",
-            "source_sha256": source_sha256,
-            "source_bytes": source_bytes,
-            "state": str(state),
-            "started_at": self.session_dir.name,
-            "closed_at": closed_at,
-            "close_reason": str(close_reason),
-            "frames": self._frame_count,
-            "bytes": self._bytes_written,
-            "directions": dict(sorted(self._direction_counts.items())),
-            "hosts": dict(sorted(self._host_counts.items())),
-            "connection_epochs": [dict(item) for item in self._connection_epochs],
-            "final_sequence": self._final_sequence,
-            "current_game_id": self._current_game_id,
-            "games": [dict(item) for item in self._games.values()],
-        }
-        temporary = self.status_path.with_suffix(".tmp")
-        try:
-            temporary.write_text(
-                json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-            )
-            temporary.replace(self.status_path)
-        except OSError:
-            try:
-                temporary.unlink(missing_ok=True)
-            except OSError:
-                pass
-
-    def append(self, frame: SourceFrame) -> None:
-        stream = self._stream
-        if stream is None:
-            return
-        record = {
-            "schema_version": 1,
-            "host": str(frame.host),
-            "received_at": float(frame.received_at),
-            "connection_id": str(frame.connection_id),
-            "sequence": int(frame.sequence),
-            "direction": str(frame.direction),
-            "payload_bytes": len(frame.payload),
-            "payload_sha256": hashlib.sha256(frame.payload).hexdigest(),
-            "payload_b64": base64.b64encode(frame.payload).decode("ascii"),
-        }
-        line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
-        encoded_size = len(line.encode("utf-8"))
-        if self._bytes_written + encoded_size > self.MAX_BYTES:
-            raise DebugCaptureError("调试报文已达到 256 MB 上限，请先停止并清理旧会话。")
-        try:
-            stream.write(line)
-            stream.flush()
-        except OSError as exc:
-            raise DebugCaptureError(f"调试报文写入失败：{exc}") from exc
-        self._bytes_written += encoded_size
-        self._frame_count += 1
-        direction = str(frame.direction)
-        self._direction_counts[direction] = self._direction_counts.get(direction, 0) + 1
-        connection_id = str(frame.connection_id)
-        if not self._connection_epochs or connection_id != self._current_connection_id:
-            self._current_connection_id = connection_id
-            self._connection_epochs.append({
-                "ordinal": len(self._connection_epochs) + 1,
-                "start_sequence": int(frame.sequence),
-                "end_sequence": int(frame.sequence),
-                "frames": 0,
-                "directions": {},
-            })
-        epoch = self._connection_epochs[-1]
-        epoch["end_sequence"] = int(frame.sequence)
-        epoch["frames"] = int(epoch["frames"]) + 1
-        epoch_directions = dict(epoch["directions"])
-        epoch_directions[direction] = epoch_directions.get(direction, 0) + 1
-        epoch["directions"] = dict(sorted(epoch_directions.items()))
-        self._final_sequence = int(frame.sequence)
-        host = str(frame.host)
-        self._host_counts[host] = self._host_counts.get(host, 0) + 1
-        if self._current_game_id:
-            game = self._games.get(self._current_game_id)
-            if game is not None:
-                game["end_frame_index"] = self._frame_count - 1
-                game["end_sequence"] = int(frame.sequence)
-        if self._frame_count == 1 or self._frame_count % 32 == 0:
-            self._write_status("capturing")
-
-    @staticmethod
-    def _safe_game_name(game_id: str) -> str:
-        value = "".join(char if char.isalnum() or char in {"-", "_"} else "_" for char in str(game_id))
-        return value[:120] or "game"
-
-    def begin_game(self, game_id: str, sequence: int) -> None:
-        """Start a logical game segment after a validated deal was observed."""
-        game_id = str(game_id)
-        if not game_id or game_id == self._current_game_id:
-            return
-        if self._current_game_id:
-            self.finish_game(self._current_game_id, max(0, int(sequence) - 1), "superseded")
-        assert self.games_dir is not None
-        self.games_dir.mkdir(parents=True, exist_ok=True)
-        record = {
-            "game_id": game_id,
-            "status": "active",
-            # The deal frame has already been appended before the parser emits
-            # the state update, so include the current line in this segment.
-            "start_frame_index": max(0, self._frame_count - 1),
-            "end_frame_index": max(0, self._frame_count - 1),
-            "start_sequence": int(sequence),
-            "end_sequence": int(sequence),
-        }
-        self._games[game_id] = record
-        self._current_game_id = game_id
-        self._write_game_metadata(record)
-        self._write_status("capturing_game")
-
-    def _write_game_metadata(self, record: dict[str, Any]) -> None:
-        if self.games_dir is None:
-            return
-        directory = self.games_dir / self._safe_game_name(str(record.get("game_id", "game")))
-        try:
-            directory.mkdir(parents=True, exist_ok=True)
-            (directory / "metadata.json").write_text(
-                json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-            )
-        except OSError:
-            return
-
-    def finish_game(self, game_id: str, sequence: int, status: str = "settled") -> None:
-        game = self._games.get(str(game_id))
-        if game is None:
-            return
-        game["status"] = str(status)
-        game["end_frame_index"] = max(int(game.get("start_frame_index", 0)), self._frame_count - 1)
-        game["end_sequence"] = int(sequence)
-        self._write_game_metadata(game)
-        if status == "settled":
-            # The session stream is flushed per frame, so materialize this
-            # completed game immediately instead of waiting for app shutdown.
-            try:
-                self._materialize_games()
-            except OSError:
-                pass
-            self._write_status("settled")
-        else:
-            self._write_status("capturing_game")
-        if self._current_game_id == str(game_id):
-            self._current_game_id = ""
-
-    def _materialize_games(self) -> None:
-        if self.path is None or self.games_dir is None or not self._games:
-            return
-        try:
-            lines = self.path.read_text(encoding="utf-8").splitlines(keepends=True)
-        except OSError:
-            return
-        for game_id, record in self._games.items():
-            directory = self.games_dir / self._safe_game_name(game_id)
-            directory.mkdir(parents=True, exist_ok=True)
-            start = max(0, int(record.get("start_frame_index", 0)))
-            end = min(len(lines) - 1, int(record.get("end_frame_index", len(lines) - 1)))
-            if end >= start:
-                (directory / "frames.jsonl").write_text("".join(lines[start:end + 1]), encoding="utf-8")
-            (directory / "metadata.json").write_text(
-                json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-            )
-
-    @property
-    def stats(self) -> dict[str, Any]:
-        """Return bounded, metadata-only capture statistics."""
-        return {
-            "session_directory": str(self.session_dir) if self.session_dir else "",
-            "file": str(self.path) if self.path else "",
-            "frames": self._frame_count,
-            "bytes": self._bytes_written,
-            "directions": dict(sorted(self._direction_counts.items())),
-            "hosts": dict(sorted(self._host_counts.items())),
-            "status_file": str(self.status_path) if self.status_path else "",
-            "games": [dict(item) for item in self._games.values()],
-        }
-
-    def close(self) -> None:
-        if self._stream is None:
-            return
-        stream, self._stream = self._stream, None
-        source_closed = True
-        if stream is not None:
-            try:
-                stream.flush()
-            except OSError:
-                source_closed = False
-            try:
-                stream.close()
-            except OSError:
-                source_closed = False
-        if not source_closed:
-            self._write_status("close_failed", close_reason="source_close_failed")
-            return
-        close_reason = "recorder_closed"
-        if self._current_game_id:
-            game = self._games.get(self._current_game_id)
-            if game is not None:
-                game["status"] = "incomplete"
-                self._write_game_metadata(game)
-                close_reason = "recorder_closed_with_incomplete_game"
-            self._current_game_id = ""
-        if self._bytes_written:
-            try:
-                self._materialize_games()
-            except OSError:
-                # The complete session capture remains available even if a
-                # per-game forensic copy cannot be materialized.
-                pass
-            self._write_status("closed", close_reason=close_reason)
-            return
-        # Avoid leaving a directory behind when startup produced no frames.
-        # Only remove the exact files/directories created by this recorder.
-        if self.path is not None:
-            try:
-                self.path.unlink(missing_ok=True)
-            except OSError:
-                pass
-        if self.session_dir is not None:
-            try:
-                self.session_dir.rmdir()
-            except OSError:
-                pass
-
-
-
 class GuanceController:
     def __init__(self, viewmodel: Any, *, paths: dict[str, Path] | None = None,
                  model_client_factory: ModelClientFactory | None = None,
@@ -396,8 +95,16 @@ class GuanceController:
                  canonical_converter_factory: Callable[[Path, str], Any] | None = None,
                  confirmed_decision_projector: Callable[..., Any] | None = None,
                  catalog: ModelCatalogPort | None = None,
-                 initial_packaged_model: Path | None = None):
+                 win_stats_store: Any | None = None,
+                 initial_packaged_model: Path | None = None,
+                 recover_paused_on_next_deal: bool = False,
+                 session_id: str = "desktop"):
         self.viewmodel = viewmodel
+        self._rematch = None
+        self._rematch_host = accepted_host
+        self._rematch_connection: str | None = None
+        self._rematch_generation = 0
+        self._rematch_interrupted = False
         self.paths = paths or app_paths()
         ensure_app_paths(self.paths)
         self.log = DiagnosticLog(self.paths["logs_dir"])
@@ -413,15 +120,40 @@ class GuanceController:
         self._canonical_converter_factory = canonical_converter_factory
         self._decision_projector = confirmed_decision_projector
         self._catalog = catalog
+        self._win_stats = win_stats_store if win_stats_store is not None else _InMemoryWinStats()
+        self._stats_coordinator = StatsTelemetryCoordinator(
+            store=self._win_stats,
+            viewmodel=self.viewmodel,
+            log=self.log,
+            exports_dir=self.paths["exports_dir"],
+            model_identity_provider=self._current_model_identity_for_stats,
+        )
+        self._current_game_autoplay_used = False
+        self._current_game_deferred_turns = 0
+        self._current_game_autoplay_baseline: tuple[int, int, int, int] = (0, 0, 0, 0)
+        self._current_game_autoplay_double_baseline = 0
+        self._current_game_started_at = ""
+        register_session_fn = getattr(self._win_stats, "register_session", None)
+        if callable(register_session_fn):
+            try:
+                from guance import __version__ as _app_version
+            except Exception:
+                _app_version = ""
+            try:
+                register_session_fn(session_id, app_version=str(_app_version))
+            except Exception:
+                pass
         self._live_subset = live_subset_provider or _NoLiveSubsetProvider()
         identity_hook = getattr(self._live_subset, "set_model_artifact_identity_provider", None)
         if callable(identity_hook):
             identity_hook(self._model_artifact_identity)
+        self._recover_paused_on_next_deal = bool(recover_paused_on_next_deal)
         self.session = SessionEngine(
-            "desktop", aggregate_parser=aggregate_parser, accepted_host=accepted_host,
+            session_id, aggregate_parser=aggregate_parser, accepted_host=accepted_host,
             event_adapter=self._live_subset.adapt_event,
             event_observer=self._live_subset.observe_applied,
             reset_observer=self._live_subset.reset_session,
+            recover_paused_on_next_deal=self._recover_paused_on_next_deal,
         )
         self._lock = threading.RLock()
         self._runtime: Any | None = None
@@ -466,6 +198,7 @@ class GuanceController:
         # ready) does.
         self._ready_generation = -1
         self._controller_closed = False
+        self._stop_after_game = False
         if self._selection_failed:
             self._requested_source = self.preferences.get('requested_model_path', '')
         else:
@@ -480,16 +213,26 @@ class GuanceController:
                 self._requested_source = resolved
         self._persisted_source = self.preferences.get('model_path', '')
         self._create_model_service()
+        if hasattr(self.viewmodel, "set_theme"):
+            self.viewmodel.set_theme(str(self.preferences.get("theme", "dark") or "dark"))
         if hasattr(self.viewmodel, "set_split_layout"):
             self.viewmodel.set_split_layout(self.preferences.get("split_layout", "side"))
+        if hasattr(self.viewmodel, "set_autoplay_incident_directory"):
+            self.viewmodel.set_autoplay_incident_directory(
+                str(self.paths["data_dir"] / "diagnostics" / "autoplay_incidents")
+            )
         self._attach_signals()
         self._refresh_catalog_ui()
+        self._publish_win_stats()
         self.viewmodel.set_debug_capture_enabled(
             bool(self.preferences.get("debug_capture_enabled", False))
         )
         saved_layout = self.preferences.get("floating_layout", {})
         if isinstance(saved_layout, dict):
             self.viewmodel.restore_floating_layout(saved_layout)
+        saved_main_layout = self.preferences.get("main_layout", {})
+        if isinstance(saved_main_layout, dict) and hasattr(self.viewmodel, "restore_main_layout"):
+            self.viewmodel.restore_main_layout(saved_main_layout)
 
     def _resolve_startup_source(self, initial_packaged_model: Path | None) -> Path | None:
         """Honor the explicit selection before using the full package's initial model."""
@@ -541,31 +284,13 @@ class GuanceController:
         return Path(document.path)
 
     def _migrate_legacy_selection(self, legacy: str) -> bool:
-        """Record the pre-catalog explicit choice as a committed active document.
-
-        The legacy source is adopted only when the active document commits;
-        otherwise startup stays explicit unavailable (never a silent load).
-        """
-        if self._catalog is None:
-            return False
-        selection = ActiveSelectionDTO(kind="legacy", path=legacy,
-                                       selected_at=self._selection_timestamp())
-        snapshot: object | None = None
-        try:
-            snapshot = self._catalog.stage_active(selection)
-            self._catalog.commit_active()
-        except Exception:
-            if snapshot is not None:
-                try:
-                    self._catalog.restore_active(snapshot)
-                except Exception:
-                    pass
-            self.log.write("model_selection_migration_failed", level="ERROR",
-                           message="legacy model_path could not be recorded as active selection")
-            return False
-        self.log.write("model_selection_migrated",
-                       message="legacy model_path recorded as active selection")
-        return True
+        """Record the pre-catalog explicit choice as a committed active document."""
+        return migrate_legacy_selection(
+            self._catalog,
+            legacy,
+            timestamp=self._selection_timestamp(),
+            log=self.log,
+        )
 
     @staticmethod
     def _selection_timestamp() -> str:
@@ -587,57 +312,209 @@ class GuanceController:
             return
         self.preferences = preferences
 
+    def _catalog_directory_path(self) -> Path:
+        root = getattr(self._catalog, "catalog_root", None)
+        if isinstance(root, Path):
+            return root
+        return self.paths.get("catalog_dir", self.paths["models_dir"] / "catalog")
+
     def _refresh_catalog_ui(self) -> None:
         if self._catalog is None:
             return
+        pres = build_catalog_presentation(
+            self._catalog,
+            catalog_directory=self._catalog_directory_path(),
+            active_catalog_id=self._active_catalog_id,
+            persisted_source=self._persisted_source,
+            requested_source=self._requested_source,
+        )
         try:
-            scan = self._catalog.scan()
-            entries = [{"model_id": entry.model_id, "directory": entry.directory,
-                        "provider": entry.provider, "backend": entry.backend,
-                        "runtime_contract": entry.runtime_contract,
-                        "classification": entry.classification,
-                        "experimental": entry.experimental,
-                        "production_ready": entry.production_ready,
-                        "strength_claim": entry.strength_claim,
-                        "artifact_sha256": entry.artifact_sha256}
-                       for entry in scan.entries]
-            problems = [{"directory": problem.directory, "code": problem.code}
-                        for problem in scan.problems]
-        except ModelBackendError as exc:
-            entries, problems = [], [{"directory": "", "code": exc.code}]
-        except Exception:
-            entries, problems = [], [{"directory": "", "code": "CATALOG_BUNDLE_INVALID"}]
-        source = self._persisted_source or self._requested_source
-        if self._active_catalog_id:
-            active_summary = "catalog：" + self._active_catalog_id
-        elif isinstance(source, (str, Path)) and str(source).strip():
-            active_summary = "legacy：" + Path(str(source)).name
-        else:
-            active_summary = ""
-        try:
-            self.viewmodel.set_catalog(entries, problems, self._active_catalog_id, active_summary)
+            self.viewmodel.set_catalog(
+                pres.entries,
+                pres.problems,
+                pres.active_model_id,
+                pres.active_summary,
+                catalog_directory=pres.catalog_directory,
+                latest_model_id=pres.latest_model_id,
+                options=pres.options,
+            )
+        except TypeError:
+            self.viewmodel.set_catalog(
+                pres.entries, pres.problems, pres.active_model_id, pres.active_summary
+            )
         except AttributeError:
             return
+        self._publish_win_stats()
+
+    def _current_model_identity_for_stats(self) -> tuple[str, str, str]:
+        model_id = str(self._active_catalog_id or "").strip()
+        model_version = ""
+        model_sha256 = ""
+        model = getattr(self, "_model", None)
+        if isinstance(model, ModelService):
+            metadata = dict(model.status.metadata or {})
+            model_version = str(metadata.get("model_version", "") or "").strip()
+            model_sha256 = str(
+                metadata.get("model_sha256", "")
+                or metadata.get("artifact_sha256", "")
+                or metadata.get("fingerprint", "")
+                or ""
+            ).strip()
+        if not model_version:
+            try:
+                identity = self._model_artifact_identity()
+            except Exception:
+                identity = None
+            if isinstance(identity, tuple) and len(identity) >= 2:
+                model_version = str(identity[0] or "").strip()
+                if not model_sha256:
+                    model_sha256 = str(identity[1] or "").strip()
+        if not model_id:
+            source = self._persisted_source or self._requested_source
+            if isinstance(source, (str, Path)) and str(source).strip():
+                model_id = Path(str(source)).name
+            elif model_version:
+                model_id = model_version
+            else:
+                model_id = "unknown"
+        return model_id, model_version, model_sha256
+
+    def _autoplay_currently_enabled(self) -> bool:
+        return self._stats_coordinator.autoplay_currently_enabled()
+
+    def _autoplay_counters(self) -> tuple[int, int, int, int]:
+        return self._stats_coordinator.autoplay_counters()
+
+    def _autoplay_double_count(self) -> int:
+        return self._stats_coordinator.autoplay_double_count()
+
+    def _record_win_stats_from_table(
+        self,
+        table: dict[str, Any],
+        *,
+        started_at: str = "",
+        model_id: str,
+        model_version: str,
+        model_sha256: str,
+        autoplay_used: bool,
+        autoplay_plays: int,
+        autoplay_passes: int,
+        autoplay_no_double: int,
+        autoplay_pauses: int,
+        deferred_turns: int,
+        autoplay_double: int = 0,
+    ) -> MatchRecord | None:
+        coord = getattr(self, "_stats_coordinator", None)
+        if coord is None:
+            return None
+        return coord.record_from_table(
+            table,
+            started_at=started_at,
+            model_id=model_id,
+            model_version=model_version,
+            model_sha256=model_sha256,
+            autoplay_used=autoplay_used,
+            autoplay_plays=autoplay_plays,
+            autoplay_passes=autoplay_passes,
+            autoplay_no_double=autoplay_no_double,
+            autoplay_double=autoplay_double,
+            autoplay_pauses=autoplay_pauses,
+            deferred_turns=deferred_turns,
+        )
+
+    def record_autoplay_event(self, event: str, payload: Mapping[str, Any] | None = None) -> None:
+        """Record privacy-safe auto-play lifecycle/action/pause diagnostics and turn telemetry."""
+        coord = getattr(self, "_stats_coordinator", None)
+        if coord is not None:
+            coord.record_autoplay_event(event, payload)
+
+    def _record_turn_telemetry(
+        self,
+        *,
+        session_id: str,
+        game_id: str,
+        state_version: int,
+        trick: int = 0,
+        is_free_lead: bool = False,
+        hand_size: int = 0,
+        advice_status: str = "ready",
+        defer_code: str = "",
+        top1_kind: str = "",
+        top1_score: float | None = None,
+        elapsed_ms: float | None = None,
+    ) -> None:
+        coord = getattr(self, "_stats_coordinator", None)
+        if coord is None:
+            return
+        coord.record_turn_telemetry(
+            session_id=session_id,
+            game_id=game_id,
+            state_version=state_version,
+            trick=trick,
+            is_free_lead=is_free_lead,
+            hand_size=hand_size,
+            advice_status=advice_status,
+            defer_code=defer_code,
+            top1_kind=top1_kind,
+            top1_score=top1_score,
+            elapsed_ms=elapsed_ms,
+        )
+
+    def _publish_win_stats(self) -> None:
+        coord = getattr(self, "_stats_coordinator", None)
+        if coord is not None:
+            coord.publish()
+
+    def reset_session_win_stats(self) -> None:
+        self._stats_coordinator.reset_session()
+
+    def clear_all_win_stats(self) -> None:
+        self._stats_coordinator.clear_all()
+
+    def export_win_stats_csv(self) -> Path | None:
+        return self._stats_coordinator.export_csv()
 
     def _attach_signals(self) -> None:
         self.viewmodel.startRequested.connect(self.start)
-        self.viewmodel.stopRequested.connect(self.stop)
+        self.viewmodel.stopRequested.connect(self.request_stop_graceful)
+        if hasattr(self.viewmodel, "stopNowRequested"):
+            self.viewmodel.stopNowRequested.connect(self.stop)
         self.viewmodel.authorizeRequested.connect(self.authorize)
         self.viewmodel.repairRequested.connect(self.repair)
         self.viewmodel.removeCertificateRequested.connect(self.remove_certificate)
         self.viewmodel.exportDiagnosticsRequested.connect(self.export_diagnostics)
         self.viewmodel.openDiagnosticsDirectoryRequested.connect(self.open_export_directory)
         self.viewmodel.openCaptureDirectoryRequested.connect(self.open_capture_directory)
+        if hasattr(self.viewmodel, "openAutoplayIncidentsRequested"):
+            self.viewmodel.openAutoplayIncidentsRequested.connect(
+                self.open_autoplay_incidents_directory
+            )
+        if hasattr(self.viewmodel, "themeSaveRequested"):
+            self.viewmodel.themeSaveRequested.connect(self.save_theme)
         self.viewmodel.floatingLayoutSaveRequested.connect(self.save_floating_layout)
+        if hasattr(self.viewmodel, "mainLayoutSaveRequested"):
+            self.viewmodel.mainLayoutSaveRequested.connect(self.save_main_layout)
         if hasattr(self.viewmodel, "splitLayoutSaveRequested"):
             self.viewmodel.splitLayoutSaveRequested.connect(self.save_split_layout)
         self.viewmodel.confirmSeatRequested.connect(self.confirm_seat)
+        if hasattr(self.viewmodel, "visualTurnSeatConfirmRequested"):
+            self.viewmodel.visualTurnSeatConfirmRequested.connect(
+                self.confirm_seat_from_visual_turn
+            )
         self.viewmodel.modelImportRequested.connect(self.import_model)
         self.viewmodel.debugCaptureRequested.connect(self.set_debug_capture_enabled)
         if hasattr(self.viewmodel, "catalogModelRequested"):
             self.viewmodel.catalogModelRequested.connect(self.select_catalog_model)
         if hasattr(self.viewmodel, "catalogRefreshRequested"):
             self.viewmodel.catalogRefreshRequested.connect(self.refresh_catalog)
+        if hasattr(self.viewmodel, "openCatalogDirectoryRequested"):
+            self.viewmodel.openCatalogDirectoryRequested.connect(self.open_catalog_directory)
+        if hasattr(self.viewmodel, "winStatsResetSessionRequested"):
+            self.viewmodel.winStatsResetSessionRequested.connect(self.reset_session_win_stats)
+        if hasattr(self.viewmodel, "winStatsClearAllRequested"):
+            self.viewmodel.winStatsClearAllRequested.connect(self.clear_all_win_stats)
+        if hasattr(self.viewmodel, "winStatsExportRequested"):
+            self.viewmodel.winStatsExportRequested.connect(self.export_win_stats_csv)
 
     def refresh_catalog(self) -> None:
         with self._lock:
@@ -672,6 +549,42 @@ class GuanceController:
             for update in updates:
                 self._handle_update(update)
 
+    def confirm_seat_from_visual_turn(
+        self, game_id: Any, state_version: Any, free_lead: Any
+    ) -> None:
+        """Confirm unconfirmed seat as current_seat from verified active-turn buttons."""
+        if not isinstance(game_id, str) or not game_id:
+            return
+        try:
+            expected_sv = int(state_version)
+        except (TypeError, ValueError):
+            return
+        with self._lock:
+            if self._controller_closed:
+                return
+            updates = self.session.confirm_my_seat_from_active_turn(
+                expected_game_id=game_id,
+                expected_state_version=expected_sv,
+                expected_free_lead=bool(free_lead),
+                captured_at=self._last_frame_received_at,
+            )
+            for update in updates:
+                self._handle_update(update)
+
+    def save_theme(self, theme: str) -> None:
+        if theme not in ("dark", "light", "system"):
+            return
+        with self._lock:
+            self.preferences["theme"] = theme
+            try:
+                save_preferences(self.paths, self.preferences)
+            except OSError:
+                self.viewmodel.append_log({
+                    "level": "ERROR",
+                    "code": "THEME_SAVE_FAILED",
+                    "message": "外观主题保存失败。",
+                })
+
     def save_split_layout(self, layout: str) -> None:
         if layout not in ("side", "stacked"):
             return
@@ -697,6 +610,21 @@ class GuanceController:
                 "message": f"小窗口布局保存失败：{type(exc).__name__}",
             })
 
+    def save_main_layout(self, layout: dict[str, Any]) -> None:
+        """Persist main window size/position/auto-fit preference cleanly."""
+        if not isinstance(layout, dict):
+            return
+        with self._lock:
+            self.preferences["main_layout"] = dict(layout)
+            try:
+                save_preferences(self.paths, self.preferences)
+            except OSError as exc:
+                self.viewmodel.append_log({
+                    "level": "ERROR",
+                    "code": "MAIN_LAYOUT_SAVE_FAILED",
+                    "message": f"主窗口布局保存失败：{type(exc).__name__}",
+                })
+
     def set_debug_capture_enabled(self, enabled: bool) -> None:
         enabled = bool(enabled)
         self.preferences["debug_capture_enabled"] = enabled
@@ -717,9 +645,7 @@ class GuanceController:
         })
 
     def _debug_capture_root(self) -> Path:
-        if getattr(sys, "frozen", False):
-            return self.paths["data_dir"] / "debug" / "captures"
-        return self.paths["root_dir"] / "debug" / "captures"
+        return self.paths["data_dir"] / "debug" / "captures"
 
     @staticmethod
     def _capture_port_available(host: str = "127.0.0.1", port: int = 18080) -> bool:
@@ -892,19 +818,23 @@ class GuanceController:
     @staticmethod
     def _open_directory(path: Path) -> bool:
         """Open a local directory without passing it through a shell."""
-        path = Path(path)
-        if not path.is_dir():
-            return False
+        return open_local_directory(path)
+
+    def open_catalog_directory(self) -> bool:
+        """Open the unified local model catalog directory in the platform file manager."""
+        catalog_dir = self._catalog_directory_path()
         try:
-            if hasattr(os, "startfile"):
-                os.startfile(str(path))  # type: ignore[attr-defined]
-            elif sys.platform == "darwin":
-                subprocess.Popen(["open", str(path)])
-            else:
-                subprocess.Popen(["xdg-open", str(path)])
-        except (OSError, ValueError):
-            return False
-        return True
+            catalog_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        opened = self._open_directory(catalog_dir)
+        if not opened:
+            self.viewmodel.append_log({
+                "level": "ERROR",
+                "code": "CATALOG_DIRECTORY_OPEN_FAILED",
+                "message": f"无法打开模型目录：{catalog_dir}",
+            })
+        return opened
 
     def open_export_directory(self) -> bool:
         """Open the diagnostics export directory in the platform file manager."""
@@ -930,6 +860,22 @@ class GuanceController:
                 "level": "ERROR",
                 "code": "CAPTURE_DIRECTORY_OPEN_FAILED",
                 "message": "当前没有可打开的调试报文目录。",
+            })
+        return opened
+
+    def open_autoplay_incidents_directory(self) -> bool:
+        """Open the local auto-play incident snapshots directory."""
+        incident_dir = self.paths["data_dir"] / "diagnostics" / "autoplay_incidents"
+        try:
+            incident_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        opened = self._open_directory(incident_dir)
+        if not opened:
+            self.viewmodel.append_log({
+                "level": "ERROR",
+                "code": "AUTOPLAY_INCIDENTS_DIRECTORY_OPEN_FAILED",
+                "message": f"无法打开事故截图目录：{incident_dir}",
             })
         return opened
 
@@ -1081,10 +1027,25 @@ class GuanceController:
         except Exception as exc:
             self.log.write("certificate_prepare_failed", level="ERROR", message=type(exc).__name__)
             self._status({"phase":"error","busy":False,"error_message":"网络组件初始化失败","detail":"请打开诊断查看处理建议。"})
+    def attach_rematch(self, observer) -> None:
+        self._rematch = observer
+
+    def _rematch_capture(self, running: bool) -> None:
+        if self._rematch is not None:
+            if not running:
+                # A model/capture callback holding _lock must not delay revocation.
+                self._rematch.set_running(False)
+                return
+            with self._lock:
+                self._rematch_generation += 1
+                self._rematch_interrupted = False
+                self._rematch.set_running(True)
+
     def start(self) -> None:
         self._run_async("start", self._start_impl)
 
     def _start_impl(self) -> None:
+        self._rematch_capture(False)
         self._status({"phase":"preparing","busy":True,"title":"正在准备","detail":"正在启动对局采集。"})
         try:
             # A new capture run starts a fresh transport/session boundary. This
@@ -1095,10 +1056,12 @@ class GuanceController:
                 self._training_failed = False
                 self._training_stopped = False
                 self.session.reset()
+                self._rematch_connection = None
                 self._last_frame_received_at = None
                 self._clear_recommendation_state_locked()
                 self._table_game_key = None
                 self._table_seat_confirmed = False
+                self._stop_after_game = False
                 self.viewmodel.apply_table_state({})
             self.viewmodel.apply_observation({})
             self._current_game_id = ""
@@ -1116,27 +1079,60 @@ class GuanceController:
             if self._runtime is None:self._runtime=self._build_runtime()
             result=self._runtime.start()
             if result.get("ok"):
+                self._rematch_capture(True)
                 self._ensure_training_recorder()
                 if isinstance(self._model, ModelService) and self._model.status.get("model_status") == "closed":
                     self._create_model_service()
                 if not self._selection_failed and not self._selection_in_progress \
                         and not getattr(self, '_no_selection', False):
                     self._model.start()
-                self._status({"phase":"waiting","running":True,"connected":True,"busy":False,"network_mode":result.get("mode","direct"),"detail":"采集已启动。请关闭当前大掼蛋小程序，重新打开大掼蛋并进入“经典玩法”实际对局；只停留在首页或大厅不会产生局面。"})
+                self._status({"phase":"waiting","running":True,"connected":True,"busy":False,"stop_after_game":False,"network_mode":result.get("mode","direct"),"detail":"采集已启动。请关闭当前大掼蛋小程序，重新打开大掼蛋并进入“经典玩法”实际对局；只停留在首页或大厅不会产生局面。"})
             else:
                 self._close_debug_recorder()
                 self._close_training_recorder()
                 self._status({"phase":"error","running":False,"connected":False,"busy":False,"error_message":result.get("message","采集启动失败"),"detail":"当前无法安全启动采集。"})
         except Exception as exc:
+            self._rematch_capture(False)
             self._close_debug_recorder()
             self._close_training_recorder()
             self.log.write("runtime_start_failed", level="ERROR", message=type(exc).__name__)
             self._status({"phase":"error","running":False,"connected":False,"busy":False,"error_message":"采集服务启动失败","detail":"请打开诊断。"})
+    def _has_active_game_in_progress(self) -> bool:
+        state = getattr(self.session, "state", None)
+        if state is None:
+            return False
+        return bool(getattr(state, "game_id", "")) and getattr(state, "phase", "") not in {"ended", "settled"}
+
+    def request_stop_graceful(self) -> None:
+        """Stop after current game on 1st click mid-game; 2nd click or idle stops immediately."""
+        with self._lock:
+            if self._stop_after_game:
+                self._stop_after_game = False
+                stop_now = True
+            elif self._has_active_game_in_progress():
+                self._stop_after_game = True
+                stop_now = False
+            else:
+                stop_now = True
+        if not stop_now:
+            self._rematch_capture(False)
+            self._status({
+                "stop_after_game": True,
+                "detail": "本局结束后自动停止采集并恢复代理（再次点击立即停止）",
+            })
+            return
+        self.stop()
+
     def stop(self) -> None:
+        self._stop_after_game = False
+        self._rematch_capture(False)
         self._run_async("stop", self._stop_impl)
 
     def _stop_impl(self, recovery_message: str = "") -> None:
+        self._stop_after_game = False
+        self._rematch_capture(False)
         with self._lock:
+            last_turn = self._latest_model_observation
             self._selection_generation += 1
             generation = self._selection_generation
             self._model_ui_sequence = 0
@@ -1145,6 +1141,11 @@ class GuanceController:
             self._active_advice_key = None
         self.viewmodel.set_model_selection_generation(generation)
         result = self._runtime.stop() if self._runtime is not None else {"ok": True}
+        if last_turn is not None and last_turn.current_seat == last_turn.my_seat:
+            _trace_hand_model(self.viewmodel, last_turn, "runtime",
+                              reason="capture_stopped" if result.get("ok") else "failed")
+        self.log.write("capture_stop_result", ok=bool(result.get("ok")),
+                       runtime_state=result.get("state", ""), error_code=result.get("error_code", ""))
         with self._lock:
             self._training_stopped = True
             self._close_debug_recorder()
@@ -1161,7 +1162,7 @@ class GuanceController:
             self._model.invalidate()
         self._model.close()
         self._close_training_recorder()
-        status = {"running": False, "connected": False, "busy": False}
+        status = {"running": False, "connected": False, "busy": False, "stop_after_game": False}
         if result.get("ok"):
             status.update(phase="stopped", error_message="", error_code="")
             if recovery_message:
@@ -1312,6 +1313,9 @@ class GuanceController:
         timeout = timeout if type(timeout) in (int, float) and 0 < timeout <= 60000 else 2000
         threads = threads if type(threads) is int and 1 <= threads <= 4 else 2
         return ModelService(on_result=lambda value: self._on_advice(value, generation=generation),
+            on_danks_result=lambda value, request: self._on_advice(
+                value, generation=generation, source_request=request),
+            on_danks_discard=self._discarded_hand_advice,
             on_status=lambda value: self._on_model_status(value, generation=generation),
             client_factory=self._model_client_factory,
             timeout_seconds=timeout / 1000, threads=threads,
@@ -1582,116 +1586,32 @@ class GuanceController:
         self._refresh_catalog_ui()
 
     def _diagnostic_snapshot(self) -> dict[str, Any]:
-        """Build a bounded, metadata-only diagnostic snapshot.
-
-        This intentionally excludes hand/card payloads, capture payloads, and
-        model files. The session summary contains only public counts and state
-        metadata needed to diagnose synchronization failures.
-        """
-        runtime_status: dict[str, Any]
-        if self._runtime is None:
-            runtime_status = {"state": "uninitialized"}
-        else:
-            try:
-                inspected = self._runtime.inspect()
-                runtime_status = inspected if isinstance(inspected, dict) else {"state": str(inspected)}
-            except Exception as exc:
-                runtime_status = {"state": "inspect_failed", "error": type(exc).__name__}
-
-        vm = self.viewmodel
-        vm_logs = []
-        for item in list(getattr(vm, "logs", []) or [])[-50:]:
-            if isinstance(item, dict):
-                vm_logs.append({
-                    "time": str(item.get("time", "")),
-                    "level": str(item.get("level", "INFO")),
-                    "code": str(item.get("code", "")),
-                    "message": str(item.get("message", "")),
-                })
-        vm_diagnostics = []
-        for item in list(getattr(vm, "diagnostics", []) or [])[-40:]:
-            if isinstance(item, dict):
-                vm_diagnostics.append({
-                    "label": str(item.get("label", "")),
-                    "value": str(item.get("value", "")),
-                })
-
-        session_state = self.session.state
-        session_summary: dict[str, Any] = {
-            "paused": bool(self.session.paused),
-            "paused_reason": getattr(self.session, "_paused_reason", ""),
-            "state_version": None,
-            "primary_engine_error": dict(self._primary_engine_error) if self._primary_engine_error else None,
-            "engine_error_repeats": self._engine_error_repeats,
-        }
-        if session_state is not None:
-            snapshot = session_state.snapshot()
-            session_summary.update({
-                "game_id": snapshot.game_id,
-                "phase": snapshot.phase,
-                "state_version": snapshot.state_version,
-                "level": snapshot.level,
-                "my_seat": snapshot.my_seat,
-                "first_seat": snapshot.first_seat,
-                "current_seat": snapshot.current_seat,
-                "remaining_counts": list(snapshot.remaining),
-                "history_length": len(snapshot.history),
-                "trick": snapshot.trick,
-                "free_lead": snapshot.free_lead,
-            })
-
-        capture_stats = dict(self._last_debug_capture_stats)
-        if self._debug_recorder is not None:
-            capture_stats = self._debug_recorder.stats
-        return {
-            "runtime": runtime_status,
-            "view_model": {
-                "phase": str(getattr(vm, "phase", "")),
-                "status_title": str(getattr(vm, "statusTitle", "")),
-                "status_detail": str(getattr(vm, "statusDetail", "")),
-                "last_error": str(getattr(vm, "lastError", "")),
-                "diagnostics": vm_diagnostics,
-                "recent_logs": vm_logs,
-            },
-            "session": session_summary,
-            "debug_capture": capture_stats,
-            "training_data": self._training_stats(),
-        }
+        """Build a bounded, metadata-only diagnostic snapshot."""
+        capture_stats = (
+            self._debug_recorder.stats
+            if self._debug_recorder is not None
+            else dict(self._last_debug_capture_stats)
+        )
+        return build_diagnostic_snapshot(
+            runtime=self._runtime,
+            viewmodel=self.viewmodel,
+            session=self.session,
+            primary_engine_error=self._primary_engine_error,
+            engine_error_repeats=self._engine_error_repeats,
+            rematch=self._rematch,
+            debug_capture_stats=capture_stats,
+            training_stats=self._training_stats(),
+        )
 
     def export_diagnostics(self) -> None:
-        destination = self.paths["exports_dir"] / f"diagnostics-{time.time_ns()}.zip"
-        temporary = destination.with_suffix(".tmp.zip")
-        try:
-            snapshot = self._diagnostic_snapshot()
-            self.log.export(temporary, status=snapshot)
-            temporary.replace(destination)
-        except Exception as exc:
-            try:
-                temporary.unlink(missing_ok=True)
-            except OSError:
-                pass
-            self.log.write(
-                "diagnostics_export_failed",
-                level="ERROR",
-                message=type(exc).__name__,
-            )
-            self.viewmodel.append_log({
-                "level": "ERROR",
-                "code": "DIAGNOSTICS_EXPORT_FAILED",
-                "message": f"诊断包导出失败：{type(exc).__name__}",
-            })
-            return
-
-        self.log.write(
-            "diagnostics_exported",
-            message="诊断包已生成",
-            path=str(destination),
+        snapshot = self._diagnostic_snapshot()
+        export_diagnostics_zip(
+            exports_dir=self.paths["exports_dir"],
+            log=self.log,
+            viewmodel=self.viewmodel,
+            snapshot=snapshot,
+            rematch=self._rematch,
         )
-        self.viewmodel.append_log({
-            "level": "INFO",
-            "code": "DIAGNOSTICS_EXPORTED",
-            "message": f"诊断包已生成：{destination}",
-        })
 
     def _on_frame(self, frame: SourceFrame) -> None:
         # The debug file is the source of truth for this MVP: persist first,
@@ -1700,10 +1620,16 @@ class GuanceController:
         # while a capture thread is appending to it.
         with self._lock:
             self._last_frame_received_at = float(frame.received_at)
+            if self._rematch is not None and (self._rematch_host is None or frame.host == self._rematch_host):
+                if self._rematch_connection is not None and frame.connection_id != self._rematch_connection:
+                    self._rematch.lost("connection_changed")
+                    self._rematch_generation += 1
+                self._rematch_connection = frame.connection_id
             if self._debug_recorder is not None:
                 try:
                     self._debug_recorder.append(frame)
                 except DebugCaptureError as exc:
+                    self._rematch_capture(False)
                     self._debug_capture_failed = True
                     self._training_invalidate("capture_error")
                     self._close_debug_recorder()
@@ -1722,41 +1648,93 @@ class GuanceController:
             self._drain_live_decisions()
 
     def _handle_update(self, update: EngineUpdate) -> None:
+        if self._rematch is not None:
+            if update.kind == "error":
+                if not self._rematch_interrupted:
+                    self._rematch.lost("disconnected")
+                    self._rematch_generation += 1
+                    self._rematch_interrupted = True
+            elif update.kind == "state":
+                message = update.message
+                phase = update.data.get("phase")
+                kind = message if message in {"deal", "settlement"} else None
+                if message in {"start", "action", "declared-action"}:
+                    kind = "ended" if phase == "ended" else "playing" if phase == "active" else None
+                table = update.data.get("table")
+                if kind and isinstance(table, dict):
+                    self._rematch_interrupted = False
+                    session_id = table.get("session_id")
+                    if isinstance(session_id, str) and session_id:
+                        session_id = f"{session_id}/{self._rematch_generation}"
+                    self._rematch.game(kind, session_id, update.data.get("game_id"),
+                                       update.data.get("state_version"))
+        if update.kind == "diagnostic":
+            diag_code = str(update.error_code or "engine_diagnostic")
+            safe_diag: dict[str, Any] = {}
+            for k in ("command", "variant", "shape", "peripheral_fields", "previous_error_code"):
+                v = update.data.get(k)
+                if isinstance(v, (int, str)) and not isinstance(v, bool):
+                    safe_diag[k] = v[:96] if isinstance(v, str) else v
+            self.log.write(
+                diag_code,
+                level="INFO",
+                message=str(update.message or ""),
+                game_id=self._current_game_id,
+                **safe_diag,
+            )
+            return
         self._training_update(update)
         if update.kind == "error":
             with self._lock:
                 self._clear_recommendation_state_locked()
             self._model.invalidate()
-            self.viewmodel.clear_advice("局面无法安全同步，推荐已暂停。")
+            recoverable = bool(update.data.get("recover_on_next_deal")) or (
+                update.data.get("scope") == "game"
+            )
+            self.viewmodel.clear_advice(
+                "本局同步受限，等待下一局发牌自动恢复。"
+                if recoverable
+                else "局面无法安全同步，推荐已暂停。"
+            )
             if update.error_code == "engine_paused" and self._primary_engine_error is not None:
                 self._engine_error_repeats += 1
                 return
+            protocol_detail = str(update.data.get("protocol_detail", "") or "")
             self._primary_engine_error = {
                 "code": update.error_code or "ENGINE_UPDATE_ERROR",
                 "message": update.message,
                 "game_id": self._current_game_id,
+                **({"protocol_detail": protocol_detail} if protocol_detail else {}),
             }
             self.log.write(
                 "engine_update_error",
-                level="ERROR",
+                level="WARNING" if recoverable else "ERROR",
                 message=update.message,
                 error_code=update.error_code,
                 game_id=self._current_game_id,
+                recoverable=recoverable,
+                **({"protocol_detail": protocol_detail} if protocol_detail else {}),
             )
             self.viewmodel.append_log({
-                "level": "ERROR",
+                "level": "WARNING" if recoverable else "ERROR",
                 "code": update.error_code or "ENGINE_UPDATE_ERROR",
-                "message": update.message,
+                "message": f"{update.message} ({protocol_detail})" if protocol_detail else update.message,
             })
             self._status({
-                "phase": "error",
+                "phase": "game_paused" if recoverable else "error",
+                "tone": "warning" if recoverable else "danger",
                 "error_message": update.message,
                 "error_code": update.error_code,
-                "detail": "局面无法安全同步，推荐已暂停。",
+                "detail": (
+                    "本局同步异常，已跳过本局，等待下一局发牌自动恢复。"
+                    if recoverable
+                    else "局面无法安全同步，推荐已暂停。"
+                ),
                 "game_id": self._current_game_id,
                 "diagnostics": {
                     "primary_error": update.error_code or "ENGINE_UPDATE_ERROR",
                     "engine_error_repeats": self._engine_error_repeats,
+                    **({"protocol_detail": protocol_detail} if protocol_detail else {}),
                 },
             })
             return
@@ -1783,12 +1761,31 @@ class GuanceController:
             is_information = update.message == "information"
             if game_id and game_id != self._current_game_id:
                 self._current_game_id = game_id
+                if state_phase not in {"ended", "settled"}:
+                    self._current_game_autoplay_used = self._autoplay_currently_enabled()
+                    self._current_game_deferred_turns = 0
+                    self._current_game_autoplay_baseline = self._autoplay_counters()
+                    self._current_game_autoplay_double_baseline = self._autoplay_double_count()
+                    self._current_game_started_at = (
+                        datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+                    )
+                else:
+                    self._current_game_started_at = ""
                 self._primary_engine_error = None
                 self._engine_error_repeats = 0
                 with self._lock:
                     self._clear_recommendation_state_locked()
+                    # Prune finished-game advice keys so long runs stay bounded.
+                    self._advice_submitted = {
+                        key for key in self._advice_submitted if key[1] == game_id
+                    }
+                    self._advice_pending = {
+                        key: ver for key, ver in self._advice_pending.items() if key[1] == game_id
+                    }
                 self._model.invalidate()
                 self.viewmodel.clear_advice("局面已切换，等待新局推荐。")
+            elif self._autoplay_currently_enabled():
+                self._current_game_autoplay_used = True
             if not is_information:
                 with self._lock:
                     self._clear_recommendation_state_locked()
@@ -1800,6 +1797,47 @@ class GuanceController:
                 self._clear_pending_model_requests()
                 if self._debug_recorder is not None and game_id:
                     self._debug_recorder.finish_game(game_id, source_sequence, state_phase)
+                if isinstance(table, dict) and not getattr(self.viewmodel, "demoMode", False):
+                    model_id, model_version, model_sha256 = self._current_model_identity_for_stats()
+                    cur_plays, cur_passes, cur_no_double, cur_pauses = self._autoplay_counters()
+                    base_plays, base_passes, base_no_double, base_pauses = self._current_game_autoplay_baseline
+                    d_plays = max(0, cur_plays - base_plays)
+                    d_passes = max(0, cur_passes - base_passes)
+                    d_no_double = max(0, cur_no_double - base_no_double)
+                    d_double = max(
+                        0,
+                        self._autoplay_double_count() - int(getattr(self, "_current_game_autoplay_double_baseline", 0)),
+                    )
+                    d_pauses = max(0, cur_pauses - base_pauses)
+                    autoplay_used = bool(
+                        self._current_game_autoplay_used or d_plays or d_passes or d_no_double or d_double
+                    )
+                    recorded = self._record_win_stats_from_table(
+                        table,
+                        started_at=getattr(self, "_current_game_started_at", ""),
+                        model_id=model_id,
+                        model_version=model_version,
+                        model_sha256=model_sha256,
+                        autoplay_used=autoplay_used,
+                        autoplay_plays=d_plays,
+                        autoplay_passes=d_passes,
+                        autoplay_no_double=d_no_double,
+                        autoplay_double=d_double,
+                        autoplay_pauses=d_pauses,
+                        deferred_turns=self._current_game_deferred_turns,
+                    )
+                    if recorded is not None:
+                        self._publish_win_stats()
+                        self.log.write(
+                            "game_outcome_recorded",
+                            message=f"对局结算：{recorded.label}",
+                            game_id=recorded.game_id,
+                            model_id=recorded.model_id,
+                            won=recorded.won,
+                            grade_delta=recorded.grade_delta,
+                            tier=recorded.tier,
+                            autoplay_used=recorded.autoplay_used,
+                        )
                 self.viewmodel.clear_advice("本局已结束，等待下一局。")
                 ui_phase = state_phase
                 detail = "本局已结算，等待下一局。" if state_phase == "settled" else "本局已结束，等待结算或下一局。"
@@ -1822,8 +1860,21 @@ class GuanceController:
                 },
             }
             if not is_information or state_phase in {"ended", "settled"}:
-                status_data.update({"phase": ui_phase, "detail": detail})
+                status_data.update({
+                    "phase": ui_phase,
+                    "detail": detail,
+                    "error_message": "",
+                    "error_code": "",
+                })
             self._status(status_data)
+            if state_phase == "settled":
+                should_stop = False
+                with self._lock:
+                    if self._stop_after_game:
+                        self._stop_after_game = False
+                        should_stop = True
+                if should_stop:
+                    self.stop()
         if update.kind == "observation" and update.observation:
             observation = update.observation
             self._latest_model_observation = observation
@@ -1904,22 +1955,45 @@ class GuanceController:
                            budget_seconds=budget)
 
     def _submit_danks_advice(self, observation, verified, budget: float) -> None:
+        self._advice_submitted = {
+            key for key in self._advice_submitted if key[1] == observation.game_id
+        }
         self._advice_submitted.add(observation.key)
         self._advice_pending.pop(observation.key, None)
         self._status({"phase": "thinking", "connected": True, "running": True})
         self.log.write("advice_submitted", game_id=observation.game_id,
                        state_version=observation.state_version)
         view, facts = verified
+        _trace_hand_model(self.viewmodel, observation, "submitted", verified=verified)
         self._model.submit(view, declared_facts=facts, budget_seconds=budget)
 
     def _record_advice_deferred(self, observation) -> None:
         """Clear the displayed advice and record why it was withheld."""
         code = getattr(self._live_subset, "danks_defer_code", "")
         reason = {
+            "LIVE_RULES_PROVIDER_UNAVAILABLE": "缺少已校验牌规目录（请检查本地规则目录或设置 GUANCE_MARVEL_V2_SOURCE），无法生成推荐。",
             "LIVE_DECLARATION_AMBIGUOUS": "本局有出牌的牌型无法唯一确认，建议暂缓。",
             "LIVE_PLAY_DOES_NOT_BEAT": "本局有出牌与已确认的压制关系冲突，建议暂缓。",
+            "LIVE_EXCHANGE_VARIANT_UNSUPPORTED": "当前进贡/还贡阶段暂未覆盖，本局建议暂缓。",
+            "LIVE_PROTOCOL_VARIANT_UNSUPPORTED": "检测到未覆盖的协议变体，本局建议暂缓。",
+            "EXACT_HISTORY_UNAVAILABLE": "本局未从发牌起连续捕获（或中途断线），等待下一局自动恢复。",
+            "LIVE_STATE_UNAVAILABLE": "本局未从发牌起连续捕获，等待下一局自动恢复。",
+            "PREVIOUS_RESULT_ASSOCIATION_UNSUPPORTED": "上一局结算结果未连续关联，等待下一局自动恢复。",
         }.get(code, "本回合公开证据不足，正在等待确认。")
         self.viewmodel.clear_advice(reason)
+        self._current_game_deferred_turns = getattr(self, "_current_game_deferred_turns", 0) + 1
+        self._record_turn_telemetry(
+            session_id=str(getattr(observation, "session_id", "") or ""),
+            game_id=str(getattr(observation, "game_id", "") or ""),
+            state_version=int(getattr(observation, "state_version", 0) or 0),
+            trick=int(getattr(observation, "trick", 0) or 0),
+            is_free_lead=bool(getattr(observation, "free_lead", False)),
+            hand_size=len(getattr(observation, "hand", ()) or ()),
+            advice_status="deferred",
+            defer_code=str(code or ""),
+        )
+        self._publish_win_stats()
+        _trace_hand_model(self.viewmodel, observation, "deferred", reason=code or "insufficient_public_evidence")
         self.log.write(
             "advice_deferred_insufficient_evidence",
             message=reason,
@@ -2052,19 +2126,26 @@ class GuanceController:
                              history_complete_value=complete_value,
                              transport_value=transport_value)
 
-    def _on_advice(self, result: CanonicalAdviceResult | dict, *, generation: int | None = None) -> None:
+    def _discarded_hand_advice(self, result: CanonicalAdviceResult, reason: str) -> None:
+        _trace_hand_model(self.viewmodel, result, "runtime", reason=reason)
+
+    def _on_advice(self, result: CanonicalAdviceResult | dict, *, generation: int | None = None,
+                   source_request: PublicRecommendationRequestV2 | None = None) -> None:
         if generation is not None and (generation != self._selection_generation or self._selection_failed):
             return
         # DTOs stay typed until this presentation boundary. Keep a narrow legacy
         # mapping path for existing injected test/adapters.
-        wire = result.to_dict() if isinstance(result, CanonicalAdviceResult) else result
-        if not isinstance(wire, dict):
+        public_result = result.to_dict() if isinstance(result, CanonicalAdviceResult) else result
+        if not isinstance(public_result, dict):
             return
+        wire = public_result
         # A delayed callback must not resurrect the previous turn/game or
         # replace "confirming seat"/terminal/error status with "ready".
         with self._lock:
             key = (wire.get("session_id"), wire.get("game_id"), wire.get("state_version"))
             if self._active_advice_key is None or key != self._active_advice_key or self.session.paused:
+                if isinstance(result, CanonicalAdviceResult) and result.provider == "danks_v3":
+                    self._discarded_hand_advice(result, "stale_result")
                 return
             if self._table_game_key is not None and key[1] != self._table_game_key[1]:
                 return
@@ -2086,6 +2167,12 @@ class GuanceController:
                 wire = {**wire, "error_message": messages.get(
                     wire.get("error_code"), "本回合牌型或公开历史无法确认，建议暂缓。",
                 )}
+            if source_request is not None and source_request.view.key == key:
+                wire = {**wire, "_hand_review_source": {
+                    "view": source_request.view.to_dict(),
+                    "declared_facts": source_request.declared_facts.to_dict(),
+                    "result": public_result,
+                }}
             self.viewmodel.apply_advice(wire)
             data = {'phase': 'ready', 'connected': True, 'running': True}
             if generation is None:
@@ -2095,6 +2182,37 @@ class GuanceController:
         if wire.get("provider") == "danks_v3":
             self.log.write("advice_result", game_id=key[1], state_version=key[2],
                            result_status=wire.get("status", ""), error_code=wire.get("error_code", ""))
+        turn_view = (
+            source_request.view
+            if source_request is not None and source_request.view.key == key
+            else self._latest_model_observation
+        )
+        candidates = wire.get("candidates")
+        top1 = candidates[0] if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict) else {}
+        raw_score = top1.get("score")
+        raw_elapsed = wire.get("elapsed_ms")
+        try:
+            top1_score = None if raw_score is None else float(raw_score)
+        except (TypeError, ValueError):
+            top1_score = None
+        try:
+            elapsed_ms = None if raw_elapsed is None else float(raw_elapsed)
+        except (TypeError, ValueError):
+            elapsed_ms = None
+        self._record_turn_telemetry(
+            session_id=str(key[0] or ""),
+            game_id=str(key[1] or ""),
+            state_version=int(key[2] or 0) if key[2] is not None else 0,
+            trick=int(getattr(turn_view, "trick", 0) or 0) if turn_view is not None else 0,
+            is_free_lead=bool(getattr(turn_view, "free_lead", False)) if turn_view is not None else False,
+            hand_size=len(getattr(turn_view, "hand", ()) or ()) if turn_view is not None else 0,
+            advice_status=str(wire.get("status", "ready") or "ready"),
+            defer_code=str(wire.get("error_code", "") or ""),
+            top1_kind=str(top1.get("kind", "") or ""),
+            top1_score=top1_score,
+            elapsed_ms=elapsed_ms,
+        )
+        self._publish_win_stats()
 
     @staticmethod
     def _model_summary(metadata: dict[str, Any], state: str) -> str:
@@ -2119,6 +2237,8 @@ class GuanceController:
 
     def _on_model_status(self, status: ModelStatusSnapshot | dict, *, generation: int | None = None) -> None:
         if status.get("event") == "stale_advice_dropped":
+            # The worker status does not identify the discarded request.
+            self.log.write("model_stale_result_dropped")
             return
         state = status.get("model_status")
         error_code = status.get("error_code", "")
@@ -2127,6 +2247,11 @@ class GuanceController:
             if generation is not None and generation != self._selection_generation:
                 return
             ready_generation = self._ready_generation
+            failing_turn = self._latest_model_observation
+            if (state in {"error", "timeout", "unavailable"} and failing_turn is not None
+                    and failing_turn.key == self._active_advice_key):
+                _trace_hand_model(self.viewmodel, failing_turn, "model_error",
+                                  reason=error_code or "model_unavailable")
             if generation is not None and state in {'error', 'unavailable', 'timeout'}:
                 if no_selection_event:
                     requested = None
@@ -2196,6 +2321,8 @@ class GuanceController:
                           "model_summary": "正在加载本地模型" if state == "loading" else "尚未加载模型"})
 
     def _on_runtime_status(self, status: dict) -> None:
+        if status.get("state") in {"helper_recovered", "network_settings_changed", "error", "stop_error"}:
+            self._rematch_capture(False)
         if status.get("state") in {"helper_recovered", "network_settings_changed"}:
             self._run_async("runtime-recovery", self._stop_impl, str(status.get("message", "")))
         if status.get("state") in {"error","stop_error"}:
@@ -2211,10 +2338,23 @@ class GuanceController:
 
     def close(self) -> None:
         """Synchronously release helper, proxy ownership, recorder and model."""
+        self._rematch_capture(False)
         with self._lock:
             self._controller_closed = True
         try:
             self._stop_impl()
         finally:
             self._close_training_recorder()
+            finish_fn = getattr(self._win_stats, "finish_session", None)
+            if callable(finish_fn):
+                try:
+                    finish_fn(self.session.session_id)
+                except Exception:
+                    pass
+            close_fn = getattr(self._win_stats, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
             self.log.close()

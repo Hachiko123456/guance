@@ -6,7 +6,8 @@ Discovered never means active; nothing is selected by iteration, mtime or name.
 """
 from __future__ import annotations
 
-from pathlib import Path
+from collections.abc import Sequence
+from pathlib import Path, PurePosixPath
 
 from guance.ports.model import (
     ActiveSelectionDTO, CatalogEntryDTO, CatalogProblemDTO, CatalogScanDTO,
@@ -140,6 +141,62 @@ def scan_catalog(catalog_root: Path | str, *, registry: ProviderRegistry | None 
     return CatalogScanDTO(entries=tuple(entries), problems=tuple(problems))
 
 
+def bundle_updated_timestamp(bundle_dir: Path) -> float:
+    """Return the latest verified file mtime inside one discovered bundle directory.
+
+    Used strictly for UI presentation ordering and empty-profile default-latest
+    selection across already-validated catalog entries; never bypasses catalog
+    integrity validation or overrides an explicit active_model.json selection.
+    """
+    try:
+        if not bundle_dir.is_dir() or bundle_dir.is_symlink() or is_reparse_point(bundle_dir):
+            return 0.0
+        timestamps: list[float] = []
+        manifest_path = bundle_dir / MANIFEST_FILE_NAME
+        if (manifest_path.is_file() and not manifest_path.is_symlink()
+                and not is_reparse_point(manifest_path)):
+            timestamps.append(float(manifest_path.stat().st_mtime))
+            raw = manifest_path.read_bytes()
+            if len(raw) <= MAX_MANIFEST_BYTES:
+                data = strict_json(raw.decode("utf-8"))
+                artifact = data.get("artifact") if isinstance(data, dict) else None
+                if isinstance(artifact, str) and artifact.strip():
+                    rel = PurePosixPath(artifact)
+                    if not rel.is_absolute() and not any(
+                            part in {"", ".", ".."} for part in rel.parts):
+                        art_path = bundle_dir.joinpath(*rel.parts)
+                        if (not art_path.is_symlink() and not is_reparse_point(art_path)
+                                and art_path.resolve().is_relative_to(bundle_dir.resolve())
+                                and art_path.is_file()):
+                            timestamps.append(float(art_path.stat().st_mtime))
+        if timestamps:
+            return max(timestamps)
+        return float(bundle_dir.stat().st_mtime)
+    except Exception:
+        return 0.0
+
+
+def order_entries_newest_first(entries: Sequence[CatalogEntryDTO]) -> tuple[CatalogEntryDTO, ...]:
+    """Order already-validated catalog entries from newest to oldest deterministically."""
+    return tuple(
+        sorted(
+            entries,
+            key=lambda entry: (
+                bundle_updated_timestamp(entry.source),
+                entry.model_id,
+                entry.directory,
+            ),
+            reverse=True,
+        )
+    )
+
+
+def latest_catalog_entry(scan: CatalogScanDTO) -> CatalogEntryDTO | None:
+    """Return the newest validated entry from a catalog scan, or None if empty."""
+    ordered = order_entries_newest_first(scan.entries)
+    return ordered[0] if ordered else None
+
+
 class ModelCatalog:
     """Filesystem ModelCatalogPort. Catalog and active selection are explicit boundaries.
 
@@ -162,6 +219,17 @@ class ModelCatalog:
 
     def scan(self) -> CatalogScanDTO:
         return scan_catalog(self.catalog_root, registry=self._registry)
+
+    def order_newest_first(
+        self, entries: Sequence[CatalogEntryDTO],
+    ) -> tuple[CatalogEntryDTO, ...]:
+        return order_entries_newest_first(entries)
+
+    def entry_updated_timestamp(self, entry: CatalogEntryDTO) -> float:
+        return bundle_updated_timestamp(entry.source)
+
+    def latest_entry(self, scan: CatalogScanDTO | None = None) -> CatalogEntryDTO | None:
+        return latest_catalog_entry(scan if scan is not None else self.scan())
 
     def load_active(self) -> ActiveSelectionDTO | None:
         return load_active_selection(self.active_file)
@@ -205,5 +273,6 @@ class ModelCatalog:
 
 __all__ = [
     "CATALOG_BUNDLE_INVALID", "CATALOG_DUPLICATE_MODEL_ID", "CATALOG_ROOT_INVALID",
-    "ModelCatalog", "is_reparse_point", "scan_catalog",
+    "ModelCatalog", "bundle_updated_timestamp", "is_reparse_point",
+    "latest_catalog_entry", "order_entries_newest_first", "scan_catalog",
 ]

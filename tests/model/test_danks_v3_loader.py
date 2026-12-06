@@ -15,10 +15,10 @@ import pytest
 import torch
 
 from guance.infrastructure.model.danks_v3.loader import (
-    DanksV3LoaderError, load_selector,
+    DanksV3LoaderError, PAYLOAD_KEYS, PHASE2_PAYLOAD_KEYS, load_selector,
 )
 from guance.infrastructure.model.danks_v3 import verify_vendor_manifest
-from guance.infrastructure.model.danks_v3.loader import PAYLOAD_KEYS
+from guance.infrastructure.model.danks_v3.provider import build_bundle
 from guance.infrastructure.model.danks_v3.source_identity import (
     CHECKPOINT_SHA256, REFERENCE_COMMIT, VENDOR_MANIFEST_PATH,
 )
@@ -70,13 +70,26 @@ def _save_checkpoint(payload: dict, tmp_path: Path) -> tuple[Path, str]:
 
 def test_vendor_manifest_pins_the_frozen_reference_commit():
     counts = verify_vendor_manifest()
-    assert counts["files"] == counts["manifest_entries"] == 23
+    assert counts["files"] == counts["manifest_entries"] == 25
     manifest = json.loads(VENDOR_MANIFEST_PATH.read_text(encoding="utf-8"))
     assert manifest["reference_commit"] == REFERENCE_COMMIT
     assert REFERENCE_COMMIT == "c618f537c7a83c77b76c3082985e42efff67ec02"
+    vendored_paths = {entry["vendored_path"] for entry in manifest["files"]}
+    assert any(path.endswith("/retrieval/budget.py") for path in vendored_paths)
+    assert any(path.endswith("/retrieval/potentials.py") for path in vendored_paths)
     for entry in manifest["files"]:
         assert len(entry["original_sha256"]) == 64
         assert entry["vendored_path"].startswith("src/guance/")
+    upgrade = manifest.get("retrieval_upgrade")
+    assert isinstance(upgrade, dict) and upgrade.get("name") == "NewRet-v3"
+    native_specs = manifest.get("optional_native_binaries")
+    assert isinstance(native_specs, dict)
+    for ext_name in ("danks_cover", "danks_actor_core"):
+        spec = native_specs[ext_name]
+        assert spec["abi"] == "cp312-win_amd64"
+        assert int(spec["bytes"]) > 0
+        assert len(spec["sha256"]) == 64
+        int(spec["sha256"], 16)
 
 
 def test_synthetic_checkpoint_loads_strictly(tmp_path: Path):
@@ -186,3 +199,47 @@ def test_real_checkpoint_rejects_alternate_expected_identity():
     with pytest.raises(DanksV3LoaderError) as excinfo:
         load_selector(CHECKPOINT_PATH, expected_sha256="1" * 64)
     assert excinfo.value.code == "MODEL_SOURCE_IDENTITY_MISMATCH"
+
+
+def test_phase2_ppo_checkpoint_loads_strictly_and_rejects_schema_drift(tmp_path: Path):
+    payload = _base_payload()
+    payload["kind"] = "top10_ppo_phase2"
+    payload["metadata"] = {"update": 150}
+    payload["optimizer_continuity"] = "adamw_sidecar_v1"
+    payload["training_state_file"] = "model_trainer.pt"
+    assert set(payload) == PHASE2_PAYLOAD_KEYS
+
+    target, digest = _save_checkpoint(payload, tmp_path)
+    loaded = load_selector(target, expected_sha256=digest)
+    assert loaded.checkpoint_sha256 == digest
+    assert loaded.model_type == schema.FEATURE_VERSION
+
+    # Bundle builder accepts a verified Phase 2 checkpoint when given its explicit hash.
+    bundle = build_bundle(
+        target,
+        tmp_path / "phase2-bundle",
+        expected_sha256=digest,
+        model_id="danks-v3-phase2-synthetic",
+        model_version=f"{schema.FEATURE_VERSION}-phase2-test",
+        training_version="phase2-test",
+        artifact_name="phase2_test.pt",
+    )
+    assert bundle.manifest.model_id == "danks-v3-phase2-synthetic"
+    assert bundle.manifest.artifact_sha256 == digest
+
+    # top10_online must still reject Phase 2 extra keys, and unknown kind is rejected.
+    bad_online_dir = tmp_path / "bad_online"
+    bad_online_dir.mkdir()
+    bad_online = dict(payload, kind="top10_online")
+    t_bad, d_bad = _save_checkpoint(bad_online, bad_online_dir)
+    with pytest.raises(DanksV3LoaderError) as excinfo:
+        load_selector(t_bad, expected_sha256=d_bad)
+    assert excinfo.value.code == "MODEL_CHECKPOINT_INVALID"
+
+    bad_kind_dir = tmp_path / "bad_kind"
+    bad_kind_dir.mkdir()
+    bad_kind = dict(_base_payload(), kind="top10_unknown")
+    t_kind, d_kind = _save_checkpoint(bad_kind, bad_kind_dir)
+    with pytest.raises(DanksV3LoaderError) as excinfo:
+        load_selector(t_kind, expected_sha256=d_kind)
+    assert excinfo.value.code == "MODEL_VERSION_UNSUPPORTED"

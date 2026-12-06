@@ -87,12 +87,17 @@ def test_3005_actor_and_next_default_zero_only_for_observed_shapes():
     missing_actor = play_body(actor=0)
     del missing_actor[2]
     assert parse_command(3005, missing_actor, META).player == 0
+    missing_actor_private = play_body(actor=0, next_actor=3, private=True)
+    del missing_actor_private[2]
+    seat0_self = parse_command(3005, missing_actor_private, META)
+    assert seat0_self.player == 0 and seat0_self.next_player == 3
+    assert seat0_self.own_hand_snapshot == (guandan_card_id_to_wire(1),)
     missing_next = play_body(next_actor=0, private=True)
     del missing_next[3]
     assert parse_command(3005, missing_next, META).next_player == 0
-    malformed = play_body()
+    malformed = play_body(private=True)
     del malformed[2]
-    malformed[10] = packed((guandan_card_id_to_wire(1),))
+    del malformed[3]
     with pytest.raises(ValueError, match="shape"):
         parse_command(3005, malformed, META)
 
@@ -132,6 +137,33 @@ def test_3006_actor_next_defaults_and_reset_presence_are_strict():
     del missing_actor[2]
     event = parse_command(3006, missing_actor, META)
     assert event.player == 0 and event.next_player == 3 and event.reset_flag is None
+    for reset in (None, 1, 2):
+        seat0_pass = pass_body(actor=0, next_actor=3, reset=reset, private=True)
+        del seat0_pass[2]
+        parsed = parse_command(3006, seat0_pass, META)
+        assert parsed.player == 0 and parsed.next_player == 3 and parsed.reset_flag == reset
+        assert parsed.own_hand_snapshot == (guandan_card_id_to_wire(1),)
+    missing_both = pass_body(actor=0, next_actor=0)
+    del missing_both[2]
+    del missing_both[3]
+    with pytest.raises(ValueError, match="shape"):
+        parse_command(3006, missing_both, META)
+    missing_both_private = pass_body(actor=0, next_actor=0, private=True)
+    del missing_both_private[2]
+    del missing_both_private[3]
+    with pytest.raises(ValueError, match="shape"):
+        parse_command(3006, missing_both_private, META)
+    # Seat 0 passing and receiving an inherited free lead (接风, reset_flag present)
+    # legitimately omits both default-zero actor (field 2) and next_player (field 3).
+    for reset in (1, 2):
+        for private in (False, True):
+            inherited_seat0 = pass_body(actor=0, next_actor=0, reset=reset, private=private)
+            del inherited_seat0[2]
+            del inherited_seat0[3]
+            parsed = parse_command(3006, inherited_seat0, META)
+            assert parsed.player == 0 and parsed.next_player == 0 and parsed.reset_flag == reset
+            expected_snapshot = (guandan_card_id_to_wire(1),) if private else None
+            assert parsed.own_hand_snapshot == expected_snapshot
     missing_next = pass_body(actor=2, next_actor=0, private=True)
     del missing_next[3]
     event = parse_command(3006, missing_next, META)

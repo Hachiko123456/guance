@@ -9,12 +9,14 @@ ScrollView {
     clip: true
     contentWidth: availableWidth
 
+    property bool modelDetailsExpanded: false
+
     FileDialog {
         id: modelDialog
         objectName: "modelFileDialog"
         title: "选择模型包或 legacy 模型"
         nameFilters: ["模型清单 (manifest.json)", "legacy NumPy 模型 (*.npz)", "模型文件 (*)"]
-        onAccepted: viewModel.request_model_import(file)
+        onAccepted: if (viewModel) viewModel.request_model_import(file)
     }
 
     Popup {
@@ -25,7 +27,7 @@ ScrollView {
         anchors.centerIn: Overlay.overlay
         padding: 22
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
-        background: Rectangle { color: Theme.panel; radius: 14; border.color: Theme.line }
+        background: Rectangle { color: Theme.panelElevated; radius: Theme.radiusLg; border.color: Theme.line }
         contentItem: ColumnLayout {
             spacing: 14
             Text {
@@ -33,8 +35,8 @@ ScrollView {
                 text: "确定移除掼策的本机网络授权吗？"
                 color: Theme.ink
                 font.family: Theme.family
-                font.pixelSize: 17
-                font.bold: true
+                font.pixelSize: 16
+                font.weight: Font.DemiBold
             }
             Text {
                 Layout.fillWidth: true
@@ -43,7 +45,7 @@ ScrollView {
                 font.family: Theme.family
                 font.pixelSize: 12
                 wrapMode: Text.WordWrap
-                lineHeight: 1.35
+                lineHeight: 1.4
             }
             RowLayout {
                 Layout.fillWidth: true
@@ -54,7 +56,7 @@ ScrollView {
                     text: "确认移除"
                     danger: true
                     onClicked: {
-                        viewModel.request_remove_certificate(true)
+                        if (viewModel) viewModel.request_remove_certificate(true)
                         removeDialog.close()
                     }
                 }
@@ -63,21 +65,21 @@ ScrollView {
     }
 
     function modelMetadataValue(key, fallback) {
-        var metadata = viewModel.modelMetadata
+        var metadata = viewModel ? viewModel.modelMetadata : null
         if (!metadata || metadata[key] === undefined || metadata[key] === "")
             return fallback
         return String(metadata[key])
     }
 
     function modelBooleanLabel(key, trueLabel, falseLabel) {
-        var metadata = viewModel.modelMetadata || {}
+        var metadata = (viewModel && viewModel.modelMetadata) ? viewModel.modelMetadata : {}
         if (metadata[key] === true) return trueLabel
         if (metadata[key] === false) return falseLabel
         return "未声明"
     }
 
     function modelCapabilitiesText() {
-        var metadata = viewModel.modelMetadata || {}
+        var metadata = (viewModel && viewModel.modelMetadata) ? viewModel.modelMetadata : {}
         var capabilities = metadata.capabilities || {}
         var enabled = []
         for (var key in capabilities) {
@@ -87,7 +89,7 @@ ScrollView {
     }
 
     function catalogProblemsText() {
-        var problems = viewModel.catalogProblems || []
+        var problems = (viewModel && viewModel.catalogProblems) ? viewModel.catalogProblems : []
         var parts = []
         for (var index = 0; index < problems.length && index < 3; index++) {
             var problem = problems[index]
@@ -96,136 +98,462 @@ ScrollView {
         return parts.join("；")
     }
 
+    function modelStateBadgeText() {
+        var st = viewModel ? String(viewModel.modelState || "") : ""
+        if (st === "ready" || st === "loaded") return "已就绪"
+        if (st === "loading") return "切换中"
+        if (st === "error") return "异常"
+        if (st === "unavailable") return "未就绪"
+        return "待加载"
+    }
+
+    function modelStateTone() {
+        var st = viewModel ? String(viewModel.modelState || "") : ""
+        if (st === "ready" || st === "loaded") return "success"
+        if (st === "loading") return "warning"
+        if (st === "error" || st === "unavailable") return "danger"
+        return "warning"
+    }
+
+    function syncModelSelector() {
+        if (!modelSelectorCombo || !viewModel)
+            return
+        var opts = viewModel.catalogOptions || []
+        var target = String(viewModel.activeModelId || "")
+        var found = -1
+        for (var i = 0; i < opts.length; i++) {
+            if (String(opts[i].model_id || "") === target) {
+                found = i
+                break
+            }
+        }
+        if (modelSelectorCombo.currentIndex !== found)
+            modelSelectorCombo.currentIndex = found
+    }
+
+    Connections {
+        target: viewModel
+        function onCatalogChanged() {
+            Qt.callLater(page.syncModelSelector)
+        }
+    }
+
     ColumnLayout {
-        width: page.availableWidth
-        spacing: 18
-        Text { text: "设置"; color: Theme.ink; font.family: Theme.family; font.pixelSize: 26; font.weight: Font.DemiBold }
-        Text { text: "把复杂设置留在这里，助手页只保留对局需要的信息。"; color: Theme.muted; font.family: Theme.family; font.pixelSize: 13 }
-        Rectangle {
-            Layout.fillWidth: true; implicitHeight: 326; radius: 14; color: Theme.panel; border.color: Theme.line
-            ColumnLayout { anchors.fill: parent; anchors.margins: 20; spacing: 7
-                Text { text: "模型"; color: Theme.ink; font.family: Theme.family; font.pixelSize: 15; font.bold: true }
-                Text { text: viewModel.modelSummary; color: Theme.muted; font.family: Theme.family; font.pixelSize: 12; Layout.fillWidth: true; elide: Text.ElideRight }
-                Text { objectName: "modelStatusField"; text: "状态：" + modelMetadataValue("status", viewModel.modelState); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
-                Text { objectName: "modelProviderField"; text: "提供方：" + modelMetadataValue("provider", "未声明") + "    后端：" + modelMetadataValue("backend", "未声明"); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
-                Text { objectName: "modelRuntimeField"; text: "运行时：" + modelMetadataValue("runtime", "未声明") + " " + modelMetadataValue("runtime_version", "") + "    契约：" + modelMetadataValue("runtime_contract", "未声明") + "    版本：" + modelMetadataValue("model_version", "未声明") + "    迭代：" + modelMetadataValue("iteration", "未声明"); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
-                Text { objectName: "modelDeviceField"; visible: text.length > 0; text: modelMetadataValue("device_summary", ""); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
-                Text { objectName: "modelCapabilitiesField"; text: "能力：" + modelCapabilitiesText(); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
-                Text { objectName: "modelExperimentalField"; text: "类型：" + modelBooleanLabel("experimental", "实验性", "常规") + " / " + modelMetadataValue("classification", "未声明") + "    生产就绪：" + modelBooleanLabel("production_ready", "是", "否") + "    强度声明：" + modelBooleanLabel("strength_claim", "是", "否"); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
-                Text { objectName: "modelEvaluationField"; text: "正式评估：" + modelMetadataValue("formal_evaluation_status", "未声明") + "    Champion：" + modelMetadataValue("champion_status", "未声明"); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
-                Text { objectName: "modelScoreField"; text: "分数：" + (modelMetadataValue("score_kind", "未声明").indexOf("policy_path") >= 0 ? "策略/路径分数（非胜率）" : modelMetadataValue("score_kind", "未声明")); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
-                Text { objectName: "modelFingerprintField"; text: "模型指纹：" + modelMetadataValue("fingerprint", "未声明") + "    制品/包指纹：" + modelMetadataValue("bundle_fingerprint", "未声明"); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
-                Text { objectName: "modelDeploymentFingerprintField"; text: "部署指纹：" + modelMetadataValue("deployment_fingerprint", "未声明"); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
-                ActionButton { objectName: "importModelButton"; text: "导入模型"; subtle: true; onClicked: modelDialog.open() }
-            }
+        width: Math.max(0, page.availableWidth - 6)
+        spacing: 10
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 8
+            Text { text: "设置"; color: Theme.ink; font.family: Theme.family; font.pixelSize: 18; font.weight: Font.DemiBold }
+            Text { text: "模型切换、续局、主题与网络配置"; color: Theme.muted; font.family: Theme.family; font.pixelSize: 12; Layout.fillWidth: true; elide: Text.ElideRight }
         }
+
+        // MODEL CENTER CARD
         Rectangle {
-            Layout.fillWidth: true; implicitHeight: 232; radius: 14; color: Theme.panel; border.color: Theme.line
-            ColumnLayout { anchors.fill: parent; anchors.margins: 20; spacing: 6
+            id: modelCard
+            Layout.fillWidth: true
+            implicitHeight: modelCardContent.implicitHeight + 22
+            radius: Theme.radiusLg
+            color: Theme.panel
+            border.color: Theme.line
+
+            ColumnLayout {
+                id: modelCardContent
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.margins: 11
+                spacing: 6
+
                 RowLayout {
                     Layout.fillWidth: true
-                    Text { text: "模型目录"; color: Theme.ink; font.family: Theme.family; font.pixelSize: 15; font.bold: true; Layout.fillWidth: true }
-                    ActionButton { objectName: "catalogRefreshButton"; text: "刷新"; subtle: true; onClicked: viewModel.request_catalog_refresh() }
-                }
-                Text {
-                    objectName: "activeModelField"
-                    text: "当前选择：" + (viewModel.activeModelSummary !== "" ? viewModel.activeModelSummary : "未选择（推荐保持不可用）")
-                    color: Theme.muted; font.family: Theme.family; font.pixelSize: 12
-                    Layout.fillWidth: true; elide: Text.ElideRight
-                }
-                Text {
-                    objectName: "catalogEmptyField"
-                    visible: viewModel.catalogEntries.length === 0
-                    text: "未发现模型包。把完整模型包（manifest + artifact + SHA256SUMS）复制到本机模型目录后刷新。"
-                    color: Theme.faint; font.family: Theme.family; font.pixelSize: 11
-                    Layout.fillWidth: true; wrapMode: Text.WordWrap
-                }
-                ListView {
-                    objectName: "catalogList"
-                    Layout.fillWidth: true
-                    Layout.fillHeight: true
-                    clip: true
-                    visible: viewModel.catalogEntries.length > 0
-                    model: viewModel.catalogEntries
-                    delegate: RowLayout {
-                        width: ListView.view ? ListView.view.width : 0
-                        spacing: 8
-                        ColumnLayout {
-                            Layout.fillWidth: true
-                            spacing: 1
-                            Text {
-                                text: modelData.model_id + "  ·  " + modelData.provider + " / " + modelData.classification
-                                color: Theme.ink; font.family: Theme.family; font.pixelSize: 12
-                                elide: Text.ElideRight; Layout.fillWidth: true
-                            }
-                            Text {
-                                text: (modelData.experimental ? "实验性" : "常规")
-                                      + " · 生产就绪：" + (modelData.production_ready ? "是" : "否")
-                                      + (modelData.strength_claim ? " · 强度声明：是" : "")
-                                      + (modelData.fingerprint !== "" ? " · " + modelData.fingerprint : "")
-                                color: Theme.faint; font.family: Theme.family; font.pixelSize: 10
-                                elide: Text.ElideRight; Layout.fillWidth: true
-                            }
-                        }
-                        ActionButton {
-                            objectName: "catalogSelectButton-" + modelData.model_id
-                            text: viewModel.activeModelId === modelData.model_id ? "已选择" : "选择"
-                            subtle: true
-                            onClicked: viewModel.request_catalog_model(modelData.model_id)
-                        }
+                    spacing: 6
+                    Text {
+                        text: "模型中心"
+                        color: Theme.ink
+                        font.family: Theme.family
+                        font.pixelSize: 15
+                        font.weight: Font.DemiBold
+                    }
+                    Badge {
+                        text: page.modelStateBadgeText()
+                        tone: page.modelStateTone()
+                    }
+                    Item { Layout.fillWidth: true }
+                    ActionButton {
+                        objectName: "catalogRefreshButton"
+                        text: "刷新"
+                        subtle: true
+                        implicitHeight: 28
+                        horizontalPadding: 9
+                        font.pixelSize: 12
+                        enabled: viewModel ? (!viewModel.demoMode && !viewModel.busy) : false
+                        onClicked: if (viewModel) viewModel.request_catalog_refresh()
+                    }
+                    ActionButton {
+                        objectName: "openCatalogDirButton"
+                        text: "目录"
+                        subtle: true
+                        implicitHeight: 28
+                        horizontalPadding: 9
+                        font.pixelSize: 12
+                        enabled: viewModel ? !viewModel.demoMode : false
+                        onClicked: if (viewModel) viewModel.request_open_catalog_directory()
+                    }
+                    ActionButton {
+                        objectName: "importModelButton"
+                        text: "导入"
+                        subtle: true
+                        implicitHeight: 28
+                        horizontalPadding: 9
+                        font.pixelSize: 12
+                        enabled: viewModel ? (!viewModel.demoMode && !viewModel.running && !viewModel.busy) : false
+                        onClicked: modelDialog.open()
                     }
                 }
-                Text {
-                    objectName: "catalogProblemsField"
-                    visible: viewModel.catalogProblems.length > 0
-                    text: "发现 " + viewModel.catalogProblems.length + " 个不可用条目：" + catalogProblemsText()
-                    color: Theme.amber; font.family: Theme.family; font.pixelSize: 10
-                    Layout.fillWidth: true; elide: Text.ElideRight
-                }
-            }
-        }
-        Rectangle {
-            Layout.fillWidth: true; implicitHeight: 142; radius: 14; color: Theme.panel; border.color: Theme.line
-            ColumnLayout { anchors.fill: parent; anchors.margins: 20; spacing: 8
+
                 RowLayout {
                     Layout.fillWidth: true
-                    Text { text: "调试报文保存"; color: Theme.ink; font.family: Theme.family; font.pixelSize: 15; font.bold: true; Layout.fillWidth: true }
-                    Switch {
-                        objectName: "debugCaptureSwitch"
-                        checked: viewModel.debugCaptureEnabled
-                        enabled: !viewModel.running && !viewModel.busy
-                        onToggled: viewModel.set_debug_capture_enabled(checked)
+                    spacing: 6
+                    ComboBox {
+                        id: modelSelectorCombo
+                        objectName: "modelSelectorCombo"
+                        Accessible.name: "选择本地目录模型"
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        implicitHeight: 34
+                        model: viewModel ? viewModel.catalogOptions : []
+                        textRole: "label"
+                        valueRole: "model_id"
+                        palette.button: Theme.inset
+                        palette.buttonText: Theme.ink
+                        palette.window: Theme.panelElevated
+                        palette.text: Theme.ink
+                        enabled: viewModel ? (!viewModel.demoMode && !viewModel.running && !viewModel.busy && count > 0) : false
+                        displayText: currentIndex >= 0 ? currentText : (count > 0 ? "请选择模型" : "目录内暂无可用模型")
+                        contentItem: Text {
+                            text: modelSelectorCombo.displayText
+                            textFormat: Text.PlainText
+                            color: modelSelectorCombo.enabled ? Theme.ink : Theme.muted
+                            font.family: Theme.family
+                            font.pixelSize: 12
+                            verticalAlignment: Text.AlignVCenter
+                            leftPadding: 10
+                            rightPadding: 6
+                            elide: Text.ElideRight
+                        }
+                        background: Rectangle {
+                            radius: Theme.radiusMd
+                            color: Theme.inset
+                            border.color: modelSelectorCombo.activeFocus ? Theme.accent : Theme.line
+                        }
+                        delegate: ItemDelegate {
+                            required property int index
+                            required property var modelData
+                            width: modelSelectorCombo.width
+                            highlighted: index === modelSelectorCombo.highlightedIndex
+                            contentItem: Text {
+                                text: modelData.label || modelData.model_id || ""
+                                textFormat: Text.PlainText
+                                color: Theme.ink
+                                font.family: Theme.family
+                                font.pixelSize: 12
+                                verticalAlignment: Text.AlignVCenter
+                                elide: Text.ElideRight
+                            }
+                            background: Rectangle {
+                                color: parent.highlighted ? Theme.surfaceHover : Theme.panelElevated
+                            }
+                        }
+                        onActivated: function(index) {
+                            if (!viewModel || index < 0) return
+                            var opts = viewModel.catalogOptions || []
+                            if (index >= opts.length) return
+                            var chosenId = String(opts[index].model_id || "")
+                            if (chosenId !== "" && chosenId !== String(viewModel.activeModelId || ""))
+                                viewModel.request_catalog_model(chosenId)
+                        }
+                        onModelChanged: Qt.callLater(page.syncModelSelector)
+                        Component.onCompleted: Qt.callLater(page.syncModelSelector)
+                    }
+                    ActionButton {
+                        objectName: "useLatestModelButton"
+                        text: "默认最新"
+                        subtle: true
+                        implicitHeight: 34
+                        horizontalPadding: 10
+                        font.pixelSize: 12
+                        visible: viewModel ? (viewModel.latestCatalogModelId !== "" && viewModel.activeModelId !== viewModel.latestCatalogModelId) : false
+                        enabled: viewModel ? (!viewModel.demoMode && !viewModel.running && !viewModel.busy) : false
+                        onClicked: if (viewModel && viewModel.latestCatalogModelId !== "") viewModel.request_catalog_model(viewModel.latestCatalogModelId)
                     }
                 }
+
                 Text {
-                    text: "保存白名单 WebSocket 报文到项目目录 debug/captures；下次开始使用时生效。"
-                    color: Theme.muted
+                    objectName: "modelSwitchLockedHint"
+                    visible: viewModel ? (viewModel.running || viewModel.busy) : false
+                    text: "对局或采集运行中，请先停止后再切换模型。"
+                    color: Theme.amber
                     font.family: Theme.family
-                    font.pixelSize: 12
-                    wrapMode: Text.WordWrap
+                    font.pixelSize: 11
                     Layout.fillWidth: true
+                    elide: Text.ElideRight
                 }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 6
+                    Text {
+                        objectName: "activeModelField"
+                        text: "当前选择：" + ((viewModel && viewModel.activeModelSummary !== "") ? viewModel.activeModelSummary : "未选择（推荐保持不可用）")
+                        color: Theme.muted
+                        font.family: Theme.family
+                        font.pixelSize: 12
+                        Layout.fillWidth: true
+                        elide: Text.ElideRight
+                    }
+                    ActionButton {
+                        objectName: "modelDetailsToggleButton"
+                        text: page.modelDetailsExpanded ? "收起参数" : "展开参数"
+                        subtle: true
+                        implicitHeight: 26
+                        horizontalPadding: 8
+                        font.pixelSize: 11
+                        onClicked: page.modelDetailsExpanded = !page.modelDetailsExpanded
+                    }
+                }
+
                 Text {
-                    text: "仅用于本地调试，单次会话最多 256 MB，不会加入普通诊断包。"
+                    objectName: "catalogDirectoryField"
+                    visible: viewModel ? (viewModel.catalogDirectory !== "") : false
+                    text: "统一目录：" + (viewModel ? viewModel.catalogDirectory : "") + "（默认最新）"
                     color: Theme.faint
                     font.family: Theme.family
                     font.pixelSize: 11
                     Layout.fillWidth: true
+                    elide: Text.ElideMiddle
+                }
+
+                Text {
+                    objectName: "catalogEmptyField"
+                    visible: viewModel ? (viewModel.catalogEntries.length === 0) : true
+                    text: "未发现模型包：把完整模型包复制到本机统一模型目录后点击「刷新」。"
+                    color: Theme.faint
+                    font.family: Theme.family
+                    font.pixelSize: 11
+                    Layout.fillWidth: true
+                    elide: Text.ElideRight
+                }
+
+                ListView {
+                    objectName: "catalogList"
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: (viewModel && viewModel.catalogEntries.length > 0)
+                        ? Math.min(118, Math.max(40, viewModel.catalogEntries.length * 42))
+                        : 0
+                    clip: true
+                    spacing: 4
+                    visible: viewModel ? (viewModel.catalogEntries.length > 0) : false
+                    model: viewModel ? viewModel.catalogEntries : []
+                    delegate: Rectangle {
+                        width: ListView.view ? ListView.view.width : 0
+                        height: 38
+                        radius: Theme.radiusSm
+                        readonly property bool isSelected: viewModel && viewModel.activeModelId === modelData.model_id
+                        color: isSelected ? Theme.accentSoft : Theme.inset
+                        border.color: isSelected ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.45) : Theme.lineSubtle
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: 8
+                            anchors.rightMargin: 6
+                            spacing: 6
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 0
+                                Text {
+                                    text: modelData.model_id
+                                          + (viewModel && viewModel.latestCatalogModelId === modelData.model_id ? " · 最新" : "")
+                                          + (modelData.directory && modelData.directory !== modelData.model_id ? " [" + modelData.directory + "]" : "")
+                                    color: isSelected ? Theme.accent : Theme.ink
+                                    font.family: Theme.family
+                                    font.pixelSize: 12
+                                    font.weight: isSelected ? Font.DemiBold : Font.Normal
+                                    elide: Text.ElideRight
+                                    Layout.fillWidth: true
+                                }
+                                Text {
+                                    text: modelData.provider + " / " + modelData.classification
+                                          + (modelData.experimental ? " · 实验性" : "")
+                                          + (modelData.fingerprint !== "" ? " · " + modelData.fingerprint : "")
+                                    color: Theme.faint
+                                    font.family: Theme.family
+                                    font.pixelSize: 10
+                                    elide: Text.ElideRight
+                                    Layout.fillWidth: true
+                                }
+                            }
+                            ActionButton {
+                                objectName: "catalogSelectButton-" + modelData.model_id
+                                text: isSelected ? "已选" : "选择"
+                                subtle: !isSelected
+                                primary: isSelected
+                                implicitHeight: 26
+                                horizontalPadding: 10
+                                font.pixelSize: 11
+                                enabled: viewModel ? (!viewModel.demoMode && !viewModel.running && !viewModel.busy) : false
+                                onClicked: if (viewModel) viewModel.request_catalog_model(modelData.model_id)
+                            }
+                        }
+                    }
+                }
+
+                Text {
+                    objectName: "catalogProblemsField"
+                    visible: viewModel ? (viewModel.catalogProblems.length > 0) : false
+                    text: "发现 " + (viewModel ? viewModel.catalogProblems.length : 0) + " 个不可用条目：" + catalogProblemsText()
+                    color: Theme.amber
+                    font.family: Theme.family
+                    font.pixelSize: 11
+                    Layout.fillWidth: true
+                    elide: Text.ElideRight
+                }
+
+                ColumnLayout {
+                    id: modelTechDetails
+                    objectName: "modelTechDetails"
+                    Layout.fillWidth: true
+                    visible: page.modelDetailsExpanded
+                    spacing: 4
+                    Rectangle { Layout.fillWidth: true; height: 1; color: Theme.lineSubtle }
+                    Text { text: viewModel ? viewModel.modelSummary : ""; color: Theme.muted; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
+                    Text { objectName: "modelStatusField"; text: "状态：" + modelMetadataValue("status", viewModel ? viewModel.modelState : ""); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
+                    Text { objectName: "modelProviderField"; text: "提供方：" + modelMetadataValue("provider", "未声明") + "    后端：" + modelMetadataValue("backend", "未声明"); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
+                    Text { objectName: "modelRuntimeField"; text: "运行时：" + modelMetadataValue("runtime", "未声明") + " " + modelMetadataValue("runtime_version", "") + "    契约：" + modelMetadataValue("runtime_contract", "未声明") + "    版本：" + modelMetadataValue("model_version", "未声明") + "    迭代：" + modelMetadataValue("iteration", "未声明"); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
+                    Text { objectName: "modelDeviceField"; visible: text.length > 0; text: modelMetadataValue("device_summary", ""); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
+                    Text { objectName: "modelCapabilitiesField"; text: "能力：" + modelCapabilitiesText(); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
+                    Text { objectName: "modelExperimentalField"; text: "类型：" + modelBooleanLabel("experimental", "实验性", "常规") + " / " + modelMetadataValue("classification", "未声明") + "    生产就绪：" + modelBooleanLabel("production_ready", "是", "否") + "    强度声明：" + modelBooleanLabel("strength_claim", "是", "否"); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
+                    Text { objectName: "modelEvaluationField"; text: "正式评估：" + modelMetadataValue("formal_evaluation_status", "未声明") + "    Champion：" + modelMetadataValue("champion_status", "未声明"); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
+                    Text { objectName: "modelScoreField"; text: "分数：" + (modelMetadataValue("score_kind", "未声明").indexOf("policy_path") >= 0 ? "策略/路径分数（非胜率）" : modelMetadataValue("score_kind", "未声明")); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
+                    Text { objectName: "modelFingerprintField"; text: "模型指纹：" + modelMetadataValue("fingerprint", "未声明") + "    制品/包指纹：" + modelMetadataValue("bundle_fingerprint", "未声明"); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
+                    Text { objectName: "modelDeploymentFingerprintField"; text: "部署指纹：" + modelMetadataValue("deployment_fingerprint", "未声明"); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
                 }
             }
         }
-        Rectangle {
-            Layout.fillWidth: true; implicitHeight: 166; radius: 14; color: Theme.panel; border.color: Theme.line
-            ColumnLayout { anchors.fill: parent; anchors.margins: 20; spacing: 8
-                Text { text: "网络组件"; color: Theme.ink; font.family: Theme.family; font.pixelSize: 15; font.bold: true }
-                Text { text: viewModel.certificateSummary; color: Theme.muted; font.family: Theme.family; font.pixelSize: 12; Layout.fillWidth: true; wrapMode: Text.WordWrap }
-                Text { visible: viewModel.certificateFingerprint !== ""; text: "指纹：" + viewModel.certificateFingerprint; color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
-                RowLayout {
-                    ActionButton { objectName: "removeCertificateButton"; text: "移除本机授权"; subtle: true; enabled: !viewModel.running && !viewModel.busy; onClicked: removeDialog.open() }
-                    ActionButton { objectName: "repairNetworkButton"; text: "修复网络"; subtle: true; onClicked: viewModel.request_repair() }
+
+        RematchSettings {
+            Layout.fillWidth: true
+            session: viewModel ? (viewModel.rematch || null) : null
+            liveMode: viewModel ? (!viewModel.demoMode && !viewModel.busy) : false
+        }
+
+        // APPEARANCE & THEME CARD (unlocking Theme.qml + viewModel.set_theme)
+        SectionCard {
+            title: "外观与护眼主题"
+            subtitle: "默认深色战术 HUD，实时切换并自动保存"
+            contentPadding: 14
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                Text {
+                    text: "界面配色"
+                    color: Theme.muted
+                    font.family: Theme.family
+                    font.pixelSize: 12
+                    Layout.fillWidth: true
+                }
+                SegmentedControl {
+                    objectName: "themeModeSelector"
+                    compact: true
+                    currentValue: viewModel ? viewModel.themeMode : "dark"
+                    options: [
+                        {value: "dark", label: "深色 HUD", objectName: "themeDarkOption"},
+                        {value: "light", label: "清爽浅色", objectName: "themeLightOption"},
+                        {value: "system", label: "跟随系统", objectName: "themeSystemOption"}
+                    ]
+                    onSelected: function(val) { if (viewModel) viewModel.set_theme(val) }
                 }
             }
         }
-        Item { Layout.fillHeight: true }
+
+        // DEBUG CAPTURE & NETWORK CARD
+        SectionCard {
+            title: "调试报文保存"
+            subtitle: "仅用于本地离线调试，单次上限 256 MB，不进入普通诊断包"
+            contentPadding: 14
+            headerAccessory: Switch {
+                id: debugCaptureSwitch
+                objectName: "debugCaptureSwitch"
+                checked: viewModel ? viewModel.debugCaptureEnabled : false
+                enabled: viewModel ? (!viewModel.running && !viewModel.busy) : false
+                onToggled: if (viewModel) viewModel.set_debug_capture_enabled(checked)
+                indicator: Rectangle {
+                    implicitWidth: 40
+                    implicitHeight: 22
+                    x: debugCaptureSwitch.leftPadding
+                    y: parent.height / 2 - height / 2
+                    radius: 11
+                    color: debugCaptureSwitch.checked ? Theme.accent : Theme.inset
+                    border.width: 1
+                    border.color: debugCaptureSwitch.checked ? Theme.accent : Theme.line
+                    Behavior on color { ColorAnimation { duration: 120 } }
+                    Rectangle {
+                        x: debugCaptureSwitch.checked ? parent.width - width - 3 : 3
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 16
+                        height: 16
+                        radius: 8
+                        color: debugCaptureSwitch.checked ? Theme.accentText : Theme.muted
+                        Behavior on x { NumberAnimation { duration: 120; easing.type: Easing.OutQuad } }
+                    }
+                }
+            }
+            Text {
+                text: "保存白名单 WebSocket 报文到 local_data/debug/captures；下次开始使用时生效。"
+                color: Theme.muted
+                font.family: Theme.family
+                font.pixelSize: 12
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
+            }
+        }
+
+        SectionCard {
+            title: "网络与本机授权"
+            subtitle: viewModel ? viewModel.certificateSummary : ""
+            contentPadding: 14
+
+            Text {
+                visible: viewModel ? (viewModel.certificateFingerprint !== "") : false
+                text: "证书指纹：" + (viewModel ? viewModel.certificateFingerprint : "")
+                color: Theme.faint
+                font.family: Theme.family
+                font.pixelSize: 11
+                Layout.fillWidth: true
+                elide: Text.ElideRight
+            }
+            RowLayout {
+                spacing: 8
+                ActionButton {
+                    objectName: "removeCertificateButton"
+                    text: "移除本机授权"
+                    danger: true
+                    implicitHeight: 30
+                    font.pixelSize: 12
+                    enabled: viewModel ? (!viewModel.running && !viewModel.busy) : false
+                    onClicked: removeDialog.open()
+                }
+                ActionButton {
+                    objectName: "repairNetworkButton"
+                    text: "修复网络"
+                    implicitHeight: 30
+                    font.pixelSize: 12
+                    onClicked: if (viewModel) viewModel.request_repair()
+                }
+            }
+        }
+
+        Item { Layout.fillHeight: true; implicitHeight: 6 }
     }
 }

@@ -563,3 +563,140 @@ def test_real_provider_produces_confirmed_decisions_with_debug_disabled(tmp_path
     finally:
         controller.close()
         app.processEvents()
+
+
+def test_controller_logs_peripheral_field_and_surfaces_game_paused_on_core_rejection(tmp_path) -> None:
+    import json
+    from guance.contracts import SourceFrame
+    from guance.domain.cards import full_deck
+    from guance.infrastructure.protocol import live
+    from tests.protocol.test_live_protocol import aggregate, field, record, varint
+
+    app = QApplication.instance() or QApplication([])
+    vm = GuanceViewModel()
+    paths = controller_paths(tmp_path)
+    controller = GuanceController(
+        vm,
+        paths=paths,
+        aggregate_parser=live.parse_aggregate,
+        accepted_host=live.GAME_HOST,
+        recover_paused_on_next_deal=True,
+        model_client_factory=lambda source, **kw: _Client(source, **kw),
+        runtime_factory=lambda *args, **kw: FakeRuntime(*args, **kw),
+    )
+    try:
+        deck = list(full_deck())
+        hand = deck[:27]
+        packed_hand = b"".join(varint(c) for c in hand)
+        deal = field(1, 0, 27) + field(2, 2, packed_hand) + field(3, 0, 1) + field(4, 0, 5)
+        start = field(1, 0, 1) + field(2, 0, 20) + field(3, 0, 2) + field(4, 0, 35)
+        play_s1 = (
+            field(2, 0, 1) + field(4, 0, 1) + field(5, 0, 26) + field(6, 0, 1)
+            + field(7, 2, varint(hand[0])) + field(8, 0, 1) + field(9, 0, 15)
+            + field(11, 2, b"x" * 20)
+        )
+        # Seat 0 pass carrying peripheral field 8=1 (game-0037 shape) must succeed & log diagnostic.
+        pass_s0_periph = field(3, 0, 3) + field(5, 0, 10) + field(8, 0, 1)
+        # Corrupted core field wire type on 3019 must trigger recoverable game_paused warning.
+        bad_3019 = field(1, 0, 1) + field(2, 2, b"SECRET_BYTES")
+
+        frames = [
+            aggregate([record(3001, 2, deal)]),
+            aggregate([record(3004, 5, start)]),
+            aggregate([record(3005, 6, play_s1)]),
+            aggregate([record(3006, 7, pass_s0_periph)]),
+        ]
+        for seq, payload in enumerate(frames):
+            controller._on_frame(SourceFrame(
+                host=live.GAME_HOST, received_at=float(seq + 1), connection_id="c1",
+                sequence=seq, direction="server", payload=payload,
+            ))
+        app.processEvents()
+        assert vm.phase == "ready"
+        assert vm.boardAvailable is True
+        assert vm.lastError == ""
+
+        # Now feed genuinely malformed core frame -> game_paused warning + cleared board + protocol_detail.
+        controller._on_frame(SourceFrame(
+            host=live.GAME_HOST, received_at=10.0, connection_id="c1",
+            sequence=4, direction="server", payload=aggregate([record(3019, 26, bad_3019)]),
+        ))
+        app.processEvents()
+        assert vm.phase == "game_paused"
+        assert vm.statusTone == "warning"
+        assert vm.statusLabel == "同步异常"
+        assert vm.boardAvailable is False
+        assert "本局协议数据未通过校验" in vm.lastError
+        diag_map = {item["label"]: item["value"] for item in vm.diagnostics}
+        assert diag_map.get("primary_error") == "protocol_rejected"
+        assert diag_map.get("protocol_detail") == "cmd=3019 shape=1:0,2:2"
+
+        # Fresh deal recovers automatically and clears warning state.
+        controller._on_frame(SourceFrame(
+            host=live.GAME_HOST, received_at=20.0, connection_id="c1",
+            sequence=5, direction="server", payload=aggregate([record(3001, 2, deal)]),
+        ))
+        app.processEvents()
+        assert vm.phase == "waiting_start"
+        assert vm.lastError == ""
+        assert vm.boardAvailable is True
+
+        log_records = [
+            json.loads(line)
+            for line in (paths["logs_dir"] / "guance.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        periph_logs = [r for r in log_records if r.get("event") == "unknown_protocol_field"]
+        assert len(periph_logs) == 1
+        assert periph_logs[0].get("peripheral_fields") == "8:0"
+        assert "SECRET_BYTES" not in json.dumps(log_records)
+    finally:
+        controller.close()
+        app.processEvents()
+
+
+def test_controller_graceful_stop_waits_for_settlement_and_second_click_forces_stop(tmp_path, monkeypatch):
+    """Capture stop button defers until settlement when a game is active; 2nd click or idle stops immediately."""
+    controller, vm, _clients, _state, app = _switch_harness(
+        tmp_path, monkeypatch, initial_provider="fabledan"
+    )
+    stop_calls: list[bool] = []
+    monkeypatch.setattr(controller, "stop", lambda: stop_calls.append(True))
+    try:
+        # 1. Idle (no active game) -> 1st stop stops immediately.
+        vm.apply_status({"running": True, "phase": "waiting"})
+        app.processEvents()
+        controller.request_stop_graceful()
+        assert len(stop_calls) == 1
+        assert vm.stopAfterGame is False
+
+        # 2. Active game -> 1st stop defers to settlement; settlement auto-stops cleanly.
+        controller.session._state = type("FakeState", (), {"game_id": "g-live", "phase": "active"})()
+        vm.apply_status({"running": True, "phase": "ready"})
+        app.processEvents()
+        controller.request_stop_graceful()
+        app.processEvents()
+        assert len(stop_calls) == 1
+        assert vm.stopAfterGame is True
+
+        # Settled state update triggers automatic stop() cleanly!
+        controller._handle_update(EngineUpdate(
+            kind="state",
+            data={"game_id": "g-live", "phase": "settled", "state_version": 40, "my_seat": 0},
+        ))
+        app.processEvents()
+        assert len(stop_calls) == 2
+        assert controller._stop_after_game is False
+
+        # 3. Active game -> 1st stop defers -> 2nd click immediately forces stop().
+        controller.request_stop_graceful()
+        app.processEvents()
+        assert vm.stopAfterGame is True
+        assert len(stop_calls) == 2
+        controller.request_stop_graceful()
+        app.processEvents()
+        assert len(stop_calls) == 3
+        assert controller._stop_after_game is False
+    finally:
+        controller.close()
+        app.processEvents()

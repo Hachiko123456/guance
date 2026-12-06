@@ -129,11 +129,11 @@ def test_observation_context_maps_relative_seats_and_counts():
     view = CanonicalPublicGameView("s", "g", 3, 2, 2, 1, 0, 5, 0,
         (0x13, 0x19), (27, 26, 2, 27), (lead,), lead, False)
     ctx = observation_context(view)
-    # The frame is GAME-ABSOLUTE in DANKS seats (the reflected wire frame:
-    # danks = (-wire) % 4; the DanKS engine advances play clockwise
-    # (+1) while the Guance state machine advances counter-clockwise (-1)).
+    # my_seat/last_player/history use reflected DANKS seats (danks = (-wire) % 4),
+    # while public_counts is actor-relative (me, next_opp, partner, prev_opp)
+    # matching DanKS V3 featurizer/pressure/tempo contract.
     assert ctx["my_seat"] == 2  # danks_seat(2) = 2
-    assert ctx["public_counts"] == [27, 27, 2, 26]
+    assert ctx["public_counts"] == [2, 26, 27, 27]
     assert ctx["current_kind"] == "Single" and ctx["current_size"] == 1
     assert ctx["last_player"] == 3  # danks_seat(1) = 3
     assert ctx["curRank"] == "5"
@@ -141,6 +141,35 @@ def test_observation_context_maps_relative_seats_and_counts():
     assert ctx["known_hand_cards"] == {"2": ["S3", "S9"]}
     assert ctx["history"] == [{"pos": 3, "kind": "Single", "rank": "8",
                                "cards": ["S8"]}]
+
+
+def test_observation_context_public_counts_seat_invariance():
+    """All 4 physical seats see identical relative (me, next_opp, partner, prev_opp) counts."""
+    from guance.contracts import CanonicalPublicGameView, PublicAction
+    from guance.infrastructure.model.danks_v3.vendor.danks.retrieval.context import build_context
+    from guance.infrastructure.model.danks_v3.vendor.danks.retrieval.pressure import pressure
+    from guance.infrastructure.model.danks_v3.vendor.danks.retrieval.tempo import build_tempo_context
+
+    # Relative counts we want every observer to see: me=10, next_opp=1, partner=8, prev_opp=15.
+    sigs = []
+    for my_wire in range(4):
+        remaining = [0, 0, 0, 0]
+        remaining[my_wire] = 10
+        remaining[(my_wire - 1) % 4] = 1   # next_opp (counter-clockwise in Guance)
+        remaining[(my_wire - 2) % 4] = 8   # partner
+        remaining[(my_wire - 3) % 4] = 15  # prev_opp
+        next_wire = (my_wire - 1) % 4
+        lead = PublicAction(1, next_wire, "play", (0x17,), 1, (next_wire - 1) % 4, 0)
+        view = CanonicalPublicGameView(
+            "s", "g", 3, my_wire, my_wire, next_wire, 0, 5, 0,
+            (0x13, 0x19), tuple(remaining), (lead,), lead, False,
+        )
+        ctx_dict = observation_context(view)
+        assert ctx_dict["public_counts"] == [10, 1, 8, 15]
+        ctx = build_context(ctx_dict)
+        tc = build_tempo_context(ctx)
+        sigs.append((round(pressure(ctx, "Single"), 6), round(tc.must_block, 6), round(tc.partner_min_steps, 6)))
+    assert len(set(sigs)) == 1 and sigs[0][0] == 1.0 and sigs[0][1] == 1.0
 
 
 def test_wire_level_labels_use_frozen_engine_labels():

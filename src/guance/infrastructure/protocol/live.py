@@ -36,6 +36,7 @@ _STRICT_SHAPES = {
         "3:0,4:0,5:0,6:0,7:2,8:0,9:0,11:2",
         "2:0,4:0,5:0,6:0,7:2,8:0,9:0,10:2,11:2",
         "2:0,3:0,4:0,5:0,6:0,7:2,8:0,9:0,10:2,11:2",
+        "3:0,4:0,5:0,6:0,7:2,8:0,9:0,10:2,11:2",
         "1:0,2:0,3:0,4:0,6:0,7:2,8:0,9:0,11:2",
         "1:0,2:0,4:0,6:0,7:2,8:0,9:0,11:2",
         "1:0,3:0,4:0,6:0,7:2,8:0,9:0,11:2",
@@ -43,20 +44,46 @@ _STRICT_SHAPES = {
     },
     3006: {
         "2:0,3:0,5:0", "2:0,5:0,6:2", "3:0,5:0",
+        "3:0,5:0,6:2", "3:0,4:0,5:0,6:2",
         "2:0,3:0,4:0,5:0", "2:0,4:0,5:0,6:2", "3:0,4:0,5:0",
         "2:0,3:0,5:0,6:2", "2:0,3:0,4:0,5:0,6:2", "2:0,4:0,5:0",
-        "2:0,5:0",
+        "2:0,5:0", "4:0,5:0", "4:0,5:0,6:2",
     },
     3011: {"1:0,2:0,3:2", "4:2,4:2,4:2,4:2"},
     3012: {"2:0,3:0,4:2,5:2,6:2", "3:0,4:2,5:2,6:2"},
-    3013: {"1:0,2:2,3:2,3:2", "1:0,2:2,3:2", "1:0,2:2,3:2,3:2,4:0"},
+    3013: {"1:0,2:2,3:2,3:2", "1:0,2:2,3:2", "1:0,2:2,3:2,3:2,4:0", "1:0,2:2,3:2,4:0"},
     3014: {"2:0,3:0,4:0,5:2", "3:0,4:0,5:2", "2:0,3:0,5:2"},
     3015: {"1:0,2:2,3:2,4:2,5:2,5:2", "1:0,2:2,3:2,4:2,5:2"},
-    3019: {"2:0,3:2", "3:2"},
+    3019: {"2:0,3:2", "3:2", "1:0,2:0", "1:0"},
 }
-_ENUM_5_9 = frozenset({1, 2, 5, 10, 15, 20})
+# Core field sets for live start/action/seat commands. Core fields remain
+# strictly validated against _STRICT_SHAPES and semantic invariants, whereas
+# unknown peripheral extension fields (e.g. server AI-hosting/badge flags such
+# as 3006.field8 or 3005.field13) are tolerated per proto3 forward-compatibility
+# and recorded as bounded payload-free diagnostic metadata on SourceMeta.
+_PERIPHERAL_TOLERANT_CORE_FIELDS: dict[int, frozenset[int]] = {
+    3004: frozenset({1, 2, 3, 4}),
+    3005: frozenset({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}),
+    3006: frozenset({2, 3, 4, 5, 6}),
+    3019: frozenset({1, 2, 3}),
+}
+_TURN_TIMER_MIN = 1
+_TURN_TIMER_MAX = 120
 _SENTINEL = (1 << 64) - 1
 _FIELD11_LENGTH_V20261014 = 20
+
+
+class ProtocolFrameError(ValueError):
+    """Protocol validation failure carrying bounded, payload-free diagnostic metadata."""
+
+    def __init__(self, message: str, *, command: int | None = None, shape: str = "") -> None:
+        super().__init__(message)
+        parts: list[str] = []
+        if isinstance(command, int):
+            parts.append(f"cmd={command}")
+        if shape and len(shape) <= 64 and all(ch in "0123456789:," for ch in shape):
+            parts.append(f"shape={shape}")
+        self.safe_protocol_detail = " ".join(parts)
 
 
 def _optional_3003_evidence(
@@ -183,12 +210,27 @@ def _group_shape(group: dict[int, list[tuple[int, int | bytes]]]) -> str:
                     for wire_type, _value in group[number])
 
 
-def _strict_shape(command: int, group: dict[int, list[tuple[int, int | bytes]]]) -> str:
-    shape = _group_shape(group)
+def _strict_shape(
+    command: int, group: dict[int, list[tuple[int, int | bytes]]]
+) -> tuple[str, str, str]:
+    full_shape = _group_shape(group)
     allowed = _STRICT_SHAPES.get(command)
-    if allowed is not None:
-        wire.require(shape in allowed, f"unsupported {command} group shape")
-    return shape
+    core_fields = _PERIPHERAL_TOLERANT_CORE_FIELDS.get(command)
+    if core_fields is not None:
+        core_group = {num: vals for num, vals in group.items() if num in core_fields}
+        peripheral_group = {num: vals for num, vals in group.items() if num not in core_fields}
+        core_shape = _group_shape(core_group)
+        peripheral_shape = _group_shape(peripheral_group)[:64]
+        if allowed is not None and core_shape not in allowed:
+            raise ProtocolFrameError(
+                f"unsupported {command} group shape", command=command, shape=full_shape
+            )
+        return full_shape, core_shape, peripheral_shape
+    if allowed is not None and full_shape not in allowed:
+        raise ProtocolFrameError(
+            f"unsupported {command} group shape", command=command, shape=full_shape
+        )
+    return full_shape, full_shape, ""
 
 
 def _default_zero_scalar(group: dict[int, list[tuple[int, int | bytes]]], number: int) -> int:
@@ -231,9 +273,29 @@ def _nested_transfer(blob: bytes, *, command: int) -> tuple[int, int, int]:
 
 
 def parse_command(command: int, group: dict[int, list[tuple[int, int | bytes]]], meta: SourceMeta) -> ProtocolEvent:
-    shape = _strict_shape(command, group)
+    full_shape, core_shape, peripheral_shape = _strict_shape(command, group)
+    meta_updates: dict[str, object] = {}
     if not meta.group_shape:
-        meta = replace(meta, command_variant=COMMAND_VARIANTS.get(command, 0), group_shape=shape)
+        meta_updates["command_variant"] = COMMAND_VARIANTS.get(command, 0)
+        meta_updates["group_shape"] = full_shape
+    if peripheral_shape and not meta.peripheral_fields:
+        meta_updates["peripheral_fields"] = peripheral_shape
+    if meta_updates:
+        meta = replace(meta, **meta_updates)
+    try:
+        return _parse_command_checked(command, group, core_shape, meta)
+    except ProtocolFrameError:
+        raise
+    except ValueError as exc:
+        raise ProtocolFrameError(str(exc), command=command, shape=full_shape) from None
+
+
+def _parse_command_checked(
+    command: int,
+    group: dict[int, list[tuple[int, int | bytes]]],
+    shape: str,
+    meta: SourceMeta,
+) -> ProtocolEvent:
     if command == 3001:
         hand = tuple(wire.packed_field(group, 2))
         wire.require(wire.scalar(group, 1) == len(hand) == 27, "invalid initial hand")
@@ -269,10 +331,18 @@ def parse_command(command: int, group: dict[int, list[tuple[int, int | bytes]]],
                      "unsupported 3004 constants")
         return StartEvent(first_seat=first_seat, first_seat_present=True, meta=meta)
     if command == 3019:
-        cards = _nested_field3_cards(group)
-        if cards is None or not cards or shape == "3:2":
+        if shape in {"1:0,2:0", "1:0"}:
+            if 2 in group:
+                seat = _required_scalar(group, 2)
+                wire.require(seat in range(4), "invalid candidate seat")
             return InformationalEvent(command=command, meta=meta)
-        seat = _required_scalar(group, 2)
+        cards = _nested_field3_cards(group)
+        if cards is None or not cards:
+            return InformationalEvent(command=command, meta=meta)
+        # Proto3 omits field 2 when candidate_seat == 0 (producing exact shape "3:2").
+        # Domain state still requires an exact 27-card deal multiset match before
+        # confirming the observer seat.
+        seat = _default_zero_scalar(group, 2)
         wire.require(seat in range(4), "invalid candidate seat")
         return OwnSeatCandidateEvent(
             candidate_seat=seat, candidate_seat_present=True, referenced_cards=cards, meta=meta,
@@ -296,7 +366,8 @@ def parse_command(command: int, group: dict[int, list[tuple[int, int | bytes]]],
         else:
             finish_rank = None
         wire.require(_required_scalar(group, 8) == 1, "unsupported 3005 field8")
-        wire.require(_required_scalar(group, 9) in _ENUM_5_9, "unsupported 3005 field9")
+        timer9 = _required_scalar(group, 9)
+        wire.require(_TURN_TIMER_MIN <= timer9 <= _TURN_TIMER_MAX, "unsupported 3005 field9")
         wire.require(len(wire.one_blob(group, 11)) == _FIELD11_LENGTH_V20261014, "unsupported 3005 field11")
         own_hand = _private_cards(group, 10)
         return ActionEvent(player=actor, kind="play", cards=cards, combo_type=combo,
@@ -313,7 +384,8 @@ def parse_command(command: int, group: dict[int, list[tuple[int, int | bytes]]],
             wire.require(type(reset_flag) is int and reset_flag in (1, 2), "invalid pass reset")
         else:
             reset_flag = None
-        wire.require(_required_scalar(group, 5) in _ENUM_5_9, "unsupported 3006 field5")
+        timer5 = _required_scalar(group, 5)
+        wire.require(_TURN_TIMER_MIN <= timer5 <= _TURN_TIMER_MAX, "unsupported 3006 field5")
         own_hand = _private_cards(group, 6)
         return ActionEvent(player=actor, kind="pass", cards=(), next_player=next_player,
                            reset_flag=reset_flag, own_hand_snapshot=own_hand, meta=meta)
@@ -411,7 +483,38 @@ def parse_aggregate(raw: bytes, meta: SourceMeta = SourceMeta()) -> tuple[Protoc
         outer = wire.fields(payload)
         command = wire.scalar(outer, 1)
         expected_variant = COMMAND_VARIANTS.get(command)
-        wire.require(expected_variant is not None, f"unrecognized live command: {command}")
+        if expected_variant is None:
+            # Unknown peripheral server command (e.g. post-game activity/status
+            # notifications such as cmd=3039). Validate outer protobuf framing so
+            # corrupt payloads still fail closed, then downgrade to an explicit
+            # unknown InformationalEvent so sibling core events (3005/3008) in
+            # the same aggregate are never discarded.
+            variant = 0
+            shape = ""
+            if 3 in outer:
+                wrapper = wire.fields(wire.one_blob(outer, 3))
+                if len(wrapper) == 1:
+                    variant = next(iter(wrapper))
+                    inner_vals = wrapper[variant]
+                    if (
+                        len(inner_vals) == 1
+                        and inner_vals[0][0] == 2
+                        and isinstance(inner_vals[0][1], bytes)
+                    ):
+                        try:
+                            shape = _group_shape(wire.fields(inner_vals[0][1]))
+                        except ValueError:
+                            shape = ""
+            source = replace(
+                meta,
+                sub_index=int(record["sub_index"]),
+                record_type=PB_RECORD_TYPE,
+                record_version=2,
+                command_variant=variant,
+                group_shape=shape,
+            )
+            events.append(InformationalEvent(command=command, unknown_command=True, meta=source))
+            continue
         wrapper = wire.fields(wire.one_blob(outer, 3))
         wire.require(set(wrapper) == {expected_variant}, "command/variant mismatch")
         group = wire.fields(wire.one_blob(wrapper, expected_variant))

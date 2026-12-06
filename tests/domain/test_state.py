@@ -320,7 +320,7 @@ def test_table_snapshot_is_available_after_deal_and_counts_full_deck() -> None:
     assert table["hand"] == sorted(hand)
     assert table["history"] == []
     assert table["finish_ranks_by_seat"] == [-1, -1, -1, -1]
-    assert table["counter_unseen_total"] == 108
+    assert table["counter_unseen_total"] == 81
     assert sum(row["total"] for row in table["card_counter"]) == 108
     assert sum(row["in_hand"] for row in table["card_counter"]) == 27
     assert all(row["played"] == 0 for row in table["card_counter"])
@@ -340,20 +340,22 @@ def test_counter_handles_jokers_level_and_deduplicates_physical_codes() -> None:
 
     assert by_rank[7] == {
         "rank": 7, "total": 8, "played": 1, "in_hand": 1,
-        "remaining": 7, "unseen": 7, "is_level": True,
+        "remaining": 6, "unseen": 6, "is_level": True,
     }
     assert by_rank[14]["total"] == 2
     assert by_rank[14]["in_hand"] == 1
-    assert by_rank[14]["unseen"] == 2
+    assert by_rank[14]["unseen"] == 1
     assert by_rank[15]["total"] == 2
     assert by_rank[15]["in_hand"] == 1
-    assert by_rank[15]["unseen"] == 2
+    assert by_rank[15]["unseen"] == 1
     assert min(row["unseen"] for row in rows) >= 0
-    assert sum(row["unseen"] for row in rows) == 107
+    assert sum(row["unseen"] for row in rows) == 104
 
 
-def test_own_public_play_decrements_public_remaining_once() -> None:
-    hand = tuple(full_deck()[:27])
+def test_own_play_keeps_outside_counter_unchanged_and_opponent_play_decrements() -> None:
+    deck = full_deck()
+    hand = tuple(deck[:27])
+    opponent_card = deck[27]
     state = GameState("counter")
     state.apply_deal(DealEvent(my_seat=-1, level=5, hand=hand))
     before = state.table_snapshot("session", 1.0)
@@ -363,13 +365,86 @@ def test_own_public_play_decrements_public_remaining_once() -> None:
         player=0, kind="play", cards=(hand[0],), combo_type=1,
         next_player=3, remaining_after=26,
     ))
-    after = state.table_snapshot("session", 2.0)
+    after_own = state.table_snapshot("session", 2.0)
 
-    assert before["counter_unseen_total"] == 108
-    assert after["counter_unseen_total"] == 107
-    rank_value = hand[0] & 0x0F
-    before_rank = next(row for row in before["card_counter"] if row["rank"] == rank_value)
-    after_rank = next(row for row in after["card_counter"] if row["rank"] == rank_value)
-    assert after_rank["in_hand"] == before_rank["in_hand"] - 1
-    assert after_rank["played"] == before_rank["played"] + 1
-    assert after_rank["unseen"] == before_rank["unseen"] - 1
+    assert before["counter_unseen_total"] == 81
+    assert after_own["counter_unseen_total"] == 81
+    own_rank = hand[0] & 0x0F
+    before_own_rank = next(row for row in before["card_counter"] if row["rank"] == own_rank)
+    after_own_rank = next(row for row in after_own["card_counter"] if row["rank"] == own_rank)
+    assert after_own_rank["in_hand"] == before_own_rank["in_hand"] - 1
+    assert after_own_rank["played"] == before_own_rank["played"] + 1
+    assert after_own_rank["unseen"] == before_own_rank["unseen"]
+
+    state.apply_action(ActionEvent(
+        player=3, kind="play", cards=(opponent_card,), combo_type=1,
+        next_player=2, remaining_after=26,
+    ))
+    after_opp = state.table_snapshot("session", 3.0)
+    assert after_opp["counter_unseen_total"] == 80
+    opp_rank = opponent_card & 0x0F
+    before_opp_rank = next(row for row in after_own["card_counter"] if row["rank"] == opp_rank)
+    after_opp_rank = next(row for row in after_opp["card_counter"] if row["rank"] == opp_rank)
+    assert after_opp_rank["played"] == before_opp_rank["played"] + 1
+    assert after_opp_rank["unseen"] == before_opp_rank["unseen"] - 1
+
+
+def test_3019_seat_zero_candidate_confirms_only_on_exact_deal_match() -> None:
+    from guance.domain.events import OwnSeatCandidateEvent
+
+    state = GameState("seat0-3019")
+    deck = full_deck()
+    hand = tuple(deck[:27])
+    state.apply_deal(DealEvent(my_seat=-1, level=2, hand=hand))
+
+    # Non-matching cards never confirm seat 0.
+    assert state.apply_own_seat_candidate(
+        OwnSeatCandidateEvent(
+            candidate_seat=0, candidate_seat_present=True, referenced_cards=tuple(deck[27:54]),
+        )
+    ) is False
+    assert state.my_seat == -1
+
+    # Exact 27-card deal multiset confirms seat 0 immediately.
+    assert state.apply_own_seat_candidate(
+        OwnSeatCandidateEvent(
+            candidate_seat=0, candidate_seat_present=True, referenced_cards=tuple(reversed(hand)),
+        )
+    ) is True
+    assert state.my_seat == 0
+    assert state.seat_confirmation_source == "3019"
+
+    # Conflicting later candidate still fails closed.
+    with pytest.raises(SeatConfirmationConflict):
+        state.apply_own_seat_candidate(
+            OwnSeatCandidateEvent(
+                candidate_seat=2, candidate_seat_present=True, referenced_cards=hand,
+            )
+        )
+
+
+def test_pass_with_matching_private_snapshot_confirms_unconfirmed_seat_and_rejects_mismatch() -> None:
+    deck = full_deck()
+    state, hand = _new_unconfirmed_state(first_seat=1)
+    # Seat 1 leads an opponent card; seat 0 (unconfirmed) passes with exact private hand snapshot.
+    state.apply_action(ActionEvent(
+        player=1, kind="play", cards=(deck[27],), combo_type=1,
+        next_player=0, remaining_after=26,
+    ))
+    assert state.my_seat == -1
+
+    # Mismatched private snapshot MUST still fail closed without mutating state.
+    with pytest.raises(StateError, match="own seat not confirmed for private snapshot"):
+        state.apply_action(ActionEvent(
+            player=0, kind="pass", next_player=3,
+            own_hand_snapshot=tuple(deck[54:81]),
+        ))
+    assert state.my_seat == -1
+
+    # Exact matching private snapshot confirms seat 0 cleanly.
+    state.apply_action(ActionEvent(
+        player=0, kind="pass", next_player=3,
+        own_hand_snapshot=hand,
+    ))
+    assert state.my_seat == 0
+    assert state.seat_confirmation_source == "inferred"

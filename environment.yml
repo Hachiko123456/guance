@@ -5,6 +5,6 @@ dependencies:
   - python=3.12
   - pip
   - pip:
-      - -e .[dev]
+      - -e .[dev,vision]
 variables:
   PYTHONNOUSERSITE: "1"

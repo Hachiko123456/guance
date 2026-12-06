@@ -263,7 +263,7 @@ body bytes (hex): 10 00 18 03 20 01 28 1A 30 01 3A 01 12
 | action.`12` | pass 标志存在性，与 `11` 必须二选一 |
 | event.`18` | settlement payload；当前读取其 `3` scalar |
 
-**已知实现缺口（B 与当前工作区均存在）：** `iter_replay_events()` 使用不被 `ActionEvent` 接受的 `source_index`/`trick` 关键字；结算创建缺少 `remaining_hands`；收集初始手牌但未产出 `DealEvent`；`observer_seat` 参数未使用。因此这段格式说明是解析研究参考，不宣称端到端历史恢复可用，也不提供“已通过 106 动作”等不可复核的发布保证。
+**当前实现边界：** `iter_replay_events()` 已修复 `ActionEvent`（`action_index`/`expected_trick`）与 `SettlementEvent`（`remaining_hands=()` 及 scalar/packed field `3`）构造签名并具备单元测试；因 `metadata` 中的级牌字段语义尚未核实，variant `11` 仅校验牌码而不自动产出 `DealEvent`，故仍不宣称端到端历史局恢复可用。
 
 ## 11. 校验分层与测试
 

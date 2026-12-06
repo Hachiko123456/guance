@@ -396,7 +396,7 @@ def split_ui(qapp: QApplication):
 
 @pytest.mark.parametrize(("layout", "width", "height", "columns"), [
     ("side", 440, 438, 8),
-    ("side", 520, 545, 8),
+    ("side", 520, 545, 15),
     ("side", 745, 800, 15),
     ("stacked", 900, 295, 15),
     ("stacked", 1080, 325, 15),
@@ -834,3 +834,499 @@ def test_settings_catalog_lists_selects_and_reports_problems(ui) -> None:
     assert problems.property("visible") is True
     assert "MANIFEST_INVALID" in str(problems.property("text"))
     assert "1 个不可用条目" in str(problems.property("text"))
+
+
+def test_card_counter_updates_in_place_without_recreating_tile_delegates(split_ui) -> None:
+    app, _engine, root, vm = split_ui
+    vm.apply_status({"phase": "ready", "running": True})
+    table = _table_fixture(2)
+    vm.apply_table_state(table)
+    _settle(app, 40)
+
+    counter = _child(root, "mainCardCounter")
+    before_cells = [_quick_named(counter, f"cardCounterCell-{rank}") for rank in range(1, 16)]
+    assert all(cell is not None for cell in before_cells)
+
+    # Trigger both an observation update and a counter value update.
+    vm.apply_observation(table)
+    updated = dict(table)
+    updated["state_version"] = 2
+    updated["card_counter"] = [dict(row) for row in table["card_counter"]]
+    updated["card_counter"][0]["remaining"] = 2
+    updated["card_counter"][0]["unseen"] = 2
+    updated["counter_unseen_total"] = 44
+    vm.apply_table_state(updated)
+    _settle(app, 40)
+
+    after_cells = [_quick_named(counter, f"cardCounterCell-{rank}") for rank in range(1, 16)]
+    assert after_cells == before_cells
+    assert _quick_named(counter, "cardCounterValue-1").property("text") == "2"
+    assert _child(counter, "cardCounterTotal").property("text") == "44"
+
+
+def test_display_hand_updates_in_place_without_recreating_card_delegates_on_opponent_turns(split_ui) -> None:
+    app, _engine, root, vm = split_ui
+    vm.apply_status({"phase": "ready", "running": True})
+    table = _table_fixture(2)
+    table["hand"] = list(full_deck()[:12])
+    vm.apply_table_state(table)
+    _settle(app, 40)
+
+    hand = _child(root, "displayHandFlow")
+    before_cards = [_quick_named(hand, f"displayHandCard-{idx}") for idx in range(12)]
+    assert all(card is not None for card in before_cards)
+
+    hand_signals: list[bool] = []
+    vm.handChanged.connect(lambda: hand_signals.append(True))
+
+    # Opponent plays a card -> tableChanged fires, but our hand did not change!
+    opponent_turn = dict(table)
+    opponent_turn["state_version"] = 2
+    opponent_turn["current_seat"] = 3
+    opponent_turn["remaining"] = [12, 20, 20, 19]
+    vm.apply_table_state(opponent_turn)
+    vm.apply_observation(opponent_turn)
+    _settle(app, 40)
+
+    assert hand_signals == []
+    after_cards = [_quick_named(hand, f"displayHandCard-{idx}") for idx in range(12)]
+    assert after_cards == before_cards
+
+    # Now our own hand shrinks by 2 cards -> remaining 10 delegates stay the same objects!
+    played_turn = dict(opponent_turn)
+    played_turn["state_version"] = 3
+    played_turn["hand"] = list(table["hand"][2:])
+    vm.apply_table_state(played_turn)
+    _settle(app, 40)
+
+    assert len(hand_signals) == 1
+    shrunk_cards = [_quick_named(hand, f"displayHandCard-{idx}") for idx in range(10)]
+    assert shrunk_cards == before_cards[:10]
+    assert all(card.property("visible") is True for card in shrunk_cards)
+    assert all(_quick_named(hand, f"displayHandCard-{idx}").property("visible") is False for idx in range(10, 12))
+
+
+def test_assistant_page_shows_compact_summary_and_stats_page_shows_detailed_win_stats(split_ui) -> None:
+    from guance.domain.win_stats import MatchRecord, build_win_stats_snapshot
+
+    app, _engine, root, vm = split_ui
+    root.resize(480, 620)
+    rec = MatchRecord(
+        session_id="s1", game_id="g1", recorded_at="2026-11-29T07:00:00+00:00",
+        model_id="danks-v3-phase2-s1-u000150", model_version="v12-p2",
+        level=2, won=True, grade_delta=3, tier="double_win",
+        my_rank=1, partner_rank=2, autoplay_used=True,
+    )
+    snap = build_win_stats_snapshot([rec], [rec], current_model_id="danks-v3-phase2-s1-u000150")
+    snap["by_level"] = [{"level": 2, "games": 1, "wins": 1, "win_rate_text": "100.0%"}]
+    snap["telemetry"] = {
+        "decisions": 5, "deferred": 1, "p50_ms": 110.0, "p95_ms": 210.0,
+        "summary_text": "推理 4 次 (P50 110ms · P95 210ms) · 未出建议 1 次",
+        "top_pauses": [],
+    }
+    vm.apply_win_stats(snap)
+    vm.set_win_stats_export_feedback("已导出：win-stats.csv")
+    _settle(app, 60)
+
+    # Assistant page stays clean: compact 1-line summary + jump button only.
+    mini_bar = _child(root, "winStatsMiniBar")
+    assert mini_bar.isVisible()
+    assert "1胜0负" in str(_quick_named(mini_bar, "winStatsQuickText").property("text"))
+    _click(_quick_named(mini_bar, "winStatsDetailsButton"))
+    _settle(app, 60)
+    assert vm.page == "stats"
+
+    # Dedicated StatsPage holds full detailed tiles, breakdown, telemetry, and action buttons.
+    stats_page = _child(root, "statsPage")
+    card = _quick_named(stats_page, "winStatsCard")
+    assert card.isVisible()
+    assert _quick_named(card, "winStatsSessionTileRate").property("text") == "100.0%"
+    assert _quick_named(card, "winStatsTotalTileRate").property("text") == "100.0%"
+    assert "双上 (+3)" in str(_quick_named(card, "winStatsLastResultText").property("text"))
+    assert "P50 110ms" in str(_quick_named(card, "winStatsTelemetryText").property("text"))
+    assert "已导出" in str(_quick_named(card, "winStatsExportFeedbackText").property("text"))
+    assert _quick_named(card, "winStatsByLevelFlow").property("visible") is True
+
+    reset_hits: list[bool] = []
+    clear_hits: list[bool] = []
+    export_hits: list[bool] = []
+    vm.winStatsResetSessionRequested.connect(lambda: reset_hits.append(True))
+    vm.winStatsClearAllRequested.connect(lambda: clear_hits.append(True))
+    vm.winStatsExportRequested.connect(lambda: export_hits.append(True))
+    _click(_quick_named(card, "winStatsExportButton"))
+    _click(_quick_named(card, "winStatsResetSessionButton"))
+    _click(_quick_named(card, "winStatsClearAllButton"))
+    assert export_hits == [True]
+    assert reset_hits == [True]
+    assert clear_hits == [True]
+
+
+def test_main_window_starts_compact_autofits_height_and_respects_manual_resize(split_ui) -> None:
+    app, _engine, root, vm = split_ui
+    _settle(app, 90)
+
+    # Starts compact (not half a 1920/2560 screen) in auto-fit mode.
+    assert root.property("mainSizeMode") == "fit"
+    assert int(root.width()) <= 520
+    idle_height = int(root.height())
+    assert idle_height <= 420
+
+    # Entering a live game with 27 cards auto-expands height cleanly to fit content.
+    table = _table_fixture(5)
+    table["hand"] = list(full_deck()[:27])
+    vm.apply_status({"phase": "ready", "running": True})
+    vm.apply_table_state(table)
+    vm.apply_observation(table)
+    _settle(app, 120)
+    assert root.property("mainSizeMode") == "fit"
+    assert int(root.height()) > idle_height
+    assert _child(root, "assistantPage").property("tight") is False
+
+    # Manual user resize switches to manual mode, emits save intent, and stays fixed.
+    saved: list[dict] = []
+    vm.mainLayoutSaveRequested.connect(lambda payload: saved.append(dict(payload)))
+    root.resize(410, 490)
+    _settle(app, 220)
+    assert root.property("mainSizeMode") == "manual"
+    assert int(root.width()) == 410 and int(root.height()) == 490
+    assert saved and saved[-1]["sizeMode"] == "manual" and saved[-1]["width"] == 410
+
+    # Re-enabling auto-fit returns to fit mode.
+    QMetaObject.invokeMethod(root, "enableAutoFit", Qt.ConnectionType.DirectConnection)
+    _settle(app, 100)
+    assert root.property("mainSizeMode") == "fit"
+
+
+def test_settings_model_dropdown_switches_models_and_shows_running_lock(ui) -> None:
+    app, _engine, root, vm = ui
+    vm.navigate("settings")
+    app.processEvents()
+
+    vm.set_catalog(
+        [_catalog_entry("model-v1"), _catalog_entry("model-v2")],
+        [],
+        "model-v2",
+        "默认最新：model-v2",
+        catalog_directory="D:/project/guance/local_data/models/catalog",
+        latest_model_id="model-v2",
+        options=[
+            {"model_id": "model-v2", "directory": "model-v2", "label": "model-v2（最新 · 2026-11-29）", "is_latest": True, "updated_date": "2026-11-29"},
+            {"model_id": "model-v1", "directory": "model-v1", "label": "model-v1（2026-11-22）", "is_latest": False, "updated_date": "2026-11-22"},
+        ],
+    )
+    _settle(app, 80)
+
+    combo = _child(root, "modelSelectorCombo")
+    assert combo.property("count") == 2
+    assert combo.property("currentIndex") == 0
+    assert combo.property("enabled") is True
+    assert _child(root, "useLatestModelButton").property("visible") is False
+    assert "local_data/models/catalog" in str(_child(root, "catalogDirectoryField").property("text"))
+    assert _child(root, "modelTechDetails").property("visible") is False
+
+    # Expanding technical details toggles visibility cleanly.
+    _click(_child(root, "modelDetailsToggleButton"))
+    app.processEvents()
+    assert _child(root, "modelTechDetails").property("visible") is True
+
+    # Activating another model in the dropdown emits catalogModelRequested.
+    requested: list[str] = []
+    vm.catalogModelRequested.connect(requested.append)
+    combo.setProperty("currentIndex", 1)
+    combo.activated.emit(1)
+    app.processEvents()
+    assert requested == ["model-v1"]
+
+    # When an older model is active, the "默认最新" quick button becomes visible and selects latest.
+    vm.set_catalog(
+        [_catalog_entry("model-v1"), _catalog_entry("model-v2")],
+        [],
+        "model-v1",
+        "catalog：model-v1",
+        catalog_directory="D:/project/guance/local_data/models/catalog",
+        latest_model_id="model-v2",
+        options=[
+            {"model_id": "model-v2", "directory": "model-v2", "label": "model-v2（最新 · 2026-11-29）", "is_latest": True, "updated_date": "2026-11-29"},
+            {"model_id": "model-v1", "directory": "model-v1", "label": "model-v1（2026-11-22）", "is_latest": False, "updated_date": "2026-11-22"},
+        ],
+    )
+    _settle(app, 80)
+    assert combo.property("currentIndex") == 1
+    use_latest = _child(root, "useLatestModelButton")
+    assert use_latest.property("visible") is True
+    _click(use_latest)
+    app.processEvents()
+    assert requested == ["model-v1", "model-v2"]
+
+    # Open catalog directory button emits openCatalogDirectoryRequested.
+    opened: list[bool] = []
+    vm.openCatalogDirectoryRequested.connect(lambda: opened.append(True))
+    _click(_child(root, "openCatalogDirButton"))
+    app.processEvents()
+    assert opened == [True]
+
+    # While running, the dropdown locks cleanly and surfaces the explicit hint.
+    vm.apply_status({"phase": "waiting", "running": True})
+    app.processEvents()
+    assert combo.property("enabled") is False
+    assert _child(root, "modelSwitchLockedHint").property("visible") is True
+
+
+def test_theme_toggle_and_settings_theme_buttons_emit_save_request(ui) -> None:
+    app, _engine, root, vm = ui
+    saved: list[str] = []
+    vm.themeSaveRequested.connect(saved.append)
+
+    assert vm.themeMode == "dark"
+    _click(_child(root, "themeQuickToggleButton"))
+    app.processEvents()
+    assert vm.themeMode == "light"
+    assert saved == ["light"]
+
+    vm.navigate("settings")
+    app.processEvents()
+    selector = _child(root, "themeModeSelector")
+    _click(_quick_named(selector, "themeSystemOption"))
+    app.processEvents()
+    assert vm.themeMode == "system"
+    assert saved == ["light", "system"]
+
+    _click(_quick_named(selector, "themeDarkOption"))
+    app.processEvents()
+    assert vm.themeMode == "dark"
+    assert saved == ["light", "system", "dark"]
+
+
+def test_stats_visual_cards_and_assistant_history_drawer_render_cleanly(ui) -> None:
+    app, _engine, root, vm = ui
+    root.resize(620, 820)
+    _settle(app, 60)
+
+    table = _table_fixture(5)
+    vm.apply_status({"phase": "ready", "running": True})
+    vm.apply_table_state(table)
+    vm.apply_observation(table)
+    vm.apply_advice({
+        **table,
+        "status": "ready",
+        "elapsed_ms": 42,
+        "candidates": [
+            {"kind": "pair", "cards": [5, 18], "claims": [5, 5], "score": 1.25},
+            {"kind": "pass", "cards": [], "score": -0.3},
+        ],
+    })
+    _settle(app, 60)
+
+    page = _child(root, "assistantPage")
+    drawer = _child(root, "handHistoryDrawer")
+    assert drawer.isVisible()
+    assert page.property("historyExpanded") is False
+    page.setProperty("historyExpanded", True)
+    _settle(app, 40)
+    assert page.property("historyExpanded") is True
+
+    vm.apply_win_stats({
+        "session": {"games": 8, "wins": 6, "losses": 2, "draws": 0, "win_rate": 75.0, "win_rate_text": "75.0%", "grade_sum_text": "+10", "mean_grade_text": "+1.25", "streak_label": "3连胜"},
+        "current_model_id": "guance-v3",
+        "current_model": {"games": 24, "wins": 17, "losses": 7, "draws": 0, "win_rate": 70.8, "win_rate_text": "70.8%", "grade_sum_text": "+22", "mean_grade_text": "+0.92"},
+        "total": {"games": 32, "wins": 21, "losses": 11, "draws": 0, "win_rate": 65.6, "win_rate_text": "65.6%", "grade_sum_text": "+26", "mean_grade_text": "+0.81", "autoplay_games": 18, "double_wins": 7, "single_wins": 9, "regular_wins": 5, "regular_losses": 3, "single_losses": 5, "double_losses": 3},
+        "last_result": "上一局：双下胜 (+3级)",
+        "trend": [
+            {"index": i + 1, "cum_grade": i * 2 - (i // 3) * 3, "grade_delta": 2 if i % 3 != 0 else -1, "outcome": "win" if i % 3 != 0 else "loss", "tier": "double_win" if i % 3 != 0 else "single_loss"}
+            for i in range(12)
+        ],
+        "recent_matches": [
+            {"match_id": "m1", "time_text": "12-01 22:15", "outcome": "win", "tier": "double_win", "rank_text": "头游", "grade_delta": 3, "grade_delta_text": "+3", "level": 5, "duration_text": "4m12s", "play_mode": "autoplay", "autoplay_pauses": 0, "model_id": "guance-v3"},
+            {"match_id": "m2", "time_text": "12-01 22:08", "outcome": "loss", "tier": "single_loss", "rank_text": "三游", "grade_delta": -2, "grade_delta_text": "-2", "level": 5, "duration_text": "3m45s", "play_mode": "assisted", "autoplay_pauses": 1, "model_id": "guance-v3"},
+        ],
+        "mode_comparison": {
+            "autoplay": {"games": 18, "wins": 12, "win_rate": 66.7, "win_rate_text": "66.7%", "mean_grade_text": "+0.94"},
+            "assisted": {"games": 14, "wins": 9, "win_rate": 64.3, "win_rate_text": "64.3%", "mean_grade_text": "+0.64"},
+        },
+        "combo_distribution": [
+            {"kind": "单张", "count": 48, "ratio": 0.38},
+            {"kind": "对子", "count": 32, "ratio": 0.25},
+            {"kind": "炸弹", "count": 12, "ratio": 0.095},
+        ],
+        "by_level": [
+            {"level": 2, "games": 6, "wins": 4, "win_rate": 66.7, "win_rate_text": "66.7%", "mean_grade_text": "+0.50"},
+            {"level": 5, "games": 10, "wins": 7, "win_rate": 70.0, "win_rate_text": "70.0%", "mean_grade_text": "+1.10"},
+        ],
+        "by_model": [
+            {"model_id": "guance-v3", "games": 24, "wins": 17, "win_rate": 70.8, "win_rate_text": "70.8%", "mean_grade_text": "+0.92"},
+        ],
+        "telemetry": {
+            "total_turns": 240, "my_turns": 120, "avg_inference_ms": 38.4, "p95_inference_ms": 72.0,
+            "autoplay_turns": 84, "autoplay_completed": 80, "autoplay_paused": 4,
+            "pass_rate": 28.0, "top_pauses": [{"reason": "hand_mismatch", "count": 2}],
+        },
+        "storage_error": "",
+    })
+    vm.navigate("stats")
+    _settle(app, 80)
+    assert _child(root, "statsPage").isVisible()
+    assert _child(root, "winStatsCard").isVisible()
+    assert _child(root, "winStatsTrendChart").isVisible()
+
+
+def test_recoverable_game_paused_surfaces_amber_banner_and_floating_hud_alert(ui) -> None:
+    app, _engine, root, vm = ui
+    vm.apply_status({"running": True, "connected": True, "phase": "ready"})
+    vm.apply_table_state({
+        "session_id": "s1", "game_id": "game-0037", "state_version": 28,
+        "phase": "active", "level": 11, "my_seat": 1, "first_seat": 2,
+        "current_seat": 1, "seat_confirmed": True, "hand": [0x31, 0x32],
+        "remaining": [25, 16, 12, 26], "history": [],
+    })
+    vm.set_floating(True)
+    _settle(app, 60)
+
+    floating_win = _child(root, "floatingAdviceWindow")
+    floating_badge = _child(floating_win, "floatingStatusBadge")
+    assert floating_badge.property("text") == "对局中"
+    assert _child(root, "statusErrorBanner").property("visible") is False
+    assert _child(floating_win, "floatingErrorBanner").property("visible") is False
+
+    # Recoverable mid-game sync failure must clear stale board and surface prominent warning banners.
+    vm.apply_status({
+        "phase": "game_paused",
+        "tone": "warning",
+        "error_message": "protocol frame rejected",
+        "error_code": "protocol_rejected",
+        "game_id": "game-0037",
+        "diagnostics": {
+            "primary_error": "protocol_rejected",
+            "protocol_detail": "cmd=3005 shape=4:0",
+        },
+    })
+    _settle(app, 60)
+
+    assert vm.phase == "game_paused"
+    assert vm.statusTone == "warning"
+    assert vm.boardAvailable is False
+    assert vm.myTurn is False
+    assert vm.statusLabel == "同步异常"
+    assert "本局协议数据未通过校验" in vm.lastError
+
+    banner = _child(root, "statusErrorBanner")
+    banner_txt = _child(root, "statusErrorText")
+    guide = _child(root, "waitingConnectionGuide")
+    assert banner.property("visible") is True
+    assert "本局协议数据未通过校验" in str(banner_txt.property("text"))
+    assert guide.property("visible") is False
+
+    assert floating_badge.property("text") == "同步异常"
+    assert floating_badge.property("tone") == "warning"
+    float_banner = _child(floating_win, "floatingErrorBanner")
+    float_txt = _child(floating_win, "floatingErrorText")
+    assert float_banner.property("visible") is True
+    assert "本局协议数据未通过校验" in str(float_txt.property("text"))
+
+    # Next fresh deal clears error banners cleanly.
+    vm.apply_table_state({
+        "session_id": "s1", "game_id": "game-0038", "state_version": 1,
+        "phase": "waiting_start", "level": 2, "my_seat": -1, "first_seat": -1,
+        "current_seat": -1, "seat_confirmed": False, "hand": [0x31],
+        "remaining": [27, 27, 27, 27], "history": [],
+    })
+    vm.apply_status({
+        "phase": "waiting_start", "running": True, "connected": True,
+        "error_message": "", "error_code": "",
+    })
+    _settle(app, 60)
+    assert banner.property("visible") is False
+    assert float_banner.property("visible") is False
+    assert vm.lastError == ""
+
+
+def test_single_row_overlapped_hand_combat_counter_and_zero_scroll_layout(split_ui) -> None:
+    app, _engine, root, vm = split_ui
+    root.resize(560, 680)
+    vm.apply_status({"phase": "ready", "running": True})
+    table = _table_fixture(6)
+    table["hand"] = list(full_deck()[:27])
+    table["card_counter"][0]["remaining"] = 0
+    table["card_counter"][0]["unseen"] = 0
+    vm.apply_table_state(table)
+    vm.apply_observation(table)
+    vm.apply_advice({
+        **table,
+        "status": "ready",
+        "elapsed_ms": 35,
+        "candidates": [
+            {"kind": "play", "cards": table["hand"][i:i + 5]} for i in range(5)
+        ],
+    })
+    _settle(app, 120)
+
+    # 1. Zero-scroll viewport: mouse wheel / drag disabled & full 27-card Top-5 fits in 680px.
+    viewport = _child(root, "assistantGameViewport")
+    assert viewport.property("interactive") is False
+    base_content_h = float(viewport.property("contentHeight"))
+    assert base_content_h <= float(viewport.height()) + 1
+
+    # Expanding trick history uses a floating Popup instead of stretching page contentHeight.
+    page = _child(root, "assistantPage")
+    page.setProperty("historyExpanded", True)
+    _settle(app, 50)
+    assert float(viewport.property("contentHeight")) == base_content_h
+    page.setProperty("historyExpanded", False)
+
+    # 2. Combat-order CardCounter (大王 -> 小王 -> 2 -> A -> K ... -> 3) in 1 row of 15 columns.
+    counter = _child(root, "mainCardCounter")
+    grid = _child(counter, "cardCounterGrid")
+    assert grid.property("columns") == 15
+    cells = [item for item in grid.childItems() if item.objectName().startswith("cardCounterCell-")]
+    cells_sorted = sorted(cells, key=lambda c: (round(c.y()), round(c.x())))
+    labels = [str(_quick_named(cell, f"cardCounterRank-{cell.objectName().split('-')[1]}").property("text")) for cell in cells_sorted]
+    assert labels == ["大王", "小王", "2", "A", "K", "Q", "J", "10", "9", "8", "7", "6", "5", "4", "3"]
+    zero_cell = _quick_named(counter, "cardCounterCell-1")
+    live_cell = _quick_named(counter, "cardCounterCell-2")
+    assert float(zero_cell.property("opacity")) < 0.5
+    assert float(live_cell.property("opacity")) == 1.0
+
+    # 3. Tencent Daguandan single-row overlapped hand strip: all 27 cards on 1 line, highlighted pop up.
+    hand = _child(root, "displayHandFlow")
+    cards = [_quick_named(hand, f"displayHandCard-{i}") for i in range(27)]
+    assert all(c is not None and c.isVisible() for c in cards)
+    xs = [float(c.x()) for c in cards]
+    assert xs == sorted(xs) and len(set(xs)) == 27
+    highlighted = [c for c in cards if bool(c.property("highlighted"))]
+    normal = [c for c in cards if not bool(c.property("highlighted"))]
+    assert len(highlighted) == 5 and len(normal) == 22
+    assert len({round(float(c.y())) for c in normal}) == 1
+    assert all(float(h.y()) < float(normal[0].y()) for h in highlighted)
+    for idx, card in enumerate(cards):
+        rank = _quick_named(card, "cardRank")
+        suit = _quick_named(card, "cardSuit")
+        exposed = float(cards[idx + 1].x() - card.x()) if idx < 26 else float(card.width())
+        assert rank.x() + rank.width() <= exposed + 1.5
+        assert suit.x() + suit.width() <= exposed + 1.5
+
+
+def test_qml_exit_teardown_produces_zero_null_viewmodel_typeerrors() -> None:
+    """Destroying QML via _destroy_qml_engine before viewModel dies must emit zero
+    null-property TypeErrors and zero QObject::disconnect nullptr warnings."""
+    import gc
+    import shiboken6
+    from PySide6.QtCore import qInstallMessageHandler
+    from guance.bootstrap import _destroy_qml_engine
+
+    app = QApplication.instance() or QApplication([])
+    gc.collect()
+    app.processEvents()
+    msgs: list[str] = []
+    previous = qInstallMessageHandler(lambda _t, _c, m: msgs.append(str(m)))
+    try:
+        vm = GuanceViewModel()
+        engine = create_ui(app, vm)
+        _settle(app, 60)
+        _destroy_qml_engine(app, engine)
+        del engine
+        gc.collect()
+        shiboken6.delete(vm)
+    finally:
+        qInstallMessageHandler(previous)
+
+    bad = [m for m in msgs if "TypeError" in m or "QObject::disconnect" in m]
+    assert bad == [], f"Unexpected QML teardown warnings: {bad[:5]}"

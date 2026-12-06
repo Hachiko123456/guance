@@ -820,3 +820,63 @@ def test_active_document_under_junction_catalog_fails_closed_on_startup(tmp_path
     finally:
         controller.close()
         app.processEvents()
+
+
+def test_latest_catalog_initial_model_and_dropdown_switch_persists(tmp_path, monkeypatch, app):
+    import os
+
+    catalog_root = tmp_path / "models" / "catalog"
+    older = write_bundle(catalog_root / "v1-dir", model_id="model-v1")
+    newer = write_bundle(catalog_root / "v2-dir", model_id="model-v2")
+    for p in older.rglob("*"):
+        os.utime(p, (1_700_000_000, 1_700_000_000))
+    os.utime(older, (1_700_000_000, 1_700_000_000))
+    for p in newer.rglob("*"):
+        os.utime(p, (1_760_000_000, 1_760_000_000))
+    os.utime(newer, (1_760_000_000, 1_760_000_000))
+
+    controller, vm, clients, paths, catalog = build(
+        tmp_path,
+        monkeypatch,
+        catalog_root=catalog_root,
+        initial_packaged_model=newer,
+    )
+    try:
+        assert not catalog.active_file.exists()
+        assert controller.requested_source == newer
+        assert vm.catalogDirectory == str(catalog_root)
+        assert vm.latestCatalogModelId == "model-v2"
+        assert vm.activeModelId == "model-v2"
+        assert "默认最新" in vm.activeModelSummary
+        assert [opt["model_id"] for opt in vm.catalogOptions] == ["model-v2", "model-v1"]
+        assert vm.catalogOptions[0]["is_latest"] is True
+        assert "最新" in vm.catalogOptions[0]["label"]
+        assert "v1-dir" in vm.catalogOptions[1]["label"]
+
+        # Switching via dropdown/catalog to the older model persists active_model.json.
+        controller.select_catalog_model("model-v1")
+        controller._model.start()
+        clients[-1].ready()
+        app.processEvents()
+        assert vm.activeModelId == "model-v1"
+        assert vm.latestCatalogModelId == "model-v2"
+        doc = load_active_selection(catalog.active_file)
+        assert doc is not None and doc.kind == "catalog" and doc.model_id == "model-v1"
+    finally:
+        controller.close()
+        app.processEvents()
+
+    # Restart honors the user's explicit dropdown choice instead of overriding with latest.
+    restarted, vm2, _, _, _ = build(
+        tmp_path,
+        monkeypatch,
+        catalog_root=catalog_root,
+        initial_packaged_model=newer,
+    )
+    try:
+        assert restarted.requested_source == older
+        assert vm2.activeModelId == "model-v1"
+        assert vm2.latestCatalogModelId == "model-v2"
+    finally:
+        restarted.close()
+        app.processEvents()

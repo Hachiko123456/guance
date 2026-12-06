@@ -250,7 +250,7 @@ def test_state_update_exposes_unconfirmed_table_before_first_own_play(monkeypatc
     assert deal_state.data["table"]["phase"] == "waiting_start"
     assert deal_state.data["table"]["my_seat"] == -1
     assert deal_state.data["table"]["seat_confirmed"] is False
-    assert deal_state.data["table"]["counter_unseen_total"] == 108
+    assert deal_state.data["table"]["counter_unseen_total"] == 81
 
     _feed(engine, b"start", 2)
     opponent_updates = _feed(engine, b"opponent", 3)
@@ -258,6 +258,7 @@ def test_state_update_exposes_unconfirmed_table_before_first_own_play(monkeypatc
     assert table["current_seat"] == 0
     assert table["my_seat"] == -1
     assert table["seat_confirmed"] is False
+    assert table["counter_unseen_total"] == 80
     assert table["history"][0]["player"] == 1
     assert engine.latest_observation is None
 
@@ -282,7 +283,7 @@ def test_new_deal_resets_table_counter_and_history_for_next_game(monkeypatch) ->
     assert second["level"] == 9
     assert second["hand"] == sorted(hand_two)
     assert second["history"] == []
-    assert second["counter_unseen_total"] == 108
+    assert second["counter_unseen_total"] == 81
 
 
 def test_3003_evidence_updates_display_table_without_advancing_game_state(monkeypatch) -> None:
@@ -310,3 +311,233 @@ def test_3003_evidence_updates_display_table_without_advancing_game_state(monkey
         "reported_flag": 1,
     }
     assert not any(update.kind == "observation" for update in updates)
+
+
+def test_recoverable_session_auto_recovers_on_next_fresh_deal_but_stays_strict_on_transport_errors(
+    monkeypatch,
+) -> None:
+    hand_one = tuple(full_deck()[:27])
+    hand_two = tuple(full_deck()[27:54])
+    events: dict[bytes, tuple[object, ...]] = {
+        b"deal-1": (DealEvent(my_seat=-1, level=5, hand=hand_one),),
+        b"start-1": (StartEvent(first_seat=1),),
+        b"unknown-3039": (InformationalEvent(command=3039, unknown_command=True),),
+        b"non-deal": (StartEvent(first_seat=2),),
+        b"deal-2": (DealEvent(my_seat=-1, level=6, hand=hand_two),),
+        b"deal-3": (DealEvent(my_seat=-1, level=7, hand=hand_one),),
+    }
+
+    def fake_parser(payload: bytes, _meta):
+        if payload == b"bad-frame":
+            raise ValueError("unexpected field")
+        return events[payload]
+
+    monkeypatch.setattr("guance.domain.session.parse_aggregate", fake_parser)
+
+    # 1. Live desktop mode (recover_paused_on_next_deal=True)
+    live = SessionEngine("live", recover_paused_on_next_deal=True)
+    _feed(live, b"deal-1", 1)
+    _feed(live, b"start-1", 2)
+
+    # Unknown peripheral command emits a diagnostic update without pausing or disturbing state.
+    diag = _feed(live, b"unknown-3039", 3)
+    assert not live.paused
+    assert live.state is not None and live.state.phase == "active"
+    assert any(
+        u.kind == "diagnostic"
+        and u.error_code == "unknown_live_command"
+        and u.data.get("command") == 3039
+        for u in diag
+    )
+
+    # Game-scoped protocol rejection pauses the broken game with recoverable metadata.
+    err = _feed(live, b"bad-frame", 4)
+    assert live.paused
+    assert err[0].kind == "error" and err[0].error_code == "protocol_rejected"
+    assert err[0].data.get("scope") == "game"
+    assert err[0].data.get("recover_on_next_deal") is True
+
+    # Non-deal frames while paused stay fail-closed.
+    still_paused = _feed(live, b"non-deal", 5)
+    assert live.paused
+    assert still_paused[0].error_code == "engine_paused"
+
+    # A brand-new DealEvent cleanly recovers for game-0002.
+    recovered = _feed(live, b"deal-2", 6)
+    assert not live.paused
+    assert live.state is not None
+    assert live.state.game_id == "game-0002"
+    assert live.state.phase == "waiting_start"
+    assert any(
+        u.kind == "diagnostic"
+        and u.error_code == "session_auto_recovered"
+        and u.data.get("previous_error_code") == "protocol_rejected"
+        for u in recovered
+    )
+
+    # Fatal transport error (unknown frame direction) must NEVER auto-recover on a later deal.
+    fatal = live.feed(SourceFrame(
+        host="hlxyxws.huanle.qq.com", payload=b"deal-3", received_at=7.0,
+        connection_id="connection-1", sequence=7, direction="unknown",
+    ))
+    assert live.paused and fatal[0].error_code == "frame_direction_unknown"
+    after_fatal = _feed(live, b"deal-3", 8)
+    assert live.paused
+    assert after_fatal[0].error_code == "engine_paused"
+
+    # 2. Default strict mode (recover_paused_on_next_deal=False) never auto-recovers.
+    strict = SessionEngine("strict")
+    _feed(strict, b"deal-1", 1)
+    _feed(strict, b"bad-frame", 2)
+    assert strict.paused
+    strict_after = _feed(strict, b"deal-2", 3)
+    assert strict.paused
+    assert strict_after[0].error_code == "engine_paused"
+
+
+def test_confirm_my_seat_from_active_turn_handles_lead_follow_and_fail_closed_conflict(
+    monkeypatch,
+) -> None:
+    deck = full_deck()
+    hand = tuple(deck[:27])
+    other_card = deck[27]
+    own_card = hand[0]
+    events = {
+        b"deal": (DealEvent(my_seat=-1, level=7, hand=hand),),
+        b"start-lead": (StartEvent(first_seat=3),),
+        b"start-other": (StartEvent(first_seat=0),),
+        b"other-play": (ActionEvent(
+            player=0, kind="play", cards=(other_card,), combo_type=1,
+            next_player=3, remaining_after=26,
+        ),),
+        b"conflict-play": (ActionEvent(
+            player=2, kind="play", cards=(own_card,), combo_type=1,
+            next_player=1, remaining_after=26,
+        ),),
+    }
+
+    # 1. Opening lead without pre-start 3019: confirms my_seat=3, emits observation, notifies observer.
+    observed_versions: list[int] = []
+    monkeypatch.setattr("guance.domain.session.parse_aggregate", lambda payload, _m: events[payload])
+    eng_lead = SessionEngine(
+        "s-lead",
+        event_observer=lambda _ev, st, _sid: observed_versions.append(st.state_version),
+    )
+    _feed(eng_lead, b"deal", 1)
+    _feed(eng_lead, b"start-lead", 2)
+    assert eng_lead.state is not None and eng_lead.state.my_seat == -1
+    sv = eng_lead.state.state_version
+    # Stale state_version or mismatched free_lead are ignored benignly without pausing.
+    assert eng_lead.confirm_my_seat_from_active_turn(
+        expected_game_id=eng_lead.state.game_id,
+        expected_state_version=sv + 99,
+        expected_free_lead=True,
+    ) == []
+    assert eng_lead.confirm_my_seat_from_active_turn(
+        expected_game_id=eng_lead.state.game_id,
+        expected_state_version=sv,
+        expected_free_lead=False,
+    ) == []
+    assert not eng_lead.paused and eng_lead.state.my_seat == -1
+
+    ups = eng_lead.confirm_my_seat_from_active_turn(
+        expected_game_id=eng_lead.state.game_id,
+        expected_state_version=sv,
+        expected_free_lead=True,
+        captured_at=10.0,
+    )
+    assert eng_lead.state.my_seat == 3
+    assert any(u.kind == "observation" and u.observation.my_seat == 3 for u in ups)
+    assert observed_versions[-1] == eng_lead.state.state_version
+
+    # 2. First follow turn without pre-start 3019 (first_seat=0 played, now current_seat=3).
+    eng_follow = SessionEngine("s-follow")
+    _feed(eng_follow, b"deal", 1)
+    _feed(eng_follow, b"start-other", 2)
+    _feed(eng_follow, b"other-play", 3)
+    assert eng_follow.state is not None and eng_follow.state.my_seat == -1
+    assert eng_follow.state.current_seat == 3 and eng_follow.state.free_lead is False
+    ups2 = eng_follow.confirm_my_seat_from_active_turn(
+        expected_game_id=eng_follow.state.game_id,
+        expected_state_version=eng_follow.state.state_version,
+        expected_free_lead=False,
+        captured_at=20.0,
+    )
+    assert eng_follow.state.my_seat == 3
+    assert any(u.kind == "observation" and u.observation.my_seat == 3 for u in ups2)
+
+    # 3. Fail-closed protection: if another seat plays a card from our dealt hand, pause with conflict!
+    eng_bad = SessionEngine("s-bad")
+    _feed(eng_bad, b"deal", 1)
+    _feed(eng_bad, b"start-other", 2)
+    _feed(eng_bad, b"other-play", 3)
+    # Mistakenly confirm seat 3 (actually our hand belongs to seat 2), seat 3 passes, seat 2 plays own_card.
+    eng_bad.confirm_my_seat_from_active_turn(
+        expected_game_id=eng_bad.state.game_id,
+        expected_state_version=eng_bad.state.state_version,
+        expected_free_lead=False,
+    )
+    assert eng_bad.state.my_seat == 3
+    events[b"pass3"] = (ActionEvent(player=3, kind="pass", cards=(), next_player=2),)
+    _feed(eng_bad, b"pass3", 4)
+    assert not eng_bad.paused
+    conflict = _feed(eng_bad, b"conflict-play", 5)
+    assert eng_bad.paused and conflict[0].error_code == "manual_seat_conflict"
+
+
+def test_live_desktop_recovers_after_midgame_client_close_and_reopen_on_new_deal(
+    monkeypatch,
+) -> None:
+    """Closing and reopening the game client mid-game recovers cleanly on the next fresh DealEvent."""
+    hand_one = tuple(full_deck()[:27])
+    hand_two = tuple(full_deck()[27:54])
+    events: dict[bytes, tuple[object, ...]] = {
+        b"deal-1": (DealEvent(my_seat=-1, level=3, hand=hand_one),),
+        b"start-1": (StartEvent(first_seat=0),),
+        b"reopen-non-deal": (StartEvent(first_seat=2),),
+        b"deal-2": (DealEvent(my_seat=-1, level=4, hand=hand_two),),
+        b"start-2": (StartEvent(first_seat=1),),
+    }
+    monkeypatch.setattr("guance.domain.session.parse_aggregate", lambda p, _m: events[p])
+
+    # Case A: Reopened client sends a non-deal frame first -> fail-closed pause, then recovers on DealEvent.
+    live_a = SessionEngine("live-a", recover_paused_on_next_deal=True)
+    _feed(live_a, b"deal-1", 1, "conn-old")
+    _feed(live_a, b"start-1", 2, "conn-old")
+    paused_ups = _feed(live_a, b"reopen-non-deal", 1, "conn-new")
+    assert live_a.paused
+    assert paused_ups[0].error_code == "capture_paused"
+    assert paused_ups[0].data.get("recover_on_next_deal") is True
+
+    still_paused = _feed(live_a, b"reopen-non-deal", 2, "conn-new")
+    assert live_a.paused and still_paused[0].error_code == "engine_paused"
+
+    rec_a = _feed(live_a, b"deal-2", 3, "conn-new")
+    assert not live_a.paused
+    assert live_a.state is not None and live_a.state.game_id == "game-0002"
+    assert any(
+        u.kind == "diagnostic"
+        and u.error_code == "session_auto_recovered"
+        and u.data.get("previous_error_code") == "capture_paused"
+        for u in rec_a
+    )
+    _feed(live_a, b"start-2", 4, "conn-new")
+    assert live_a.state.phase == "active"
+
+    # Case B: Reopened client's very first server frame is already a fresh DealEvent -> recovers immediately!
+    live_b = SessionEngine("live-b", recover_paused_on_next_deal=True)
+    _feed(live_b, b"deal-1", 1, "conn-old")
+    _feed(live_b, b"start-1", 2, "conn-old")
+    rec_b = _feed(live_b, b"deal-2", 1, "conn-new")
+    assert not live_b.paused
+    assert live_b.state is not None and live_b.state.game_id == "game-0002"
+    assert any(u.error_code == "session_auto_recovered" for u in rec_b)
+    _feed(live_b, b"start-2", 2, "conn-new")
+    assert live_b.state.phase == "active"
+
+    # Case C: Default strict mode (recover_paused_on_next_deal=False) remains permanently fail-closed.
+    strict = SessionEngine("strict")
+    _feed(strict, b"deal-1", 1, "conn-old")
+    _feed(strict, b"start-1", 2, "conn-old")
+    strict_ups = _feed(strict, b"deal-2", 1, "conn-new")
+    assert strict.paused and strict_ups[0].error_code == "capture_paused"

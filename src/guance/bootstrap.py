@@ -6,9 +6,10 @@ import os
 from pathlib import Path
 import sys
 from typing import Any
+from uuid import uuid4
 
 from PySide6 import __version__ as PYSIDE_VERSION
-from PySide6.QtCore import QTimer, qInstallMessageHandler, qVersion
+from PySide6.QtCore import QCoreApplication, QEvent, QTimer, qInstallMessageHandler, qVersion
 from PySide6.QtGui import QFont, QIcon
 from PySide6.QtWidgets import QApplication
 import shiboken6
@@ -16,6 +17,36 @@ import shiboken6
 from .config import app_paths, ensure_app_paths
 from .presentation.app import create_ui
 from .presentation.viewmodel import GuanceViewModel
+
+
+def _destroy_qml_engine(app: Any, engine: Any) -> None:
+    """Synchronously destroy QML roots and engine while viewModel is still alive.
+
+    ``QObject.deleteLater()`` is loop-level gated and can remain deferred across
+    shutdown until Python frees ``viewModel``, causing dozens of null-property
+    ``TypeError`` and ``QObject::disconnect`` warnings. Deleting QML roots and
+    the engine synchronously via ``shiboken6.delete`` ensures every QML binding
+    and ``Connections`` object is torn down before ``viewModel`` is released.
+    """
+    if engine is None or not shiboken6.isValid(engine):
+        return
+    for obj in list(engine.rootObjects()):
+        try:
+            if shiboken6.isValid(obj):
+                obj.close()
+                shiboken6.delete(obj)
+        except Exception:
+            pass
+    try:
+        if shiboken6.isValid(engine):
+            shiboken6.delete(engine)
+    except Exception:
+        pass
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    try:
+        app.processEvents()
+    except Exception:
+        pass
 
 
 def _runtime_factory(paths, *, on_frame, on_status, options, diagnostics):
@@ -222,7 +253,32 @@ def _run_frozen_smoke(args: Any) -> int:
     try:
         return int(app.exec())
     finally:
+        _destroy_qml_engine(app, engine)
         qInstallMessageHandler(previous_handler)
+
+
+def _discover_dev_rules_source(root_dir: Path) -> Path | None:
+    """In unfrozen source runs, locate a verified local DanKS rules directory if available."""
+    if getattr(sys, "frozen", False):
+        return None
+    from .infrastructure.model.marvel_v2.rules_oracle import (
+        RulesOracleError,
+        VerifiedGuandanRulesOracle,
+    )
+
+    candidates = (
+        root_dir / "release" / "Guance" / "_internal" / "danks_runtime" / "rules",
+        root_dir / "build" / "acceptance" / "windows-live-exe-20261122" / "rules-source",
+    )
+    for candidate in candidates:
+        if not candidate.is_dir():
+            continue
+        try:
+            VerifiedGuandanRulesOracle(candidate)
+        except (RulesOracleError, OSError):
+            continue
+        return candidate
+    return None
 
 
 def create_live_controller(vm: GuanceViewModel, paths: dict[str, Path], *, model_client_factory=None):
@@ -235,24 +291,57 @@ def create_live_controller(vm: GuanceViewModel, paths: dict[str, Path], *, model
     from .infrastructure.model.client import default_client_factory
     from .infrastructure.model.marvel_v2.decision_request import project_confirmed_decision
     from .infrastructure.protocol.live import GAME_HOST, parse_aggregate
+    from .infrastructure.storage import SqliteWinStatsStore
     from .infrastructure.model.package_assets import (
         DANKS_BUNDLE_DIR_NAME, DANKS_RULES_DIR_NAME, DANKS_RUNTIME_DIR_NAME,
         SOURCE_ENV, seed_packaged_catalog_bundles,
     )
-    _catalog_seed = seed_packaged_catalog_bundles(paths)
+    _catalog_seed = seed_packaged_catalog_bundles(paths, include_source=True)
     capture_capability, _capture_helper = _capture_helper_status(paths)
+    catalog = ModelCatalog(
+        paths.get("catalog_dir", paths["models_dir"] / "catalog"),
+        paths.get("active_model_file", paths["models_dir"] / "active_model.json"),
+        root=paths["models_dir"],
+    )
     initial_packaged_model = None
-    rules_source = os.environ.get(SOURCE_ENV, "").strip() or None
+    try:
+        latest = catalog.latest_entry()
+        if latest is not None:
+            initial_packaged_model = latest.source
+    except Exception:
+        initial_packaged_model = None
+    rules_source: str | Path | None = os.environ.get(SOURCE_ENV, "").strip() or None
     danks_runtime = paths["root_dir"] / DANKS_RUNTIME_DIR_NAME
     if danks_runtime.is_dir():
-        initial_packaged_model = (
-            paths["root_dir"] / "data" / "models" / "catalog" / DANKS_BUNDLE_DIR_NAME
-        )
+        if initial_packaged_model is None:
+            catalog_root = paths["root_dir"] / "data" / "models" / "catalog"
+            packaged_bundles = (
+                sorted(
+                    (
+                        item
+                        for item in catalog_root.iterdir()
+                        if item.is_dir() and (item / "manifest.json").is_file()
+                    ),
+                    key=lambda item: item.stat().st_mtime_ns,
+                    reverse=True,
+                )
+                if catalog_root.is_dir()
+                else []
+            )
+            preferred_phase2 = catalog_root / "danks-v3-phase2-s1-u000150"
+            if packaged_bundles:
+                initial_packaged_model = packaged_bundles[0]
+            elif preferred_phase2.is_dir():
+                initial_packaged_model = preferred_phase2
+            else:
+                initial_packaged_model = catalog_root / DANKS_BUNDLE_DIR_NAME
         if rules_source is None and capture_capability == "available":
             rules_source = danks_runtime / DANKS_RULES_DIR_NAME
+    if rules_source is None:
+        rules_source = _discover_dev_rules_source(paths["root_dir"])
     vm.apply_status({
         "phase": "idle", "model_state": "pending",
-        "model_summary": "模型尚未加载；可在设置中导入模型包",
+        "model_summary": "模型尚未加载；可在设置中选择或导入模型包",
         "network_mode": (
             "采集组件不可用（当前包未包含）"
             if capture_capability == "unavailable" else "自动检测"
@@ -260,6 +349,9 @@ def create_live_controller(vm: GuanceViewModel, paths: dict[str, Path], *, model
     })
     return GuanceController(
         vm, paths=paths, model_client_factory=model_client_factory or default_client_factory,
+        # Local game numbers restart at game-0001 in a fresh process. Keep
+        # the previous run's persisted support cases distinct from this one.
+        session_id=f"desktop-{uuid4().hex}",
         aggregate_parser=parse_aggregate, accepted_host=GAME_HOST,
         runtime_factory=_runtime_factory, diagnostics_factory=BoundedDiagnostics,
         training_recorder_factory=_training_recorder_factory,
@@ -268,12 +360,13 @@ def create_live_controller(vm: GuanceViewModel, paths: dict[str, Path], *, model
             rules_source, allow_danks_opening=True, strongest_wild_declaration=True),
         canonical_converter_factory=CanonicalCaptureConverter,
         confirmed_decision_projector=project_confirmed_decision,
-        catalog=ModelCatalog(
-            paths.get("catalog_dir", paths["models_dir"] / "catalog"),
-            paths.get("active_model_file", paths["models_dir"] / "active_model.json"),
-            root=paths["models_dir"],
+        catalog=catalog,
+        win_stats_store=SqliteWinStatsStore(
+            paths["data_dir"] / "data" / "guance.db",
+            legacy_json_path=paths["data_dir"] / "win_stats.json",
         ),
         initial_packaged_model=initial_packaged_model,
+        recover_paused_on_next_deal=True,
     )
 
 
@@ -318,10 +411,91 @@ def run_gui(args: Any, extra: list[str] | None = None) -> int:
         return 1
     app.aboutToQuit.connect(controller.close)
     app.aboutToQuit.connect(instance.leave)
+    try:
+        from .infrastructure.hand_cases import HandCaseStore
+        from .infrastructure.model.package_assets import DANKS_BUNDLE_DIR_NAME
+        from .infrastructure.vision.window import GameWindowSource
+        from .presentation.hand_session import install_hand_review
+        game_window = GameWindowSource(vm)
+        hand_session = install_hand_review(
+            vm,
+            paths,
+            source_factory=lambda _owner: game_window,
+            store_factory=HandCaseStore,
+            bundle_dir_name=DANKS_BUNDLE_DIR_NAME,
+        )
+    except (ImportError, OSError) as exc:
+        # The assistant and recovery UI are still usable in a minimal package.
+        vm.set_hand_cases([], "手牌预览组件无法加载")
+        controller.log.write("hand_preview_unavailable", level="ERROR", message=type(exc).__name__)
+    else:
+        app.aboutToQuit.connect(hand_session.close)
+        if sys.platform == "win32" and not getattr(args, "demo", False):
+            try:
+                from .infrastructure.vision.rematch import (
+                    RematchDetector,
+                    diagnose_settlement_unverified,
+                )
+                from .infrastructure.windows.rematch_input import (
+                    WindowsRematchInput,
+                    capture_window_ref,
+                )
+                from .presentation.rematch_session import install_rematch
+                rematch_detector = RematchDetector()
+                rematch = install_rematch(
+                    vm,
+                    controller,
+                    paths,
+                    game_window,
+                    detector=rematch_detector,
+                    window_ref=capture_window_ref,
+                    dispatch=WindowsRematchInput(rematch_detector).click_again,
+                )
+            except (ImportError, OSError, ValueError) as exc:
+                controller.log.write("rematch_unavailable", level="ERROR", message=type(exc).__name__)
+            else:
+                app.aboutToQuit.connect(rematch.close)
+            try:
+                from .infrastructure.vision.hand import HandReader, diagnose_hand_failure
+                from .infrastructure.vision.incident_snapshots import IncidentSnapshotStore
+                from .infrastructure.vision.play_buttons import PlayButtonDetector
+                from .infrastructure.vision.rematch import (
+                    RematchDetector,
+                    diagnose_settlement_unverified,
+                )
+                from .infrastructure.windows import mouse_input
+                from .infrastructure.windows.rematch_input import capture_window_ref_tolerant
+                from .presentation.autoplay_session import install_autoplay
+                incident_dir = paths["data_dir"] / "diagnostics" / "autoplay_incidents"
+                autoplay = install_autoplay(
+                    vm,
+                    game_window,
+                    event_callback=controller.record_autoplay_event,
+                    incident_dir=incident_dir,
+                    hand_reader=HandReader(),
+                    button_detector=PlayButtonDetector(),
+                    settlement_detector=RematchDetector(),
+                    window_ref=capture_window_ref_tolerant,
+                    click_fn=mouse_input.click_points,
+                    hotkey_poll=mouse_input.poll_hotkey_edge,
+                    hand_diagnoser=diagnose_hand_failure,
+                    settlement_diagnoser=diagnose_settlement_unverified,
+                    incident_store=IncidentSnapshotStore(incident_dir),
+                )
+            except (ImportError, OSError, ValueError) as exc:
+                controller.log.write("autoplay_unavailable", level="ERROR", message=type(exc).__name__)
+            else:
+                app.aboutToQuit.connect(autoplay.close)
     controller.refresh_preflight()
+    if getattr(args, "demo", False):
+        vm.enable_demo()
     engine = create_ui(app, vm)
     root_holder["root"] = engine.rootObjects()[0] if engine.rootObjects() else None
     engine._guance_keepalive = (paths, vm, controller, instance)
     if getattr(args, "exit_after", 0):
         QTimer.singleShot(int(float(args.exit_after) * 1000), app.quit)
-    return int(app.exec())
+    try:
+        return int(app.exec())
+    finally:
+        root_holder["root"] = None
+        _destroy_qml_engine(app, engine)

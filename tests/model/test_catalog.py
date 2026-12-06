@@ -539,3 +539,92 @@ def test_real_file_symlink_sha256sums_rejected(tmp_path):
     scan = scan_catalog(tmp_path / "catalog")
     assert scan.entries == ()
     assert problem_codes(scan, "bundle") == ["SHA256SUMS_INVALID"]
+
+
+def test_order_entries_newest_first_and_latest_catalog_entry(tmp_path):
+    from guance.infrastructure.model.catalog import latest_catalog_entry, order_entries_newest_first
+
+    catalog = tmp_path / "catalog"
+    older = write_bundle(catalog / "model-z-older", model_id="model-z-older")
+    newer = write_bundle(catalog / "model-a-newer", model_id="model-a-newer")
+    for path in older.rglob("*"):
+        os.utime(path, (1_700_000_000, 1_700_000_000))
+    os.utime(older, (1_700_000_000, 1_700_000_000))
+    for path in newer.rglob("*"):
+        os.utime(path, (1_760_000_000, 1_760_000_000))
+    os.utime(newer, (1_760_000_000, 1_760_000_000))
+
+    scan = scan_catalog(catalog)
+    # Strict scan keeps deterministic model_id ordering.
+    assert model_ids(scan) == ["model-a-newer", "model-z-older"]
+    ordered = order_entries_newest_first(scan.entries)
+    assert [entry.model_id for entry in ordered] == ["model-a-newer", "model-z-older"]
+    latest = latest_catalog_entry(scan)
+    assert latest is not None and latest.model_id == "model-a-newer"
+
+    # Flip timestamps: z-older becomes newer than a-newer.
+    for path in older.rglob("*"):
+        os.utime(path, (1_780_000_000, 1_780_000_000))
+    os.utime(older, (1_780_000_000, 1_780_000_000))
+    ordered2 = order_entries_newest_first(scan.entries)
+    assert [entry.model_id for entry in ordered2] == ["model-z-older", "model-a-newer"]
+    latest2 = latest_catalog_entry(scan)
+    assert latest2 is not None and latest2.model_id == "model-z-older"
+
+
+def test_seed_packaged_catalog_bundles_in_source_mode_preserves_mtime(tmp_path):
+    import hashlib
+    import json
+    from guance.infrastructure.model.package_assets import seed_packaged_catalog_bundles
+
+    root_dir = tmp_path / "repo"
+    src_bundle = root_dir / "data" / "models" / "catalog" / "danks-v3-test"
+    weights_dir = src_bundle / "weights"
+    weights_dir.mkdir(parents=True)
+    artifact = weights_dir / "model.pt"
+    payload = b"synthetic-danks-v3-bytes"
+    artifact.write_bytes(payload)
+    digest = hashlib.sha256(payload).hexdigest()
+    (src_bundle / "manifest.json").write_text(
+        json.dumps({
+            "schema_version": 2,
+            "model_id": "danks-v3-test",
+            "provider": "danks_v3",
+            "backend": "torch",
+            "runtime": "torch",
+            "runtime_contract": "danks.declared-facts.v1",
+            "artifact": "weights/model.pt",
+            "artifact_format": "pt",
+            "artifact_sha256": digest,
+            "artifact_bytes": len(payload),
+        }),
+        encoding="utf-8",
+    )
+    (src_bundle / "SHA256SUMS").write_text(f"{digest}  weights/model.pt\n", encoding="utf-8")
+    fixed_ts = 1_732_000_000.0
+    for item in src_bundle.rglob("*"):
+        if item.is_file():
+            os.utime(item, (fixed_ts, fixed_ts))
+
+    target_models = tmp_path / "local_data" / "models"
+    paths = {
+        "root_dir": root_dir,
+        "models_dir": target_models,
+        "catalog_dir": target_models / "catalog",
+    }
+    # Default frozen-only call is a no-op outside frozen builds.
+    report_default = seed_packaged_catalog_bundles(paths)
+    assert report_default["seeded"] == []
+    assert not (target_models / "catalog" / "danks-v3-test").exists()
+
+    # Source-mode seeding copies verified bundles and preserves artifact timestamps.
+    report = seed_packaged_catalog_bundles(paths, include_source=True)
+    assert report["seeded"] == ["danks-v3-test"]
+    copied_artifact = target_models / "catalog" / "danks-v3-test" / "weights" / "model.pt"
+    assert copied_artifact.is_file()
+    assert abs(copied_artifact.stat().st_mtime - fixed_ts) < 2.0
+
+    # Re-running never overwrites existing user bundles.
+    report_again = seed_packaged_catalog_bundles(paths, include_source=True)
+    assert report_again["seeded"] == []
+    assert "danks-v3-test" in report_again["skipped"]

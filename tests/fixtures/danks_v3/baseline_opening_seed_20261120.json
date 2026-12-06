@@ -23600,23 +23600,19 @@
         "H4",
         "S3"
       ],
-      "retrieval_score": 1512.714660642495
+      "retrieval_score": 1295.714660642495
     },
     {
-      "kind": "Single",
-      "rank": "BJ",
+      "kind": "TriplePlus",
+      "rank": "7",
       "cards": [
-        "BJ"
+        "H7",
+        "S7",
+        "S7",
+        "S8",
+        "S8"
       ],
-      "retrieval_score": 434.9001758989809
-    },
-    {
-      "kind": "Single",
-      "rank": "RJ",
-      "cards": [
-        "RJ"
-      ],
-      "retrieval_score": 340.35917060797556
+      "retrieval_score": 1098.729944810681
     },
     {
       "kind": "Pair",
@@ -23628,16 +23624,12 @@
       "retrieval_score": 757.9147810037978
     },
     {
-      "kind": "TriplePlus",
-      "rank": "8",
+      "kind": "Single",
+      "rank": "BJ",
       "cards": [
-        "H2",
-        "H6",
-        "S6",
-        "S8",
-        "S8"
+        "BJ"
       ],
-      "retrieval_score": 1203.267087667824
+      "retrieval_score": 434.9001758989809
     },
     {
       "kind": "StraightPair",
@@ -23650,7 +23642,7 @@
         "H6",
         "S6"
       ],
-      "retrieval_score": 1512.714660642495
+      "retrieval_score": 1295.714660642495
     },
     {
       "kind": "StraightTriple",
@@ -23663,7 +23655,7 @@
         "S7",
         "S7"
       ],
-      "retrieval_score": 1352.5718034996376
+      "retrieval_score": 1135.5718034996376
     },
     {
       "kind": "StraightTriple",
@@ -23676,7 +23668,7 @@
         "S8",
         "S8"
       ],
-      "retrieval_score": 1350.8575177853518
+      "retrieval_score": 1133.8575177853518
     },
     {
       "kind": "StraightPair",
@@ -23689,20 +23681,32 @@
         "S8",
         "S8"
       ],
-      "retrieval_score": 1298.5146606424946
+      "retrieval_score": 1081.5146606424946
     },
     {
       "kind": "StraightPair",
+      "rank": "7",
+      "cards": [
+        "D5",
+        "H2",
+        "H6",
+        "S6",
+        "S7",
+        "S7"
+      ],
+      "retrieval_score": 1002.2489483569153
+    },
+    {
+      "kind": "TriplePlus",
       "rank": "8",
       "cards": [
         "H2",
         "H6",
-        "H7",
         "S6",
         "S8",
         "S8"
       ],
-      "retrieval_score": 1298.5146606424946
+      "retrieval_score": 986.2670876678241
     }
   ],
   "selected_first_recommendation": [
@@ -23741,22 +23745,23 @@
   ],
   "feature_sha256": [
     "6106a98a76a7a14da49d77b198d841436de819b63b30bc75a196296c8a08c3db",
-    "9e0b6d3e65d3c1a65a483e87d3baa2e57cdf86400b5d2551b0fe1f483bde28f8",
+    "0ec4e874e7bd149aee7cd2b25f189405918742f59748eb36fa86f1cb4bf910a0",
     "00e1a993efd5074e1fc9c7ff6fc46a151ee4ed93935d05ee2ab229ded34975c1",
     "9b66fdb44a719a74a67b58675b1d5e1ff125158d40f94275a8fab753cd38154f"
   ],
   "logits": [
-    -151.315414,
-    -277.807129,
-    -295.631775,
-    -182.183151,
-    -209.194351,
-    -160.854141,
-    -237.729263,
-    -242.537506,
-    -218.480255,
-    -224.519791
+    -160.18862915039062,
+    -182.71437072753906,
+    -180.6653289794922,
+    -280.47393798828125,
+    -168.61927795410156,
+    -248.0432891845703,
+    -253.13926696777344,
+    -230.23583984375,
+    -218.6009063720703,
+    -234.83091735839844
   ],
   "torch_threads": 1,
-  "scope": "synthetic opening; Moves/first_actions engine list passed to StructuralCandidateRanker.rank; ranker excludes engine enumeration, IPC and UI"
+  "scope": "synthetic opening; Moves/first_actions engine list passed to StructuralCandidateRanker.rank; ranker excludes engine enumeration, IPC and UI",
+  "retrieval_contract": "danks_v3_p0_sync"
 }

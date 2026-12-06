@@ -58,7 +58,7 @@ def tactical_coverage_indices(
 
 
 def tactical_topk(rows: Sequence[ScoredAction], top_k: int) -> list[ScoredAction]:
-    """Return the score-ordered TopK with response-category coverage."""
+    """Return the score-ordered TopK with response-category and clean-play coverage."""
 
     preference = sorted(
         range(len(rows)),
@@ -68,9 +68,41 @@ def tactical_topk(rows: Sequence[ScoredAction], top_k: int) -> list[ScoredAction
     selected = tactical_coverage_indices(
         [row.action for row in rows], preference, top_k=top_k,
     )
+    if len(rows) > top_k >= 4 and selected:
+        selected_set = set(selected)
+        clean_nonbomb = next(
+            (
+                index
+                for index in preference
+                if normalize_kind(rows[index].action.kind) != "PASS"
+                and not is_bomb_kind(rows[index].action.kind)
+                and float(rows[index].details.get("break_group_penalty", 0.0)) < 16.0
+            ),
+            None,
+        )
+        if clean_nonbomb is not None and clean_nonbomb not in selected_set:
+            # Protect the first anchor of PASS, non-bomb, and bomb, then replace the
+            # lowest-scoring non-anchor slot with the best non-bomb-breaking play.
+            anchors: set[int] = set()
+            for pred in (
+                lambda k: k == "PASS",
+                lambda k: k != "PASS" and not is_bomb_kind(k),
+                is_bomb_kind,
+            ):
+                anchor = next(
+                    (idx for idx in selected if pred(normalize_kind(rows[idx].action.kind))),
+                    None,
+                )
+                if anchor is not None:
+                    anchors.add(anchor)
+            for pos in range(len(selected) - 1, -1, -1):
+                if selected[pos] not in anchors:
+                    selected[pos] = clean_nonbomb
+                    selected.sort(key=lambda idx: rows[idx].score, reverse=True)
+                    break
     return [rows[index] for index in selected]
 
 
-# Vendored for Guance danks_v3 from DanKS-Train versions/v3/DanKS/retrieval/candidate_coverage.py
-# reference commit c618f537c7a83c77b76c3082985e42efff67ec02; original sha256 6f27dfb41d85c0cd4d7be3a553f628daf782e0672522a3cc3134a99ce669be65;
+# Vendored for Guance danks_v3 from DanKS versions/v3/DanKS/retrieval/candidate_coverage.py
+# NewRet-v2 source commit 61256febbabe08d107c2e32305e732ea02553a57 (working tree); original sha256 0bda56df618530b91785c53b34e2d1e68cee6dedd219bbc008c4464e2ef1453c;
 # only absolute import roots were rewritten (DanKS./guandan. -> vendored package roots).

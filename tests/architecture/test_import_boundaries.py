@@ -68,8 +68,41 @@ def test_controller_does_not_import_concrete_model_provider():
 
 
 def test_application_controller_does_not_import_infrastructure_adapters():
-    imports = _imports(SRC / "application" / "controller.py")
+    for module_name in (
+        "controller.py",
+        "debug_capture.py",
+        "diagnostics_service.py",
+        "model_catalog_coordinator.py",
+        "stats_telemetry_coordinator.py",
+    ):
+        imports = _imports(SRC / "application" / module_name)
+        forbidden = sorted(name for name in imports if name.startswith("guance.infrastructure"))
+        assert not forbidden, (module_name, forbidden)
+
+
+def test_application_autoplay_does_not_import_infrastructure():
+    imports = _imports(SRC / "application" / "autoplay.py")
     forbidden = sorted(name for name in imports if name.startswith("guance.infrastructure"))
+    assert not forbidden, forbidden
+
+
+def test_vision_and_windows_infrastructure_do_not_import_application():
+    violations = []
+    for folder in ("vision", "windows"):
+        for path in sorted((SRC / "infrastructure" / folder).rglob("*.py")):
+            bad = sorted(
+                name
+                for name in _imports(path)
+                if name.startswith("guance.application") or name.startswith("guance.presentation")
+            )
+            if bad:
+                violations.append((str(path.relative_to(ROOT)), bad))
+    assert not violations, violations
+
+
+def test_ports_vision_has_no_inner_layer_dependencies():
+    imports = _imports(SRC / "ports" / "vision.py")
+    forbidden = sorted(name for name in imports if name.startswith("guance."))
     assert not forbidden, forbidden
 
 

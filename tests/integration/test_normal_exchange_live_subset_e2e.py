@@ -858,3 +858,63 @@ def test_unbound_provider_produces_no_decisions_for_the_same_eligible_sequence()
     _second_eligible_game(driver)
     assert subset.model_adapter_eligible_count == 0
     assert subset.drain_decisions() == ()
+
+
+def test_settlement_with_extra_peripheral_fields_preserves_last_settlement():
+    subset, driver = _negative_engine()
+    deck = list(range(108))
+    hands = [deck[0:27], deck[27:54], deck[54:81], deck[81:108]]
+    driver.send(3001, deal_body(hands[1]))
+    driver.send(3019, observer_body(1, hands[1]))
+    driver.send(3011, exchange_init_body())
+    driver.send(3002, information_3002_body())
+    driver.send(3004, start_body(0))
+    driver.send(3005, play_body(0, 3, hands[0], remaining=0, combo=8, finish=1))
+    driver.send(3005, play_body(3, 2, hands[3], remaining=0, combo=8, finish=2))
+    driver.send(3005, play_body(2, None, hands[2], remaining=0, combo=8, finish=3))
+    # Live server update adds trailing fields 25:2, 26:2, 27:0 to 3008 settlement.
+    extra_settlement = (
+        settlement_body((1, 4, 3, 2), [[], hands[1], [], []])
+        + field(25, 2, b"ext25")
+        + field(26, 2, b"ext26")
+        + field(27, 0, 1)
+    )
+    driver.send(3008, extra_settlement)
+    assert driver.engine.state is not None and driver.engine.state.phase == "settled"
+    assert subset._last_settlement is not None
+    assert subset._last_settlement[1] == (1, 4, 3, 2)
+
+    # Structurally invalid 3008 (missing required field 13 entries) must still be rejected.
+    from guance.infrastructure.capture.live_subset import _settlement_shape_valid
+    assert _settlement_shape_valid("2:0,3:2,13:2,13:2,13:2,13:2,25:2,26:2,27:0") is True
+    assert _settlement_shape_valid("2:0,3:2,13:2,13:2") is False
+    assert _settlement_shape_valid("2:0,13:2,13:2,13:2,13:2") is False
+
+
+def test_same_connection_classic_single_round_opening_after_settlement_preserves_danks_first_lead():
+    """Reproduces 20261130-233942 Game 4->5: same WS connection reused for a new no-exchange round."""
+    subset, driver = _negative_engine(allow_danks_opening=True)
+    subset.bind_runtime_session("same-conn-opening")
+    _first_settled_game(driver)
+    assert subset._last_settlement is not None
+
+    # Next game arrives on the SAME connection_id with 3011 _OPENING_INIT_SHAPE (4:2 x 4)
+    # and goes straight to 3004 Start with observer leading first.
+    next_hand = list(range(27, 54))
+    driver.send(3001, deal_body(next_hand, level=1))
+    driver.send(3019, observer_body(1, next_hand))
+    driver.send(3011, field(4, 2, b"") * 4)
+    driver.send(3002, information_3002_body())
+    start_updates = driver.send(3004, start_body(1))
+
+    assert not any(u.kind == "error" for u in start_updates)
+    assert driver.engine.paused is False
+    obs = driver.engine.latest_observation
+    assert obs is not None and obs.my_seat == 1 and obs.current_seat == 1
+    projected = project_trusted_replay_facts(obs, subset)
+    assert projected is not None
+    view, facts = projected
+    assert view.free_lead is True and not view.public_history
+    assert facts.history_complete_value is True and facts.transport_value is True
+    # MARVEL v2 strict canonical exchange capture stays ineligible for non-exchange rounds.
+    assert subset.drain_decisions() == ()

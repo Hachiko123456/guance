@@ -1,7 +1,7 @@
 """Application model lifecycle facade using only stable ports and contracts."""
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 import threading
 from typing import Any
@@ -30,6 +30,8 @@ class ModelService:
 
     def __init__(self, source: ModelSource | None = None, *,
                  on_result: ResultCallback | None = None, on_status: StatusCallback | None = None,
+                 on_danks_result: Callable[[CanonicalAdviceResult, PublicRecommendationRequestV2], None] | None = None,
+                 on_danks_discard: Callable[[CanonicalAdviceResult, str], None] | None = None,
                  client_factory: ModelClientFactory | None = None,
                  timeout_seconds: float = 2.0, threads: int = 2,
                  requested_device: str = "auto",
@@ -37,6 +39,8 @@ class ModelService:
         if requested_device not in ("auto", "cpu", "cuda"):
             raise ModelBackendError("MODEL_INPUT_INVALID")
         self._on_result = on_result or (lambda result: None)
+        self._on_danks_result = on_danks_result
+        self._on_danks_discard = on_danks_discard
         self._on_status = on_status or (lambda status: None)
         self._factory = client_factory if client_factory is not None else unavailable_client_factory
         self._timeout, self._threads = timeout_seconds, threads
@@ -52,6 +56,7 @@ class ModelService:
         self._cleanup_errors: list[str] = []
         self._latest_key: tuple[str, str, int] | None = None
         self._latest_request_id: str | None = None
+        self._latest_public_request: PublicRecommendationRequestV2 | None = None
         self._submission_token = 0
         self._pending_submission: int | None = None
         self._early_result: tuple[int, CanonicalAdviceResult] | None = None
@@ -102,6 +107,7 @@ class ModelService:
     def _clear_requests(self) -> None:
         self._latest_key = None
         self._latest_request_id = None
+        self._latest_public_request = None
         self._pending_submission = None
         self._early_result = None
 
@@ -193,15 +199,20 @@ class ModelService:
             self.fail_selection('MODEL_OUTPUT_INVALID', epoch=epoch)
             return
         with self._lock:
-            if (self._closed or self._selection_failed or epoch != self._epoch
-                    or parsed.key != self._latest_key):
+            if self._closed or self._selection_failed or epoch != self._epoch:
                 return
-            if self._latest_request_id is None:
+            stale = ""
+            if parsed.key != self._latest_key:
+                stale = "stale_result"
+            elif self._latest_request_id is None:
                 if self._pending_submission is not None:
                     self._early_result = (self._pending_submission, parsed)
                 return
-            if parsed.request_id != self._latest_request_id:
-                return
+            elif parsed.request_id != self._latest_request_id:
+                stale = "stale_request"
+            # Keep the exact submission that won the existing request/epoch checks.
+            # A newer observation can have the same printed hand after a pass.
+            public_request = self._latest_public_request
             turn_failure = (
                 self._status.metadata.provider == parsed.provider == "danks_v3"
                 and parsed.status == "unavailable" and parsed.error_code in DANKS_REQUEST_FAILURES
@@ -210,12 +221,19 @@ class ModelService:
             invalid = not turn_failure and (
                 parsed.status != 'ready' or bool(parsed.error_message) or bool(parsed.error_code)
             )
+        if stale:
+            if parsed.provider == "danks_v3" and self._on_danks_discard is not None:
+                self._on_danks_discard(parsed, stale)
+            return
         if invalid:
             self.fail_selection('MODEL_OUTPUT_INVALID', epoch=epoch)
             return
         if parsed.status == "ready" and self._metrics is not None and self._last_metrics_identity is not None:
             self._metrics.record_visible(_identity_from_tuple(self._last_metrics_identity))
-        self._on_result(parsed)
+        if self._on_danks_result is not None and parsed.provider == "danks_v3" and public_request is not None:
+            self._on_danks_result(parsed, public_request)
+        else:
+            self._on_result(parsed)
 
     def _select(self, source: ModelSource, *, start: bool) -> None:
         with self._lock:
@@ -358,6 +376,7 @@ class ModelService:
                 self._early_result = None
                 self._latest_key = request.identity.key
                 self._latest_request_id = None
+                self._latest_public_request = request if isinstance(request, PublicRecommendationRequestV2) else None
             if not self._calls.acquire(timeout=2.0):
                 self.fail_selection('MODEL_SELECTION_BUSY', epoch=epoch)
                 return

@@ -23,12 +23,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import hashlib
+import os
 import time
 from typing import Any, Iterable
 
 import numpy as np
 import torch
 
+from .vendor.danks.retrieval.budget import RetrievalBudget
 from .vendor.danks.retrieval.cards import normalize_cards
 from .vendor.danks.retrieval.context import build_context
 from .vendor.danks.retrieval.models import ActionCandidate
@@ -167,9 +169,32 @@ class RecommendationEngine:
         from .optimizations import install_parallel_partitions
         install_parallel_partitions(self._ranker)
 
+    def clear_caches(self) -> None:
+        """Drop per-game partition/ranking memo caches to keep overnight RSS bounded."""
+        partitioner = getattr(self._ranker, "partitioner", None)
+        if partitioner is not None:
+            clear_fn = getattr(partitioner, "clear_cache", None)
+            if callable(clear_fn):
+                clear_fn()
+            min_eff = getattr(partitioner, "_minimum_effective_group_cache", None)
+            if hasattr(min_eff, "clear"):
+                min_eff.clear()
+        for attr in (
+            "_exact_best_cache",
+            "_break_penalty_cache",
+            "_flat_score_entry_cache",
+            "_native_selected_input_cache",
+            "_stable_search_hands",
+        ):
+            cache = getattr(self._ranker, attr, None)
+            if hasattr(cache, "clear"):
+                cache.clear()
+
     def recommend(self, hand_labels: Iterable[str],
                   context_state: dict[str, Any],
-                  legal_actions: list[ActionCandidate] | None) -> Recommendation:
+                  legal_actions: list[ActionCandidate] | None,
+                  *,
+                  budget: RetrievalBudget | None = None) -> Recommendation:
         hand = normalize_cards(hand_labels)
         # Fail-closed on the action source: None or empty would make the
         # ranker fall back to its internal ActionGenerator, which is a
@@ -192,7 +217,12 @@ class RecommendationEngine:
                     "legal action uses cards outside the hand")
         ctx = build_context(dict(context_state))
         started = time.perf_counter()
-        ranked = self._ranker.rank(hand, list(legal_actions), ctx, top_k=self._top_k)
+        if budget is not None:
+            ranked = self._ranker.rank(
+                hand, list(legal_actions), ctx, top_k=self._top_k, budget=budget,
+            )
+        else:
+            ranked = self._ranker.rank(hand, list(legal_actions), ctx, top_k=self._top_k)
         rank_ms = (time.perf_counter() - started) * 1000
         if not ranked:
             raise DanksV3CoreError("RANKER_EMPTY", "ranker returned no candidates")
@@ -220,7 +250,19 @@ class RecommendationEngine:
         if not torch.isfinite(logits).all().item():
             raise DanksV3CoreError("INFERENCE_NON_FINITE",
                                    "policy forward produced non-finite logits")
-        selected_index = int(logits.argmax(-1).item())  # 0-based Top10 slot
+        raw_logits_1d = logits[0].detach().cpu().numpy()
+        selected_index, vote_split_info = _select_slot_with_vote_split_guard(
+            raw_logits_1d, mask, ranked, ctx
+        )
+        if budget is not None or self._ranker.budget is not None:
+            rank_stats = getattr(self._ranker, "last_rank_stats", None)
+            if isinstance(rank_stats, dict):
+                vote_split_info = {
+                    **vote_split_info,
+                    "retrieval_budget_sec": rank_stats.get("time_budget_sec"),
+                    "degradation_stage": rank_stats.get("degradation_stage"),
+                    "approximated_actions": bool(rank_stats.get("approximated_actions", False)),
+                }
         top = tuple(
             RankedCandidate(index=slot, kind=row.action.kind,
                             rank=row.action.rank, cards=tuple(row.action.cards),
@@ -238,4 +280,100 @@ class RecommendationEngine:
             feature_shapes=shapes, feature_sha256=hashes,
             rank_ms=rank_ms, featurize_ms=featurize_ms, forward_ms=forward_ms,
             first_query=first_query,
+            details=vote_split_info,
         )
+
+
+def _vote_split_guard_enabled() -> bool:
+    return os.environ.get("GUANCE_DANKS_VOTE_SPLIT_GUARD", "0").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+
+
+def _select_slot_with_vote_split_guard(
+    logits_1d: np.ndarray,
+    mask_1d: np.ndarray,
+    ranked: list[Any],
+    ctx: Any,
+) -> tuple[int, dict[str, Any]]:
+    """Optional endgame-only same-kind vote-split guard (default-off).
+
+    By default ``GUANCE_DANKS_VOTE_SPLIT_GUARD=0`` strictly trusts the policy
+    network's ``raw_argmax_slot`` without summing mutually exclusive action
+    probabilities across heterogeneous kinds.  When explicitly enabled, it only
+    activates on opponent tricks in critical endgame (minimum active opponent
+    card count <= 5) and aggregates probabilities strictly within identical
+    ``action.kind`` buckets before comparing against ``P(PASS)``.
+    """
+    valid = np.asarray(mask_1d, dtype=np.float32) > 0.5
+    n_ranked = len(ranked)
+    valid[n_ranked:] = False
+    masked = np.where(valid, np.asarray(logits_1d, dtype=np.float32), -1e9)
+    raw_idx = int(masked.argmax())
+    info: dict[str, Any] = {"vote_split_override": False, "raw_argmax_slot": raw_idx}
+    if not _vote_split_guard_enabled() or n_ranked <= 1:
+        return raw_idx, info
+
+    m_max = float(masked.max())
+    ex = np.where(valid, np.exp(np.clip(masked - m_max, -80.0, 0.0)), 0.0)
+    probs = ex / max(float(ex.sum()), 1e-12)
+    pass_slots = [i for i, row in enumerate(ranked) if row.action.kind == "PASS" and valid[i]]
+    if not pass_slots or raw_idx not in pass_slots:
+        return raw_idx, info
+
+    teammate = (int(ctx.my_seat) + 2) % 4
+    is_partner_trick = ctx.last_player is not None and int(ctx.last_player) == teammate
+    if is_partner_trick:
+        return raw_idx, info
+
+    # Strict critical-endgame gate: never override PASS in early/midgame when
+    # every active opponent still holds > 5 cards.
+    counts = getattr(ctx, "public_counts", None)
+    if not counts or len(counts) < 4:
+        return raw_idx, info
+    active_opp_counts = [int(counts[i]) for i in (1, 3) if int(counts[i]) > 0]
+    if not active_opp_counts or min(active_opp_counts) > 5:
+        return raw_idx, info
+
+    p_pass = float(sum(float(probs[i]) for i in pass_slots))
+
+    # Aggregate strictly within identical action.kind buckets (never mix
+    # heterogeneous kinds such as Single + Bomb).
+    kind_slots: dict[str, list[int]] = {}
+    for i, row in enumerate(ranked):
+        if valid[i] and i not in pass_slots:
+            kind_slots.setdefault(str(row.action.kind), []).append(i)
+
+    best_kind: str | None = None
+    best_p_kind = p_pass
+    best_slot = -1
+    best_slot_logit = float("-inf")
+    for kind, slots in kind_slots.items():
+        if len(slots) < 2:
+            continue
+        p_kind = float(sum(float(probs[i]) for i in slots))
+        if p_kind <= p_pass:
+            continue
+        top_slot = max(slots, key=lambda i: float(masked[i]))
+        top_logit = float(masked[top_slot])
+        if (
+            best_kind is None
+            or p_kind > best_p_kind + 1e-9
+            or (abs(p_kind - best_p_kind) <= 1e-9 and top_logit > best_slot_logit)
+        ):
+            best_kind = kind
+            best_p_kind = p_kind
+            best_slot = top_slot
+            best_slot_logit = top_logit
+
+    if best_kind is not None:
+        info.update({
+            "vote_split_override": True,
+            "vote_split_reason": "endgame_same_kind_gt_pass",
+            "vote_split_kind": best_kind,
+            "p_pass": round(p_pass, 4),
+            "p_kind": round(best_p_kind, 4),
+            "chosen_slot": best_slot,
+        })
+        return best_slot, info
+    return raw_idx, info

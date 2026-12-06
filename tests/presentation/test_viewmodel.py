@@ -634,3 +634,41 @@ def test_model_metadata_projects_device_summary_and_separate_fallback() -> None:
         "device_reason": "FORCED_CPU", "torch_cuda_build": "12.6",
     }})
     assert vm.modelMetadata["device_summary"] == "已强制使用 CPU 推理"
+
+
+def test_counter_changed_skips_unchanged_table_and_observation_refreshes(qapp: QApplication) -> None:
+    vm = GuanceViewModel()
+    counter_hits: list[int] = []
+    vm.counterChanged.connect(lambda: counter_hits.append(vm.counterUnseenTotal))
+    ranks = list(range(1, 14)) + [14, 15]
+    rows = [{"rank": rank, "total": 2 if rank >= 14 else 8, "played": 0, "in_hand": 1 if rank == 5 else 0,
+             "remaining": (2 if rank >= 14 else 8) - (1 if rank == 5 else 0),
+             "unseen": (2 if rank >= 14 else 8) - (1 if rank == 5 else 0),
+             "is_level": rank == 5} for rank in ranks]
+    base = {
+        "session_id": "s", "game_id": "g", "state_version": 1, "phase": "active",
+        "level": 5, "my_seat": 0, "first_seat": 0, "current_seat": 0,
+        "seat_confirmed": True, "hand": [0x15], "remaining": [1, 20, 20, 20],
+        "history": [], "card_counter": rows, "counter_public_remaining_total": 107,
+    }
+    vm.apply_table_state(base)
+    assert counter_hits == [107]
+
+    # Observation refresh emits tableChanged, not counterChanged.
+    vm.apply_observation(_observation(game_id="g", state_version=1))
+    assert counter_hits == [107]
+
+    # Pass or turn-only update leaves counter rows identical -> no counterChanged signal.
+    vm.apply_table_state({**base, "state_version": 2, "current_seat": 3})
+    assert counter_hits == [107]
+
+    # Opponent playing a card reduces outside count -> emits counterChanged once.
+    opp_rows = [dict(row) for row in rows]
+    opp_rows[0]["played"] = 1
+    opp_rows[0]["remaining"] = 7
+    opp_rows[0]["unseen"] = 7
+    vm.apply_table_state({
+        **base, "state_version": 3, "current_seat": 2,
+        "card_counter": opp_rows, "counter_public_remaining_total": 106,
+    })
+    assert counter_hits == [107, 106]
