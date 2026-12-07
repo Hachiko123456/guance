@@ -10,7 +10,7 @@ from pathlib import Path
 import sqlite3
 from threading import RLock
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _MIGRATION_V1 = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -23,37 +23,61 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 
 CREATE TABLE IF NOT EXISTS matches (
-    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_id         TEXT NOT NULL,
-    game_id            TEXT NOT NULL,
-    started_at         TEXT,
-    ended_at           TEXT NOT NULL,
-    model_id           TEXT NOT NULL DEFAULT 'unknown',
-    model_version      TEXT NOT NULL DEFAULT '',
-    model_sha256       TEXT NOT NULL DEFAULT '',
-    level              INTEGER NOT NULL DEFAULT 0,
-    room_tag           TEXT NOT NULL DEFAULT '',
-    won                INTEGER NOT NULL CHECK (won IN (0, 1)),
-    grade_delta        INTEGER NOT NULL CHECK (grade_delta IN (-3, -2, -1, 1, 2, 3)),
-    tier               TEXT NOT NULL,
-    my_seat            INTEGER NOT NULL DEFAULT -1,
-    my_rank            INTEGER NOT NULL DEFAULT -1,
-    partner_rank       INTEGER NOT NULL DEFAULT -1,
-    play_mode          TEXT NOT NULL DEFAULT 'assisted',
-    autoplay_used      INTEGER NOT NULL DEFAULT 0 CHECK (autoplay_used IN (0, 1)),
-    autoplay_plays     INTEGER NOT NULL DEFAULT 0,
-    autoplay_passes    INTEGER NOT NULL DEFAULT 0,
-    autoplay_no_double INTEGER NOT NULL DEFAULT 0,
-    autoplay_double    INTEGER NOT NULL DEFAULT 0,
-    double_mode        TEXT NOT NULL DEFAULT '',
-    double_decision    TEXT NOT NULL DEFAULT '',
-    double_reason      TEXT NOT NULL DEFAULT '',
-    opening_strength   REAL,
-    autoplay_pauses    INTEGER NOT NULL DEFAULT 0,
-    deferred_turns     INTEGER NOT NULL DEFAULT 0,
-    episode_id         TEXT NOT NULL DEFAULT '',
-    capture_rel_path   TEXT NOT NULL DEFAULT '',
-    archived           INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
+    id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id             TEXT NOT NULL,
+    game_id                TEXT NOT NULL,
+    started_at             TEXT,
+    ended_at               TEXT NOT NULL,
+    model_id               TEXT NOT NULL DEFAULT 'unknown',
+    model_version          TEXT NOT NULL DEFAULT '',
+    model_sha256           TEXT NOT NULL DEFAULT '',
+    level                  INTEGER NOT NULL DEFAULT 0,
+    room_tag               TEXT NOT NULL DEFAULT '',
+    room_ticket            INTEGER,
+    room_base_score        INTEGER,
+    room_cap               INTEGER,
+    won                    INTEGER NOT NULL CHECK (won IN (0, 1)),
+    grade_delta            INTEGER NOT NULL CHECK (grade_delta IN (-3, -2, -1, 1, 2, 3)),
+    tier                   TEXT NOT NULL,
+    my_seat                INTEGER NOT NULL DEFAULT -1,
+    my_rank                INTEGER NOT NULL DEFAULT -1,
+    partner_rank           INTEGER NOT NULL DEFAULT -1,
+    first_seat             INTEGER NOT NULL DEFAULT -1,
+    first_seat_rel         TEXT NOT NULL DEFAULT '',
+    finish_ranks           TEXT NOT NULL DEFAULT '',
+    my_bean_delta          INTEGER,
+    net_bean_delta         INTEGER,
+    my_double_mult         INTEGER NOT NULL DEFAULT 1,
+    table_double_mults     TEXT NOT NULL DEFAULT '',
+    table_bean_deltas      TEXT NOT NULL DEFAULT '',
+    table_settle_flags     TEXT NOT NULL DEFAULT '',
+    grade_multiplier       INTEGER,
+    table_multiplier       REAL,
+    double_factor          REAL,
+    server_duration_s      INTEGER,
+    play_mode              TEXT NOT NULL DEFAULT 'assisted',
+    autoplay_used          INTEGER NOT NULL DEFAULT 0 CHECK (autoplay_used IN (0, 1)),
+    autoplay_plays         INTEGER NOT NULL DEFAULT 0,
+    autoplay_passes        INTEGER NOT NULL DEFAULT 0,
+    autoplay_no_double     INTEGER NOT NULL DEFAULT 0,
+    autoplay_double        INTEGER NOT NULL DEFAULT 0,
+    double_mode            TEXT NOT NULL DEFAULT '',
+    double_decision        TEXT NOT NULL DEFAULT '',
+    double_reason          TEXT NOT NULL DEFAULT '',
+    opening_strength       REAL,
+    autoplay_pauses        INTEGER NOT NULL DEFAULT 0,
+    deferred_turns         INTEGER NOT NULL DEFAULT 0,
+    my_hosted_actions      INTEGER NOT NULL DEFAULT 0,
+    partner_hosted_actions INTEGER NOT NULL DEFAULT 0,
+    opp_hosted_actions     INTEGER NOT NULL DEFAULT 0,
+    my_team_bombs          INTEGER NOT NULL DEFAULT 0,
+    opp_team_bombs         INTEGER NOT NULL DEFAULT 0,
+    total_actions          INTEGER NOT NULL DEFAULT 0,
+    total_tricks           INTEGER NOT NULL DEFAULT 0,
+    episode_id             TEXT NOT NULL DEFAULT '',
+    capture_rel_path       TEXT NOT NULL DEFAULT '',
+    strategy_snapshot      TEXT NOT NULL DEFAULT '',
+    archived               INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
     UNIQUE(session_id, game_id)
 );
 
@@ -65,6 +89,8 @@ CREATE INDEX IF NOT EXISTS idx_matches_model_level
     ON matches(model_id, level) WHERE archived = 0;
 CREATE INDEX IF NOT EXISTS idx_matches_double
     ON matches(archived, autoplay_double, double_decision);
+CREATE INDEX IF NOT EXISTS idx_matches_room_model
+    ON matches(archived, room_tag, model_id, ended_at DESC);
 
 CREATE TABLE IF NOT EXISTS turn_telemetry (
     id                    INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -98,6 +124,37 @@ _MATCHES_V2_COLUMNS: tuple[tuple[str, str], ...] = (
     ("double_decision", "TEXT NOT NULL DEFAULT ''"),
     ("double_reason", "TEXT NOT NULL DEFAULT ''"),
     ("opening_strength", "REAL"),
+)
+
+_MATCHES_V3_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("model_sha256", "TEXT NOT NULL DEFAULT ''"),
+    ("room_tag", "TEXT NOT NULL DEFAULT ''"),
+    ("episode_id", "TEXT NOT NULL DEFAULT ''"),
+    ("capture_rel_path", "TEXT NOT NULL DEFAULT ''"),
+    ("room_ticket", "INTEGER"),
+    ("room_base_score", "INTEGER"),
+    ("room_cap", "INTEGER"),
+    ("my_bean_delta", "INTEGER"),
+    ("net_bean_delta", "INTEGER"),
+    ("my_double_mult", "INTEGER NOT NULL DEFAULT 1"),
+    ("table_double_mults", "TEXT NOT NULL DEFAULT ''"),
+    ("table_bean_deltas", "TEXT NOT NULL DEFAULT ''"),
+    ("table_settle_flags", "TEXT NOT NULL DEFAULT ''"),
+    ("grade_multiplier", "INTEGER"),
+    ("table_multiplier", "REAL"),
+    ("double_factor", "REAL"),
+    ("server_duration_s", "INTEGER"),
+    ("first_seat", "INTEGER NOT NULL DEFAULT -1"),
+    ("first_seat_rel", "TEXT NOT NULL DEFAULT ''"),
+    ("finish_ranks", "TEXT NOT NULL DEFAULT ''"),
+    ("my_hosted_actions", "INTEGER NOT NULL DEFAULT 0"),
+    ("partner_hosted_actions", "INTEGER NOT NULL DEFAULT 0"),
+    ("opp_hosted_actions", "INTEGER NOT NULL DEFAULT 0"),
+    ("my_team_bombs", "INTEGER NOT NULL DEFAULT 0"),
+    ("opp_team_bombs", "INTEGER NOT NULL DEFAULT 0"),
+    ("total_actions", "INTEGER NOT NULL DEFAULT 0"),
+    ("total_tricks", "INTEGER NOT NULL DEFAULT 0"),
+    ("strategy_snapshot", "TEXT NOT NULL DEFAULT ''"),
 )
 
 
@@ -149,8 +206,11 @@ class GuanceDatabase:
                 self._conn.executescript(_MIGRATION_V1)
                 self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 self._conn.commit()
-            elif current < 2:
-                self._migrate_v1_to_v2()
+            else:
+                if current < 2:
+                    self._migrate_v1_to_v2()
+                if current < 3:
+                    self._migrate_v2_to_v3()
 
     def _migrate_v1_to_v2(self) -> None:
         """Idempotently add opening-double audit columns to an existing v1 database."""
@@ -164,6 +224,22 @@ class GuanceDatabase:
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_matches_double "
             "ON matches(archived, autoplay_double, double_decision)"
+        )
+        self._conn.execute("PRAGMA user_version = 2")
+        self._conn.commit()
+
+    def _migrate_v2_to_v3(self) -> None:
+        """Idempotently add room/economics/structure/strategy columns to an existing v2 database."""
+        existing = {
+            str(row[1])
+            for row in self._conn.execute("PRAGMA table_info(matches)").fetchall()
+        }
+        for col_name, col_def in _MATCHES_V3_COLUMNS:
+            if col_name not in existing:
+                self._conn.execute(f"ALTER TABLE matches ADD COLUMN {col_name} {col_def}")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_matches_room_model "
+            "ON matches(archived, room_tag, model_id, ended_at DESC)"
         )
         self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         self._conn.commit()

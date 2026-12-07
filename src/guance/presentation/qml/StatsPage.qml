@@ -14,12 +14,23 @@ Item {
     readonly property var recentMatches: winStatsData.recent_matches || []
     readonly property var modeComparison: winStatsData.mode_comparison || ({})
     readonly property var doubleStatsData: (winStatsData && winStatsData.double_stats) ? winStatsData.double_stats : ({})
+    readonly property var beansSummaryData: (winStatsData && winStatsData.beans_summary) ? winStatsData.beans_summary : ({})
+    readonly property var roomOptions: (winStatsData && winStatsData.room_options) ? winStatsData.room_options : []
+    readonly property var byRoomList: (winStatsData && winStatsData.by_room) ? winStatsData.by_room : []
+    readonly property string activeRoomFilter: (winStatsData && winStatsData.active_room_filter) ? String(winStatsData.active_room_filter) : ""
+    readonly property string activeRoomLabel: (winStatsData && winStatsData.active_room_label) ? String(winStatsData.active_room_label) : "全部场次"
     readonly property var comboDistribution: winStatsData.combo_distribution || []
     readonly property var telemetryData: winStatsData.telemetry || ({})
     readonly property var topPauses: telemetryData.top_pauses || []
     readonly property bool narrow: width < 440
     readonly property int pad: narrow ? 10 : 14
     readonly property int desiredContentHeight: Math.ceil(statsColumn.implicitHeight + 18)
+
+    function selectRoomFilter(roomKey) {
+        if (viewModel && typeof viewModel.request_win_stats_room_filter === "function") {
+            viewModel.request_win_stats_room_filter(String(roomKey || ""))
+        }
+    }
 
     function levelName(lvl) {
         if (lvl === 1 || lvl === 14) return "A"
@@ -132,6 +143,52 @@ Item {
                         font.pixelSize: 12
                         textFormat: Text.PlainText
                         elide: Text.ElideRight
+                    }
+
+                    // ROOM FILTER PILL BAR
+                    Flow {
+                        id: roomFilterFlow
+                        objectName: "winStatsRoomFilterRow"
+                        visible: statsPage.roomOptions.length > 2 || statsPage.activeRoomFilter !== ""
+                        Layout.fillWidth: true
+                        spacing: 6
+                        Text {
+                            text: "场次："
+                            color: Theme.faint
+                            font.family: Theme.family
+                            font.pixelSize: 11
+                            font.bold: true
+                            height: 24
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                        Repeater {
+                            model: statsPage.roomOptions
+                            Rectangle {
+                                required property var modelData
+                                objectName: "winStatsRoomFilterPill_" + (modelData.key || "all")
+                                readonly property bool isActive: !!modelData.active
+                                implicitHeight: 24
+                                implicitWidth: pillTxt.implicitWidth + 16
+                                radius: Theme.radiusPill
+                                color: isActive ? Theme.accentSoft : (pillHover.hovered ? Theme.surfaceHover : Theme.inset)
+                                border.width: 1
+                                border.color: isActive ? Theme.accent : Theme.lineSubtle
+                                Text {
+                                    id: pillTxt
+                                    anchors.centerIn: parent
+                                    text: (modelData.label || "全部") + " (" + Number(modelData.games || 0) + ")"
+                                    color: parent.isActive ? Theme.accent : Theme.muted
+                                    font.family: Theme.family
+                                    font.pixelSize: 11
+                                    font.weight: parent.isActive ? Font.DemiBold : Font.Normal
+                                    textFormat: Text.PlainText
+                                }
+                                HoverHandler { id: pillHover; cursorShape: Qt.PointingHandCursor }
+                                TapHandler {
+                                    onTapped: statsPage.selectRoomFilter(modelData.key || "")
+                                }
+                            }
+                        }
                     }
 
                     // 3 KPI TILES
@@ -415,6 +472,121 @@ Item {
                         }
                     }
 
+                    // PER-ROOM SUMMARY GRID (click a card to toggle room filter)
+                    ColumnLayout {
+                        objectName: "winStatsByRoomSection"
+                        visible: statsPage.byRoomList.length > 0
+                        Layout.fillWidth: true
+                        spacing: 6
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Text {
+                                text: "分场次统计（点击筛选）"
+                                color: Theme.muted
+                                font.family: Theme.family
+                                font.pixelSize: 12
+                                font.weight: Font.DemiBold
+                            }
+                            Item { Layout.fillWidth: true }
+                            Text {
+                                visible: statsPage.activeRoomFilter !== ""
+                                text: "当前：" + statsPage.activeRoomLabel
+                                color: Theme.accent
+                                font.family: Theme.family
+                                font.pixelSize: 11
+                                font.weight: Font.Medium
+                            }
+                        }
+                        GridLayout {
+                            Layout.fillWidth: true
+                            columns: statsPage.narrow ? 1 : (statsPage.byRoomList.length === 1 ? 1 : 2)
+                            columnSpacing: 8
+                            rowSpacing: 8
+                            uniformCellWidths: true
+                            Repeater {
+                                model: statsPage.byRoomList
+                                Rectangle {
+                                    required property var modelData
+                                    objectName: "winStatsRoomCard_" + (modelData.room_tag || "unknown")
+                                    readonly property bool selected: !!modelData.is_active
+                                    readonly property int trackedBeans: Number(modelData.beans_tracked_games || 0)
+                                    readonly property int netBeans: Number(modelData.beans_net || 0)
+                                    Layout.fillWidth: true
+                                    implicitHeight: roomCardCol.implicitHeight + 14
+                                    radius: Theme.radiusMd
+                                    color: selected ? Theme.accentSoft : (roomHover.hovered ? Theme.surfaceHover : Theme.inset)
+                                    border.width: 1
+                                    border.color: selected ? Theme.accent : Theme.lineSubtle
+                                    ColumnLayout {
+                                        id: roomCardCol
+                                        anchors.fill: parent
+                                        anchors.margins: 8
+                                        spacing: 3
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            Text {
+                                                text: modelData.room_label || "未分类"
+                                                color: selected ? Theme.accent : Theme.ink
+                                                font.family: Theme.family
+                                                font.pixelSize: 12
+                                                font.weight: Font.DemiBold
+                                                Layout.fillWidth: true
+                                                elide: Text.ElideRight
+                                            }
+                                            Text {
+                                                text: Number(modelData.games || 0) + " 局"
+                                                color: Theme.faint
+                                                font.family: Theme.family
+                                                font.pixelSize: 11
+                                            }
+                                        }
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            Text {
+                                                text: modelData.win_rate_text || "—"
+                                                color: Number(modelData.games || 0) === 0 ? Theme.faint
+                                                     : Number(modelData.win_rate || 0) >= 50 ? Theme.accent : Theme.danger
+                                                font.family: Theme.family
+                                                font.pixelSize: 16
+                                                font.bold: true
+                                            }
+                                            Item { Layout.fillWidth: true }
+                                            Text {
+                                                text: (modelData.grade_sum_text || "0") + "级 (" + (modelData.mean_grade_text || "0.00") + ")"
+                                                color: Theme.muted
+                                                font.family: Theme.family
+                                                font.pixelSize: 11
+                                            }
+                                        }
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            Text {
+                                                text: trackedBeans > 0 ? ("净豆 " + (modelData.beans_net_text || "—")) : "无抓包豆数记录"
+                                                color: trackedBeans <= 0 ? Theme.faint : (netBeans >= 0 ? Theme.accent : Theme.danger)
+                                                font.family: Theme.family
+                                                font.pixelSize: 11
+                                                font.weight: trackedBeans > 0 ? Font.Medium : Font.Normal
+                                                Layout.fillWidth: true
+                                                elide: Text.ElideRight
+                                            }
+                                            Text {
+                                                visible: Number(modelData.table_4x_games || 0) > 0
+                                                text: "4× " + Number(modelData.table_4x_games || 0) + "局"
+                                                color: Theme.amber
+                                                font.family: Theme.family
+                                                font.pixelSize: 10
+                                            }
+                                        }
+                                    }
+                                    HoverHandler { id: roomHover; cursorShape: Qt.PointingHandCursor }
+                                    TapHandler {
+                                        onTapped: statsPage.selectRoomFilter(selected ? "" : (modelData.room_tag || ""))
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     // PER-MODEL VISUAL LEADERBOARD
                     ColumnLayout {
                         objectName: "winStatsByModelList"
@@ -422,7 +594,9 @@ Item {
                         Layout.fillWidth: true
                         spacing: 6
                         Text {
-                            text: "分模型横评"
+                            text: statsPage.activeRoomFilter !== ""
+                                ? ("分模型横评（" + statsPage.activeRoomLabel + "）")
+                                : "分模型横评"
                             color: Theme.muted
                             font.family: Theme.family
                             font.pixelSize: 12
@@ -461,6 +635,20 @@ Item {
                         Layout.fillWidth: true
                         text: "开局加倍统计：" + (statsPage.doubleStatsData.summary_text || "")
                         color: Theme.amber
+                        font.family: Theme.family
+                        font.pixelSize: 11
+                        font.weight: Font.Medium
+                        textFormat: Text.PlainText
+                        wrapMode: Text.Wrap
+                    }
+
+                    Text {
+                        objectName: "winStatsBeansSummaryText"
+                        visible: !!(statsPage.beansSummaryData && statsPage.beansSummaryData.summary_text)
+                        Layout.fillWidth: true
+                        text: "豆子与桌况：" + (statsPage.beansSummaryData.summary_text || "")
+                        color: Number(statsPage.beansSummaryData.tracked_games || 0) <= 0 ? Theme.muted
+                             : Number(statsPage.beansSummaryData.beans_net || 0) >= 0 ? Theme.accent : Theme.danger
                         font.family: Theme.family
                         font.pixelSize: 11
                         font.weight: Font.Medium
@@ -578,20 +766,39 @@ Item {
                                         font.bold: true
                                     }
                                 }
+                                Rectangle {
+                                    visible: !!(modelData.room_short_label)
+                                    implicitHeight: 17
+                                    implicitWidth: roomTagTxt.implicitWidth + 8
+                                    radius: Theme.radiusSm
+                                    color: modelData.room_tag === "classic_middle" ? Theme.amberSoft : Theme.panelElevated
+                                    border.color: modelData.room_tag === "classic_middle"
+                                        ? Qt.rgba(Theme.amber.r, Theme.amber.g, Theme.amber.b, 0.45)
+                                        : Theme.line
+                                    Text {
+                                        id: roomTagTxt
+                                        anchors.centerIn: parent
+                                        text: modelData.room_short_label || ""
+                                        color: modelData.room_tag === "classic_middle" ? Theme.amber : Theme.muted
+                                        font.family: Theme.family
+                                        font.pixelSize: 9
+                                        font.weight: Font.DemiBold
+                                    }
+                                }
                                 Text {
                                     text: "打" + statsPage.levelName(modelData.level)
                                     color: Theme.ink
                                     font.family: Theme.family
                                     font.pixelSize: 11
                                     font.weight: Font.Medium
-                                    Layout.preferredWidth: 28
+                                    Layout.preferredWidth: 26
                                 }
                                 Text {
                                     text: "名次 " + (modelData.rank_text || "—")
                                     color: Theme.muted
                                     font.family: Theme.family
                                     font.pixelSize: 11
-                                    Layout.preferredWidth: 56
+                                    Layout.preferredWidth: 52
                                 }
                                 Text {
                                     Layout.fillWidth: true
@@ -600,6 +807,30 @@ Item {
                                     font.family: Theme.family
                                     font.pixelSize: 11
                                     elide: Text.ElideRight
+                                }
+                                Text {
+                                    visible: !!(modelData.net_bean_compact)
+                                    text: modelData.net_bean_compact || ""
+                                    color: Number(modelData.net_bean_delta || 0) >= 0 ? Theme.accent : Theme.danger
+                                    font.family: Theme.monoFamily
+                                    font.pixelSize: 10
+                                    font.weight: Font.DemiBold
+                                }
+                                Rectangle {
+                                    visible: !!modelData.any_hosted
+                                    implicitHeight: 17
+                                    implicitWidth: hostedTxt.implicitWidth + 8
+                                    radius: Theme.radiusPill
+                                    color: Theme.dangerSoft
+                                    Text {
+                                        id: hostedTxt
+                                        anchors.centerIn: parent
+                                        text: "托管"
+                                        color: Theme.danger
+                                        font.family: Theme.family
+                                        font.pixelSize: 9
+                                        font.bold: true
+                                    }
                                 }
                                 Rectangle {
                                     visible: !!modelData.doubled || modelData.double_decision === "dry_run_would_double"

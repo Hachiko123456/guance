@@ -79,6 +79,7 @@ class SessionEngine:
         self._last_sequence = -1
         self._game_invalid_reason = ""
         self._seen_peripheral_fields: set[tuple[str, int, str]] = set()
+        self._latest_room_terms: tuple[int | None, int | None, int | None] = (None, None, None)
 
     @property
     def latest_observation(self):
@@ -107,6 +108,7 @@ class SessionEngine:
         self._last_sequence = -1
         self._game_invalid_reason = ""
         self._seen_peripheral_fields.clear()
+        self._latest_room_terms = (None, None, None)
         if self._reset_observer is not None:
             self._reset_observer()
 
@@ -239,6 +241,13 @@ class SessionEngine:
         except (ValueError, TypeError):
             return False, [EngineUpdate(kind="error", message=self._paused_reason,
                                         error_code="engine_paused")], ()
+        for ev in events:
+            if (
+                isinstance(ev, InformationalEvent)
+                and ev.command in {3000, 3010}
+                and ev.room_base_score is not None
+            ):
+                self._latest_room_terms = (ev.room_ticket, ev.room_base_score, ev.room_cap)
         deal_idx = next((idx for idx, ev in enumerate(events) if isinstance(ev, DealEvent)), -1)
         if deal_idx < 0:
             return False, [EngineUpdate(kind="error", message=self._paused_reason,
@@ -436,6 +445,18 @@ class SessionEngine:
             # verified reconnect marker and must not sever a same-connection
             # game chain or mutate state.  Transport connection IDs and
             # sequence continuity remain the authoritative reconnect guards.
+            # 3000/3010 carry pure numeric venue terms (ticket, base_score, cap)
+            # right before 3001 DealEvent. Retain them for the session/current game
+            # without emitting a state update or altering state_version.
+            if event.command in {3000, 3010} and event.room_base_score is not None:
+                self._latest_room_terms = (
+                    event.room_ticket,
+                    event.room_base_score,
+                    event.room_cap,
+                )
+                if self._state is not None and self._state.phase in {"waiting_deal", "waiting_start"}:
+                    self._state.set_room_terms(*self._latest_room_terms)
+                return []
             if self._state is not None and event.command in {3002, 3003}:
                 self._state.apply_informational(event)
                 # Evidence is display-only. Do not emit an observation or
@@ -466,6 +487,8 @@ class SessionEngine:
             # deal cannot destroy the previous terminal state.
             if self._state is None or self._state.phase in {"ended", "settled"}:
                 candidate = GameState(self._new_game_id())
+                if self._latest_room_terms[1] is not None:
+                    candidate.set_room_terms(*self._latest_room_terms)
                 try:
                     candidate.apply_deal(event)
                 except StateError as exc:

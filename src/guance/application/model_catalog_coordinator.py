@@ -3,10 +3,34 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+import importlib.util
 from pathlib import Path
 from typing import Any
 
 from guance.ports.model import ActiveSelectionDTO, ModelBackendError, ModelCatalogPort
+
+
+def _is_backend_available(backend: str | None) -> bool:
+    """Metadata-only runtime check using top-level package names (never imports heavy libs)."""
+    if backend == "torch":
+        try:
+            return importlib.util.find_spec("torch") is not None
+        except (ImportError, ValueError):
+            return False
+    if backend == "onnx":
+        try:
+            return importlib.util.find_spec("onnxruntime") is not None
+        except (ImportError, ValueError):
+            return False
+    return True
+
+
+def _backend_tag(backend: str | None) -> str:
+    if backend == "onnx":
+        return "[ONNX]"
+    if backend == "torch":
+        return "[PT]"
+    return ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,9 +88,20 @@ def build_catalog_presentation(
         if (scan_entries and callable(order_fn))
         else list(scan_entries)
     )
+    runnable_entries = [
+        entry for entry in ordered_entries if _is_backend_available(entry.backend)
+    ]
+    latest_entry = (
+        runnable_entries[0]
+        if runnable_entries
+        else (ordered_entries[0] if ordered_entries else None)
+    )
+    latest_model_id = latest_entry.model_id if latest_entry is not None else ""
+
     dropdown_options: list[dict[str, Any]] = []
-    for idx, entry in enumerate(ordered_entries):
-        is_latest = idx == 0
+    for entry in ordered_entries:
+        is_latest = bool(latest_model_id and entry.model_id == latest_model_id)
+        runtime_available = _is_backend_available(entry.backend)
         ts = 0.0
         if callable(ts_fn):
             try:
@@ -74,11 +109,13 @@ def build_catalog_presentation(
             except Exception:
                 ts = 0.0
         updated_date = datetime.fromtimestamp(ts).strftime("%Y-%m-%d") if ts > 0.0 else ""
-        name = (
+        base_name = (
             entry.model_id
             if entry.directory == entry.model_id
             else f"{entry.model_id} [{entry.directory}]"
         )
+        runtime_tag = _backend_tag(entry.backend)
+        name = f"{base_name} {runtime_tag}" if runtime_tag else base_name
         tags: list[str] = []
         if is_latest:
             tags.append("最新")
@@ -88,11 +125,12 @@ def build_catalog_presentation(
         dropdown_options.append({
             "model_id": entry.model_id,
             "directory": entry.directory,
+            "backend": entry.backend,
+            "runtime_available": runtime_available,
             "label": label,
             "is_latest": is_latest,
             "updated_date": updated_date,
         })
-    latest_model_id = ordered_entries[0].model_id if ordered_entries else ""
 
     source = persisted_source or requested_source
     effective_active_id = active_catalog_id

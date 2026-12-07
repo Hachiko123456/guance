@@ -113,6 +113,7 @@ class GuanceViewModel(QObject):
     winStatsResetSessionRequested = Signal()
     winStatsClearAllRequested = Signal()
     winStatsExportRequested = Signal()
+    winStatsRoomFilterRequested = Signal(str)
     _incoming = Signal(str, object)
 
     def __init__(self, parent: QObject | None = None) -> None:
@@ -605,6 +606,11 @@ class GuanceViewModel(QObject):
     def request_export_win_stats(self) -> None:
         if not self._demo:
             self.winStatsExportRequested.emit()
+
+    @Slot(str)
+    def request_win_stats_room_filter(self, room_tag: str) -> None:
+        if not self._demo:
+            self.winStatsRoomFilterRequested.emit(str(room_tag or ""))
 
     def set_catalog(
         self,

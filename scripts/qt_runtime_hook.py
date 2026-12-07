@@ -51,9 +51,9 @@ if _marvel_site.is_dir():
             pass
         os.environ["PATH"] = str(_torch_lib) + os.pathsep + os.environ.get("PATH", "")
 
-# The optional frozen DanKS CPU profile vendors its Torch runtime under
-# ``danks_runtime/site-packages`` with the same append-never-prepend and DLL
-# registration rules; profiles without this directory are unaffected.
+# The optional frozen DanKS CPU / ONNX profiles vendor their inference runtime
+# under ``danks_runtime/site-packages`` with the same append-never-prepend and
+# DLL registration rules; profiles without this directory are unaffected.
 _danks_site = base / "danks_runtime" / "site-packages"
 if _danks_site.is_dir():
     if str(_danks_site) not in sys.path:
@@ -65,6 +65,13 @@ if _danks_site.is_dir():
         except (AttributeError, OSError):
             pass
         os.environ["PATH"] = str(_torch_lib) + os.pathsep + os.environ.get("PATH", "")
+    _ort_capi = _danks_site / "onnxruntime" / "capi"
+    if _ort_capi.is_dir():
+        try:
+            _dll_dirs.append(os.add_dll_directory(str(_ort_capi)))
+        except (AttributeError, OSError):
+            pass
+        os.environ["PATH"] = str(_ort_capi) + os.pathsep + os.environ.get("PATH", "")
 
 # Pin the controlled VC runtime and binding support DLLs before any Qt Python
 # extension imports.  This avoids AddDllDirectory's intentionally unspecified

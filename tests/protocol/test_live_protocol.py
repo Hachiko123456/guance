@@ -543,3 +543,152 @@ def test_live_parser_downgrades_unknown_peripheral_command_without_dropping_sibl
     sub.extend(bad_envelope)
     with pytest.raises(ValueError):
         parse_aggregate(aggregate([bytes(sub)]))
+
+
+def test_live_parser_extracts_room_terms_from_3000_and_3010_safely() -> None:
+    from guance.domain.events import InformationalEvent
+    from guance.infrastructure.protocol.live import parse_aggregate
+
+    body_3000 = field(1, 0, 100) + field(2, 0, 1000) + field(3, 0, 20000)
+    body_3010 = field(5, 0, 600) + field(6, 0, 4000) + field(7, 0, 70000)
+    events = parse_aggregate(aggregate([
+        record(3000, 1, body_3000),
+        record(3010, 11, body_3010),
+    ]))
+    assert len(events) == 2
+    assert isinstance(events[0], InformationalEvent) and events[0].command == 3000
+    assert (events[0].room_ticket, events[0].room_base_score, events[0].room_cap) == (100, 1000, 20000)
+    assert isinstance(events[1], InformationalEvent) and events[1].command == 3010
+    assert (events[1].room_ticket, events[1].room_base_score, events[1].room_cap) == (600, 4000, 70000)
+
+    # Malformed / empty 3000 must degrade softly to None without failing closed.
+    soft = parse_aggregate(aggregate([record(3000, 1, field(1, 0, 0))]))[0]
+    assert isinstance(soft, InformationalEvent)
+    assert soft.room_ticket is None and soft.room_base_score is None and soft.room_cap is None
+
+
+def test_live_parser_extracts_3008_numeric_economics_without_leaking_hands_or_identities() -> None:
+    from guance.domain.events import SettlementEvent
+    from guance.infrastructure.protocol.live import parse_aggregate
+
+    neg_delta = (1 << 64) - 16000  # signed int64 -> -16000
+    pos_delta = 16000
+    packed_f10 = b"".join(varint(x) for x in (2, 1, 1, 4))
+    packed_f11 = b"".join(varint(x) for x in (pos_delta, neg_delta, pos_delta, neg_delta))
+    packed_f12 = b"".join(varint(x) for x in (1, 2, 1, 1))
+    f15_blob = field(8, 0, 187)
+    f17_blob = fixed64_field(1, 16.0) + fixed64_field(2, 4.0)
+    # Include opponent remaining hand (f13) and sensitive player identity blob (f22).
+    opp_hand = field(1, 0, 2) + field(2, 2, b"\x11\x12")
+    secret_identity = field(1, 2, b"SECRET_PLAYER_NICKNAME_UID_999999")
+    settlement = (
+        field(2, 0, 4000)
+        + field(3, 2, b"\x01\x03\x02\x04")
+        + field(8, 0, 4)
+        + field(10, 2, packed_f10)
+        + field(11, 2, packed_f11)
+        + field(12, 2, packed_f12)
+        + b"".join(field(13, 2, opp_hand) for _ in range(4))
+        + field(15, 2, f15_blob)
+        + field(17, 2, f17_blob)
+        + field(22, 2, secret_identity)
+    )
+    events = parse_aggregate(aggregate([record(3008, 9, settlement)]))
+    assert len(events) == 1
+    ev = events[0]
+    assert isinstance(ev, SettlementEvent)
+    assert ev.ranks_by_seat == (1, 3, 2, 4)
+    assert ev.base_score == 4000
+    assert ev.grade_multiplier == 4
+    assert ev.seat_double_multipliers == (2, 1, 1, 4)
+    assert ev.seat_bean_deltas == (16000, -16000, 16000, -16000)
+    assert ev.seat_settlement_flags == (1, 2, 1, 1)
+    assert ev.table_multiplier == 16.0
+    assert ev.double_factor == 4.0
+    assert ev.server_duration_s == 187
+    # Strict privacy boundary: neither opponent hands (f13) nor player identities (f22) appear.
+    assert "SECRET_PLAYER_NICKNAME" not in repr(ev)
+    assert not hasattr(ev, "opponent_hands")
+    assert not hasattr(ev, "player_info")
+
+
+def test_live_parser_extracts_hosting_flag_and_session_exposes_snapshot_only() -> None:
+    from guance.domain.events import ActionEvent
+    from guance.domain.session import SessionEngine
+    from guance.infrastructure.protocol.live import parse_aggregate
+    from guance.domain.cards import full_deck
+
+    deck = list(full_deck())
+    my_hand = deck[:27]
+    # Include 4 cards for a bomb play (combo_type=8) and a hosted pass (3006.f8=1).
+    body_3000 = field(1, 0, 600) + field(2, 0, 4000) + field(3, 0, 70000)
+    packed_hand = b"".join(varint(c) for c in my_hand)
+    body_3001 = field(1, 0, 27) + field(2, 2, packed_hand) + field(3, 0, 0) + field(4, 0, 2)
+    body_3004 = field(1, 0, 0) + field(2, 0, 20) + field(3, 0, 2) + field(4, 0, 35)
+    bomb_cards = my_hand[:4]
+    body_3005_hosted = (
+        field(2, 0, 0)
+        + field(3, 0, 3)
+        + field(4, 0, 8)
+        + field(5, 0, 23)
+        + field(6, 0, 4)
+        + field(7, 2, b"".join(varint(c) for c in bomb_cards))
+        + field(8, 0, 1)
+        + field(9, 0, 20)
+        + field(11, 2, b"x" * 20)
+        + field(13, 0, 1)
+    )
+    body_3006_hosted = (
+        field(2, 0, 3)
+        + field(3, 0, 2)
+        + field(5, 0, 20)
+        + field(8, 0, 1)
+    )
+    body_3006_normal = field(2, 0, 2) + field(3, 0, 1) + field(5, 0, 20)
+    events = parse_aggregate(aggregate([
+        record(3000, 1, body_3000),
+        record(3001, 2, body_3001),
+        record(3004, 5, body_3004),
+        record(3005, 6, body_3005_hosted),
+        record(3006, 7, body_3006_hosted),
+        record(3006, 7, body_3006_normal),
+    ]))
+    assert isinstance(events[3], ActionEvent) and events[3].is_hosted is True
+    assert isinstance(events[4], ActionEvent) and events[4].is_hosted is True
+    assert isinstance(events[5], ActionEvent) and events[5].is_hosted is False
+
+    from guance.contracts import SourceFrame
+    from guance.infrastructure.protocol.live import GAME_HOST
+
+    engine = SessionEngine("sess-meta", aggregate_parser=parse_aggregate, accepted_host=GAME_HOST)
+    # 3000 alone must not emit any state_update.
+    f0 = SourceFrame(
+        host=GAME_HOST, direction="server", payload=aggregate([record(3000, 1, body_3000)]),
+        received_at=1.0, sequence=1, connection_id="c1",
+    )
+    assert engine.feed(f0) == []
+    f1 = SourceFrame(
+        host=GAME_HOST, direction="server",
+        payload=aggregate([
+            record(3001, 2, body_3001),
+            record(3004, 5, body_3004),
+            record(3005, 6, body_3005_hosted),
+            record(3006, 7, body_3006_hosted),
+            record(3006, 7, body_3006_normal),
+        ]),
+        received_at=2.0, sequence=2, connection_id="c1",
+    )
+    engine.feed(f1)
+    state = engine.state
+    assert state is not None
+    snap = state.table_snapshot("sess-meta", 2.0)
+    assert snap["room_ticket"] == 600
+    assert snap["room_base_score"] == 4000
+    assert snap["room_cap"] == 70000
+    assert snap["room_tag"] == "classic_middle"
+    assert snap["hosted_actions_by_seat"] == [1, 0, 0, 1]
+    assert snap["bombs_by_seat"] == [1, 0, 0, 0]
+    # Observation / public_state_v2 must remain pure protocol game state (no room_ticket leakage).
+    obs = state.observation("sess-meta", 2.0)
+    assert obs is not None
+    assert "room_ticket" not in obs.to_dict() and "settlement_metrics" not in obs.to_dict()

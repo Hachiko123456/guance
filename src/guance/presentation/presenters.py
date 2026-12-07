@@ -159,6 +159,8 @@ def localize_error(value: Any, error_code: Any = "") -> str:
         return "建议未通过校验。请在诊断中查看失败原因。"
     if "model_inference" in haystack or "model_timeout" in haystack:
         return "模型计算遇到问题。请在诊断中查看失败原因。"
+    if "model_unavailable" in haystack:
+        return "当前运行环境不支持所选模型格式或缺少对应运行时（严禁静默回退）。请在设置中检查并切换当前环境受支持的模型（如 [ONNX] 或 [PT]），或在诊断中查看原因。"
     if "model" in haystack:
         return "模型暂不可用。请在设置中检查已选模型，在诊断中查看原因。"
     if "protocol_rejected" in haystack or "protocol frame rejected" in haystack:

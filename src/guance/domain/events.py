@@ -83,6 +83,8 @@ class ActionEvent:
     reset_flag: int | None = None
     finish_rank: int | None = None
     own_hand_snapshot: tuple[int, ...] | None = field(default=None, repr=False)
+    # Optional peripheral server flag indicating timeout/AI-hosted action (3005.f13 / 3006.f8).
+    is_hosted: bool = False
     # Replay-only assertions; the observed live protocol has no verified action ID.
     action_index: int | None = None
     expected_trick: int | None = None
@@ -96,6 +98,15 @@ class SettlementEvent:
     # Private opponent cards may be present only after settlement. Validate them
     # ephemerally, then discard. Never serialize this event into diagnostics/UI.
     remaining_hands: tuple[tuple[int, ...], ...] = field(repr=False)
+    # Pure numeric, privacy-safe settlement economics (3008); never holds hands or identities.
+    base_score: int | None = None
+    grade_multiplier: int | None = None
+    seat_double_multipliers: tuple[int, ...] | None = None
+    seat_bean_deltas: tuple[int, ...] | None = None
+    seat_settlement_flags: tuple[int, ...] | None = None
+    table_multiplier: float | None = None
+    double_factor: float | None = None
+    server_duration_s: int | None = None
     meta: SourceMeta = field(default_factory=SourceMeta)
 
 
@@ -160,6 +171,10 @@ class InformationalEvent:
     reported_seat_snapshot: tuple[int, ...] | None = None
     reported_values: tuple[float, ...] | None = None
     reported_flag: int | None = None
+    # Pure numeric room fee/stake terms from 3000/3010 (ticket, base_score, cap).
+    room_ticket: int | None = None
+    room_base_score: int | None = None
+    room_cap: int | None = None
     unknown_command: bool = False
     meta: SourceMeta = field(default_factory=SourceMeta)
 

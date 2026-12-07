@@ -20,6 +20,14 @@ dev = [
 ]
 
 vision = ["opencv-python==4.13.0.92"]
+onnx = ["onnxruntime==1.32.0"]
+# Offline developer export dependencies (.pt -> .onnx via scripts/export_danks_onnx.py):
+# requires CPU PyTorch plus onnx/onnxscript alongside onnxruntime.
+onnx-export = [
+  "onnxruntime==1.32.0",
+  "onnx==1.23.2",
+  "onnxscript==0.7.2",
+]
 
 [project.gui-scripts]
 guance-hand-review = "guance.hand_preview:main"

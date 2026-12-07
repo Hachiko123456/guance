@@ -28,7 +28,6 @@ import time
 from typing import Any, Iterable
 
 import numpy as np
-import torch
 
 from .vendor.danks.retrieval.budget import RetrievalBudget
 from .vendor.danks.retrieval.cards import normalize_cards
@@ -241,16 +240,61 @@ class RecommendationEngine:
                       (self._top_k,), (HISTORY_LENGTH, HISTORY_EVENT_DIM)):
             raise DanksV3CoreError("FEATURE_SHAPE_INVALID",
                                    f"unexpected feature shapes {shapes}")
+        for feature_name, value in (
+            ("state", state),
+            ("candidates", candidates),
+            ("mask", mask),
+            ("history", history),
+        ):
+            if not bool(np.isfinite(value).all()):
+                raise DanksV3CoreError(
+                    "INFERENCE_NON_FINITE",
+                    f"non-finite feature tensor: {feature_name}",
+                )
+        if not bool(np.any(mask > 0)):
+            raise DanksV3CoreError(
+                "INFERENCE_MASK_EMPTY",
+                "candidate mask has no valid slot",
+            )
+        runtime = str(getattr(self._loaded, "runtime", "torch") or "torch")
         started = time.perf_counter()
-        with torch.inference_mode():
-            logits = self._model.policy_forward(
-                *(torch.from_numpy(value).unsqueeze(0)
-                  for value in (state, candidates, mask, history)))
-        forward_ms = (time.perf_counter() - started) * 1000
-        if not torch.isfinite(logits).all().item():
-            raise DanksV3CoreError("INFERENCE_NON_FINITE",
-                                   "policy forward produced non-finite logits")
-        raw_logits_1d = logits[0].detach().cpu().numpy()
+        if runtime == "onnx":
+            try:
+                logits_arr = self._model.policy_forward(
+                    state[None, :],
+                    candidates[None, :, :],
+                    mask[None, :],
+                    history[None, :, :],
+                )
+            except ValueError as exc:
+                raise DanksV3CoreError("INFERENCE_NON_FINITE", str(exc)) from exc
+            forward_ms = (time.perf_counter() - started) * 1000
+            if (
+                logits_arr.shape != (1, self._top_k)
+                or not bool(np.isfinite(logits_arr).all())
+            ):
+                raise DanksV3CoreError(
+                    "INFERENCE_NON_FINITE",
+                    "policy forward produced non-finite logits",
+                )
+            raw_logits_1d = np.asarray(logits_arr[0], dtype=np.float32)
+        elif runtime == "torch":
+            import torch
+
+            with torch.inference_mode():
+                logits = self._model.policy_forward(
+                    *(torch.from_numpy(value).unsqueeze(0)
+                      for value in (state, candidates, mask, history)))
+            forward_ms = (time.perf_counter() - started) * 1000
+            if not torch.isfinite(logits).all().item():
+                raise DanksV3CoreError("INFERENCE_NON_FINITE",
+                                       "policy forward produced non-finite logits")
+            raw_logits_1d = logits[0].detach().cpu().numpy()
+        else:
+            raise DanksV3CoreError(
+                "MODEL_VERSION_UNSUPPORTED",
+                f"unsupported selector runtime {runtime!r}",
+            )
         selected_index, vote_split_info = _select_slot_with_vote_split_guard(
             raw_logits_1d, mask, ranked, ctx
         )
@@ -276,7 +320,7 @@ class RecommendationEngine:
         return Recommendation(
             hand=tuple(hand), legal_action_count=len(legal_actions), top10=top,
             selected=top[selected_index],
-            logits=tuple(float(value) for value in logits[0].tolist()),
+            logits=tuple(float(value) for value in raw_logits_1d.tolist()),
             feature_shapes=shapes, feature_sha256=hashes,
             rank_ms=rank_ms, featurize_ms=featurize_ms, forward_ms=forward_ms,
             first_query=first_query,

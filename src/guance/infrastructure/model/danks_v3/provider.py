@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from time import perf_counter
 from typing import Any, Mapping
 
@@ -29,6 +29,7 @@ from guance.contracts import (
 from ..errors import ModelBackendError
 from ..factory import AbstractProviderFactory
 from ..manifest import ModelBundle, ModelManifest, sha256_file
+from ..selection import is_reparse_point
 # Heavy imports (torch/numpy via loader/core/adapter) stay method-local:
 # default_registry() must never eagerly import an optional runtime
 # (architecture guard).  The vendored schema module is pure stdlib.
@@ -39,6 +40,9 @@ DANKS_V3_PROVIDER = "danks_v3"
 DANKS_V3_BACKEND = "torch"
 DANKS_V3_RUNTIME = "torch"
 DANKS_V3_RUNTIME_CONTRACT = "danks.v3.torch.cpu.v1"
+DANKS_V3_ONNX_BACKEND = "onnx"
+DANKS_V3_ONNX_RUNTIME = "onnx"
+DANKS_V3_ONNX_RUNTIME_CONTRACT = "danks.v3.onnx.cpu.v1"
 DANKS_V3_FACTS_CONTRACT = "danks.declared-facts.v1"
 DANKS_V3_INPUT_CONTRACT = PUBLIC_GAME_CONTRACT
 DANKS_V3_SCORE_KIND = "danks_v3_selector_logit"
@@ -52,6 +56,45 @@ DANKS_V3_ALLOWED_CLASSIFICATIONS = frozenset({"experimental", "evaluation_only"}
 DANKS_V3_EXPECTED_READINESS = {"experimental": True, "production_ready": False,
                                "strength_claim": False}
 DANKS_V3_ARTIFACT_FORMAT = "pt"
+DANKS_V3_ONNX_ARTIFACT_FORMAT = "onnx"
+
+_ALLOWED_BACKENDS = frozenset({DANKS_V3_BACKEND, DANKS_V3_ONNX_BACKEND})
+_PAIRED_CONTRACTS: dict[tuple[str, str, str], frozenset[str]] = {
+    (DANKS_V3_BACKEND, DANKS_V3_RUNTIME, DANKS_V3_ARTIFACT_FORMAT): frozenset({
+        DANKS_V3_RUNTIME_CONTRACT, DANKS_V3_FACTS_CONTRACT,
+    }),
+    (DANKS_V3_ONNX_BACKEND, DANKS_V3_ONNX_RUNTIME, DANKS_V3_ONNX_ARTIFACT_FORMAT): frozenset({
+        DANKS_V3_ONNX_RUNTIME_CONTRACT, DANKS_V3_FACTS_CONTRACT,
+    }),
+}
+
+# Explicit whitelist mapping internal DanksV3LoaderError codes to registered
+# MODEL_MESSAGES keys in guance.ports.model so ModelBackendError never rewrites
+# an unregistered load error into MODEL_INFERENCE_FAILED.
+_LOADER_ERROR_MAP: dict[str, str] = {
+    "MODEL_UNAVAILABLE": "MODEL_UNAVAILABLE",
+    "MODEL_SOURCE_IDENTITY_MISMATCH": "ARTIFACT_HASH_MISMATCH",
+    "MODEL_SOURCE_INVALID": "MODEL_SOURCE_INVALID",
+    "MODEL_VERSION_UNSUPPORTED": "MODEL_VERSION_UNSUPPORTED",
+    "MODEL_CHECKPOINT_INVALID": "MODEL_LOAD_FAILED",
+    "MODEL_WEIGHTS_INVALID": "MODEL_LOAD_FAILED",
+}
+
+
+def _map_loader_error(code: str) -> str:
+    return _LOADER_ERROR_MAP.get(code, "MODEL_LOAD_FAILED")
+
+
+def _reject_bundle_artifact_reparse(bundle: ModelBundle) -> None:
+    """Reject symlinks/Windows reparse points on bundle root or any relative artifact segment."""
+    root = bundle.root
+    if root.is_symlink() or is_reparse_point(root):
+        raise ModelBackendError("ARTIFACT_PATH_INVALID")
+    current = root
+    for part in PurePosixPath(bundle.manifest.artifact).parts:
+        current = current / part
+        if current.is_symlink() or is_reparse_point(current):
+            raise ModelBackendError("ARTIFACT_PATH_INVALID")
 
 # Live-gameplay wall-clock retrieval budget guard (reversible via
 # GUANCE_DANKS_LIVE_BUDGET=0 or overridden by DANKS_RETRIEVAL_BUDGET_SEC).
@@ -145,17 +188,29 @@ class DanksV3Advisor:
         if self._closed:
             raise ModelBackendError("MODEL_CLOSED")
         manifest = self.bundle.manifest
+        _reject_bundle_artifact_reparse(self.bundle)
         self.bundle.verify()
         if self._requested_device not in ("auto", "cpu"):
             raise ModelBackendError("MODEL_UNAVAILABLE")  # CPU-only deployment
         if self._loaded is None:
-            from .loader import DanksV3LoaderError, load_selector
+            from .loader import DanksV3LoaderError, load_onnx_selector, load_torch_selector
             try:
-                self._loaded = load_selector(
-                    self.bundle.artifact_path,
-                    expected_sha256=manifest.artifact_sha256)
+                if manifest.runtime == DANKS_V3_ONNX_RUNTIME:
+                    self._loaded = load_onnx_selector(
+                        self.bundle.artifact_path,
+                        expected_sha256=manifest.artifact_sha256,
+                        requested_device=self._requested_device,
+                    )
+                elif manifest.runtime == DANKS_V3_RUNTIME:
+                    self._loaded = load_torch_selector(
+                        self.bundle.artifact_path,
+                        expected_sha256=manifest.artifact_sha256,
+                    )
+                else:
+                    raise ModelBackendError("RUNTIME_UNSUPPORTED")
             except DanksV3LoaderError as exc:
-                raise ModelBackendError(exc.code) from None
+                raise ModelBackendError(_map_loader_error(exc.code)) from None
+            _reject_bundle_artifact_reparse(self.bundle)
             self.bundle.verify()
         # B1 verified optional native acceleration: fail closed when
         # GUANCE_DANKS_NATIVE=1 cannot initialize both verified extensions;
@@ -174,10 +229,16 @@ class DanksV3Advisor:
             if retrieval_backend == "native"
             else "danks.v3.cpu.python"
         )
+        default_runtime_contract = (
+            DANKS_V3_ONNX_RUNTIME_CONTRACT
+            if manifest.runtime == DANKS_V3_ONNX_RUNTIME
+            else DANKS_V3_RUNTIME_CONTRACT
+        )
         return ModelMetadata(
             status="loaded", provider=manifest.provider, backend=manifest.backend,
-            runtime=manifest.runtime, runtime_version="",
-            runtime_contract=manifest.runtime_contract or DANKS_V3_RUNTIME_CONTRACT,
+            runtime=manifest.runtime,
+            runtime_version=str(getattr(self._loaded, "runtime_version", "") or ""),
+            runtime_contract=manifest.runtime_contract or default_runtime_contract,
             model_version=manifest.model_version, iteration=0,
             model_sha256=manifest.artifact_sha256,
             bundle_fingerprint=manifest.artifact_sha256,
@@ -482,19 +543,21 @@ class DanksV3Advisor:
 
 class DanksV3Provider(AbstractProviderFactory):
     def validate(self, manifest: ModelManifest) -> None:
-        if manifest.provider != DANKS_V3_PROVIDER or manifest.backend != DANKS_V3_BACKEND:
+        if manifest.provider != DANKS_V3_PROVIDER or manifest.backend not in _ALLOWED_BACKENDS:
             raise ModelBackendError("BACKEND_UNSUPPORTED")
-        if manifest.runtime != DANKS_V3_RUNTIME:
+        if manifest.runtime != manifest.backend:
             raise ModelBackendError("RUNTIME_UNSUPPORTED")
         if (manifest.input_contract not in PUBLIC_GAME_CONTRACT_ALIASES
                 or manifest.output_contract not in ADVICE_CONTRACT_ALIASES):
             raise ModelBackendError("CONTRACT_UNSUPPORTED")
-        if (manifest.runtime_contract is not None
-                and manifest.runtime_contract != DANKS_V3_RUNTIME_CONTRACT
-                and manifest.runtime_contract != DANKS_V3_FACTS_CONTRACT):
-            raise ModelBackendError("RUNTIME_UNSUPPORTED")
-        if manifest.artifact_format != DANKS_V3_ARTIFACT_FORMAT:
+        allowed_contracts = _PAIRED_CONTRACTS.get(
+            (manifest.backend, manifest.runtime, manifest.artifact_format)
+        )
+        if allowed_contracts is None:
             raise ModelBackendError("MODEL_VERSION_UNSUPPORTED")
+        if (manifest.runtime_contract is not None
+                and manifest.runtime_contract not in allowed_contracts):
+            raise ModelBackendError("RUNTIME_UNSUPPORTED")
         expected = {"rules_version": DANKS_V3_RULES_VERSION,
                     "action_version": DANKS_V3_ACTION_VERSION,
                     "environment_version": DANKS_V3_ENVIRONMENT_VERSION,
@@ -508,14 +571,20 @@ class DanksV3Provider(AbstractProviderFactory):
     def validate_discovery(self, manifest: ModelManifest) -> None:
         """Family-level discovery: the stable contract subset only, so future
         same-contract weights stay discoverable without code changes."""
-        if manifest.provider != DANKS_V3_PROVIDER or manifest.backend != DANKS_V3_BACKEND:
+        if manifest.provider != DANKS_V3_PROVIDER or manifest.backend not in _ALLOWED_BACKENDS:
             raise ModelBackendError("BACKEND_UNSUPPORTED")
+        if manifest.runtime != manifest.backend:
+            raise ModelBackendError("RUNTIME_UNSUPPORTED")
+        allowed_contracts = _PAIRED_CONTRACTS.get(
+            (manifest.backend, manifest.runtime, manifest.artifact_format)
+        )
+        if allowed_contracts is None:
+            raise ModelBackendError("MODEL_VERSION_UNSUPPORTED")
         if (manifest.input_contract not in PUBLIC_GAME_CONTRACT_ALIASES
                 or manifest.output_contract not in ADVICE_CONTRACT_ALIASES):
             raise ModelBackendError("CONTRACT_UNSUPPORTED")
-        if manifest.runtime_contract is not None and \
-                manifest.runtime_contract not in (DANKS_V3_RUNTIME_CONTRACT,
-                                                  DANKS_V3_FACTS_CONTRACT):
+        if (manifest.runtime_contract is not None
+                and manifest.runtime_contract not in allowed_contracts):
             raise ModelBackendError("RUNTIME_UNSUPPORTED")
         validate_danks_v3_claims(manifest)
 
@@ -540,41 +609,78 @@ def build_bundle(
     model_id: str = DANKS_V3_MODEL_ID,
     model_version: str = FEATURE_VERSION,
     training_version: str = "online-unknown",
-    artifact_name: str = "top10_selector_v3_online.pt",
+    artifact_name: str | None = None,
+    runtime: str | None = None,
 ) -> ModelBundle:
-    """Materialize a schema 2 catalog bundle for a strictly verified DanKS V3 checkpoint.
+    """Materialize a schema 2 catalog bundle for a strictly verified DanKS V3 model.
 
-    Copies the checkpoint bytes unchanged, writes the manifest with the
-    original SHA-256 and a SHA256SUMS sidecar.  By default pins the phase 1
-    frozen checkpoint; alternate same-contract checkpoints (such as Phase 2
-    PPO checkpoints) must pass their explicit SHA-256 and pass ``load_selector``.
+    Supports both PyTorch ``.pt`` checkpoints and self-contained ONNX ``.onnx``
+    artifacts (without requiring PyTorch for ``.onnx``).  Copies the verified
+    bytes unchanged, writes the manifest with the original SHA-256 and a
+    ``SHA256SUMS`` sidecar.  Alternate same-contract checkpoints and ONNX models
+    must pass their explicit SHA-256 and pass strict loader validation.
     """
     source = Path(checkpoint_path)
+    if source.is_symlink() or is_reparse_point(source):
+        raise ModelBackendError("MODEL_SOURCE_INVALID")
     if not source.is_file():
         raise ModelBackendError("ARTIFACT_MISSING")
+    suffix = source.suffix.lower()
+    inferred_runtime = DANKS_V3_ONNX_RUNTIME if suffix == ".onnx" else DANKS_V3_RUNTIME
+    selected_runtime = inferred_runtime if runtime is None else runtime
+    if selected_runtime not in (DANKS_V3_RUNTIME, DANKS_V3_ONNX_RUNTIME):
+        raise ModelBackendError("RUNTIME_UNSUPPORTED")
+    if selected_runtime == DANKS_V3_ONNX_RUNTIME and suffix != ".onnx":
+        raise ModelBackendError("MODEL_SOURCE_INVALID")
+    if selected_runtime == DANKS_V3_RUNTIME and suffix == ".onnx":
+        raise ModelBackendError("MODEL_SOURCE_INVALID")
+    if selected_runtime == DANKS_V3_ONNX_RUNTIME:
+        from .onnx_runtime import MAX_ONNX_MODEL_BYTES
+        try:
+            source_size = source.stat().st_size
+        except OSError:
+            raise ModelBackendError("ARTIFACT_MISSING") from None
+        if source_size <= 0 or source_size > MAX_ONNX_MODEL_BYTES:
+            raise ModelBackendError("MODEL_LOAD_FAILED")
+
     digest = sha256_file(source)
     if digest != expected_sha256:
         raise ModelBackendError("ARTIFACT_HASH_MISMATCH")
-    if digest != CHECKPOINT_SHA256:
-        from .loader import DanksV3LoaderError, load_selector
+
+    if selected_runtime == DANKS_V3_ONNX_RUNTIME:
+        from .loader import DanksV3LoaderError, load_onnx_selector
         try:
-            load_selector(source, expected_sha256=digest)
+            load_onnx_selector(source, expected_sha256=digest)
         except DanksV3LoaderError as exc:
-            raise ModelBackendError(exc.code) from None
+            raise ModelBackendError(_map_loader_error(exc.code)) from None
+        target_artifact_name = artifact_name or source.name
+        backend_val = DANKS_V3_ONNX_BACKEND
+        format_val = DANKS_V3_ONNX_ARTIFACT_FORMAT
+    else:
+        if digest != CHECKPOINT_SHA256:
+            from .loader import DanksV3LoaderError, load_torch_selector
+            try:
+                load_torch_selector(source, expected_sha256=digest)
+            except DanksV3LoaderError as exc:
+                raise ModelBackendError(_map_loader_error(exc.code)) from None
+        target_artifact_name = artifact_name or "top10_selector_v3_online.pt"
+        backend_val = DANKS_V3_BACKEND
+        format_val = DANKS_V3_ARTIFACT_FORMAT
+
     root = Path(bundle_root)
     artifact_dir = root / "weights"
     artifact_dir.mkdir(parents=True, exist_ok=True)
-    artifact_rel = f"weights/{artifact_name}"
-    artifact = artifact_dir / artifact_name
+    artifact_rel = f"weights/{target_artifact_name}"
+    artifact = artifact_dir / target_artifact_name
     if not artifact.exists() or sha256_file(artifact) != digest:
         shutil.copyfile(source, artifact)
     manifest = ModelManifest.from_dict({
         "schema_version": 2,
         "model_id": model_id,
-        "backend": DANKS_V3_BACKEND,
+        "backend": backend_val,
         "provider": DANKS_V3_PROVIDER,
         "artifact": artifact_rel,
-        "artifact_format": DANKS_V3_ARTIFACT_FORMAT,
+        "artifact_format": format_val,
         "artifact_sha256": digest,
         "artifact_bytes": source.stat().st_size,
         "input_contract": DANKS_V3_INPUT_CONTRACT,
@@ -588,7 +694,7 @@ def build_bundle(
         "encoding_version": FEATURE_VERSION,
         "algorithm": DANKS_V3_ALGORITHM,
         "architecture": DANKS_V3_ARCHITECTURE,
-        "runtime": DANKS_V3_RUNTIME,
+        "runtime": selected_runtime,
         "classification": "experimental",
         "readiness": {"experimental": True, "production_ready": False,
                       "strength_claim": False},

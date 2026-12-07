@@ -1,6 +1,7 @@
 """Composition root for the Guance desktop application."""
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -222,6 +223,7 @@ def _run_frozen_smoke(args: Any) -> int:
             },
             "module_guards": {
                 "torch_loaded": "torch" in loaded_modules,
+                "onnxruntime_loaded": "onnxruntime" in loaded_modules,
                 "external_guandan_loaded": any(
                     name == "guandan_marvel" or name.startswith("guandan_marvel.")
                     or name == "nanopokerlib" or name.startswith("nanopokerlib.")
@@ -281,6 +283,82 @@ def _discover_dev_rules_source(root_dir: Path) -> Path | None:
     return None
 
 
+def _collect_screen_info() -> str:
+    """Return compact primary-screen geometry/DPR metadata when a Qt app exists."""
+    try:
+        app = QApplication.instance()
+        screen = app.primaryScreen() if app is not None else None
+        if screen is None:
+            return ""
+        geo = screen.geometry()
+        dpr = float(screen.devicePixelRatio())
+        return f"{geo.width()}x{geo.height()}@{dpr:.2f}x"
+    except Exception:
+        return ""
+
+
+def _build_strategy_metadata_provider() -> Any:
+    """Return a zero-I/O-per-game provider of vendored retrieval/formula metadata."""
+    cached: dict[str, Any] = {"double_formula": "formula_a_v2"}
+    try:
+        manifest_path = (
+            Path(__file__).resolve().parent
+            / "infrastructure"
+            / "model"
+            / "danks_v3"
+            / "vendor"
+            / "vendor_manifest.json"
+        )
+        if manifest_path.is_file():
+            raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+            upgrade = raw.get("retrieval_upgrade")
+            if isinstance(upgrade, dict) and isinstance(upgrade.get("name"), str):
+                cached["retrieval"] = upgrade["name"][:32]
+            src_commit = raw.get("source_commit")
+            if isinstance(src_commit, str) and src_commit:
+                cached["danks_commit"] = src_commit[:12]
+    except Exception:
+        pass
+    try:
+        from .domain.opening_strength import DOUBLE_2X_THRESHOLD
+        cached["double_threshold"] = float(DOUBLE_2X_THRESHOLD)
+    except Exception:
+        pass
+    return lambda: dict(cached)
+
+
+def _is_backend_available(backend: str | None) -> bool:
+    """Check runtime availability via metadata only (never imports heavy packages)."""
+    if backend == "torch":
+        try:
+            return importlib.util.find_spec("torch") is not None
+        except (ImportError, ValueError):
+            return False
+    if backend == "onnx":
+        try:
+            return importlib.util.find_spec("onnxruntime") is not None
+        except (ImportError, ValueError):
+            return False
+    return True
+
+
+def _manifest_backend(bundle_dir: Path) -> str | None:
+    manifest_path = bundle_dir / "manifest.json"
+    if not manifest_path.is_file():
+        return None
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        backend = data.get("backend")
+        return backend if isinstance(backend, str) and backend else None
+    except Exception:
+        return None
+
+
+def _bundle_backend_runnable(bundle_dir: Path) -> bool:
+    backend = _manifest_backend(bundle_dir)
+    return backend is not None and _is_backend_available(backend)
+
+
 def create_live_controller(vm: GuanceViewModel, paths: dict[str, Path], *, model_client_factory=None):
     """Compose the live parser, model, and controller without starting capture."""
     from .application.controller import GuanceController
@@ -305,9 +383,11 @@ def create_live_controller(vm: GuanceViewModel, paths: dict[str, Path], *, model
     )
     initial_packaged_model = None
     try:
-        latest = catalog.latest_entry()
-        if latest is not None:
-            initial_packaged_model = latest.source
+        scan = catalog.scan()
+        ordered = catalog.order_newest_first(scan.entries)
+        runnable = [entry for entry in ordered if _is_backend_available(entry.backend)]
+        if runnable:
+            initial_packaged_model = runnable[0].source
     except Exception:
         initial_packaged_model = None
     rules_source: str | Path | None = os.environ.get(SOURCE_ENV, "").strip() or None
@@ -320,7 +400,9 @@ def create_live_controller(vm: GuanceViewModel, paths: dict[str, Path], *, model
                     (
                         item
                         for item in catalog_root.iterdir()
-                        if item.is_dir() and (item / "manifest.json").is_file()
+                        if item.is_dir()
+                        and (item / "manifest.json").is_file()
+                        and _bundle_backend_runnable(item)
                     ),
                     key=lambda item: item.stat().st_mtime_ns,
                     reverse=True,
@@ -331,10 +413,12 @@ def create_live_controller(vm: GuanceViewModel, paths: dict[str, Path], *, model
             preferred_phase2 = catalog_root / "danks-v3-phase2-s1-u000150"
             if packaged_bundles:
                 initial_packaged_model = packaged_bundles[0]
-            elif preferred_phase2.is_dir():
+            elif preferred_phase2.is_dir() and _bundle_backend_runnable(preferred_phase2):
                 initial_packaged_model = preferred_phase2
             else:
-                initial_packaged_model = catalog_root / DANKS_BUNDLE_DIR_NAME
+                default_bundle = catalog_root / DANKS_BUNDLE_DIR_NAME
+                if _bundle_backend_runnable(default_bundle):
+                    initial_packaged_model = default_bundle
         if rules_source is None and capture_capability == "available":
             rules_source = danks_runtime / DANKS_RULES_DIR_NAME
     if rules_source is None:
@@ -367,6 +451,8 @@ def create_live_controller(vm: GuanceViewModel, paths: dict[str, Path], *, model
         ),
         initial_packaged_model=initial_packaged_model,
         recover_paused_on_next_deal=True,
+        screen_info=_collect_screen_info(),
+        strategy_metadata_provider=_build_strategy_metadata_provider(),
     )
 
 

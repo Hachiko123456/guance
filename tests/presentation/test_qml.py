@@ -1330,3 +1330,78 @@ def test_qml_exit_teardown_produces_zero_null_viewmodel_typeerrors() -> None:
 
     bad = [m for m in msgs if "TypeError" in m or "QObject::disconnect" in m]
     assert bad == [], f"Unexpected QML teardown warnings: {bad[:5]}"
+
+
+def test_stats_page_renders_room_filter_room_cards_and_beans_summary(split_ui) -> None:
+    from PySide6.QtCore import QPointF
+    from guance.domain.win_stats import MatchRecord, build_win_stats_snapshot
+
+    app, _engine, root, vm = split_ui
+    root.resize(560, 820)
+    rec = MatchRecord(
+        session_id="s1", game_id="g1", recorded_at="2026-12-06T07:00:00+00:00",
+        model_id="hco-50", model_version="v3",
+        level=5, won=False, grade_delta=-2, tier="single_loss",
+        my_rank=3, partner_rank=2, autoplay_used=True,
+    )
+    snap = build_win_stats_snapshot([rec], [rec], current_model_id="hco-50")
+    snap["active_room_filter"] = ""
+    snap["active_room_label"] = "全部场次"
+    snap["room_options"] = [
+        {"key": "", "label": "全部场次", "short_label": "全部", "games": 604, "active": True},
+        {"key": "classic_entry", "label": "经典初级场", "short_label": "初级", "games": 512, "active": False},
+        {"key": "classic_middle", "label": "经典中级场", "short_label": "中级", "games": 92, "active": False},
+    ]
+    snap["by_room"] = [
+        {
+            "room_tag": "classic_entry", "room_label": "经典初级场", "room_short_label": "初级",
+            "games": 512, "wins": 270, "losses": 242, "win_rate_text": "52.7%",
+            "grade_sum": 57, "grade_sum_text": "+57", "beans_tracked_games": 512,
+            "beans_net": -46823, "beans_net_text": "-46,823", "beans_compact_text": "-4.68w",
+            "table_double_games": 277, "hosted_games": 1, "is_active": False,
+        },
+        {
+            "room_tag": "classic_middle", "room_label": "经典中级场", "room_short_label": "中级",
+            "games": 92, "wins": 44, "losses": 48, "win_rate_text": "47.8%",
+            "grade_sum": -5, "grade_sum_text": "-5", "beans_tracked_games": 92,
+            "beans_net": -181815, "beans_net_text": "-181,815", "beans_compact_text": "-18.18w",
+            "table_double_games": 57, "hosted_games": 0, "is_active": False,
+        },
+    ]
+    snap["beans_summary"] = {
+        "tracked_games": 604, "beans_gross": -122238, "beans_net": -228638,
+        "beans_net_text": "-228,638", "beans_compact_text": "-22.86w",
+        "summary_text": "净豆 -228,638（604局 · 毛 -122,238 · 票 106,400） ｜ 桌加倍 334 局（含4× 51 局）",
+    }
+    snap["recent_matches"] = [{
+        "game_id": "g1", "level": 5, "won": False, "grade_delta": -2,
+        "tier": "single_loss", "label": "单下", "short_label": "单下",
+        "rank_text": "3/2", "model_id": "hco-50",
+        "room_tag": "classic_middle", "room_short_label": "中级",
+        "net_bean_delta": -16600, "net_bean_compact": "-1.66w",
+        "any_hosted": True, "autoplay_used": True,
+        "doubled": False, "double_decision": "", "duration_text": "2分15秒", "time_text": "12-06 16:35",
+    }]
+    vm.apply_win_stats(snap)
+    vm.navigate("stats")
+    _settle(app, 80)
+
+    stats_page = _child(root, "statsPage")
+    filter_row = _quick_named(stats_page, "winStatsRoomFilterRow")
+    assert filter_row is not None and filter_row.isVisible()
+    mid_pill = _quick_named(stats_page, "winStatsRoomFilterPill_classic_middle")
+    assert mid_pill is not None and mid_pill.isVisible()
+    room_section = _quick_named(stats_page, "winStatsByRoomSection")
+    assert room_section is not None and room_section.isVisible()
+    mid_card = _quick_named(stats_page, "winStatsRoomCard_classic_middle")
+    assert mid_card is not None and mid_card.isVisible()
+    beans_txt = _quick_named(stats_page, "winStatsBeansSummaryText")
+    assert beans_txt is not None and beans_txt.isVisible()
+    assert "-228,638" in str(beans_txt.property("text"))
+
+    selected_rooms: list[str] = []
+    vm.winStatsRoomFilterRequested.connect(selected_rooms.append)
+    center = mid_pill.mapToScene(QPointF(mid_pill.width() / 2, mid_pill.height() / 2)).toPoint()
+    QTest.mouseClick(root, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, center)
+    _settle(app, 50)
+    assert selected_rooms == ["classic_middle"]

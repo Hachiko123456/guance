@@ -29,6 +29,118 @@ _TIER_META: dict[OutcomeTier, tuple[bool, int, str, str]] = {
 }
 
 
+_ROOM_LABELS: dict[str, tuple[str, str]] = {
+    "classic_entry": ("经典初级场", "初级"),
+    "classic_middle": ("经典中级场", "中级"),
+    "classic_advanced": ("经典高级场", "高级"),
+    "classic_master": ("经典大师场", "大师"),
+    "": ("未分类", "未知"),
+    "unknown": ("未分类", "未知"),
+}
+
+_ROOM_SORT_ORDER: dict[str, int] = {
+    "": 0,
+    "classic_entry": 1,
+    "classic_middle": 2,
+    "classic_advanced": 3,
+    "classic_master": 4,
+    "unknown": 99,
+}
+
+
+def classify_room_tag(
+    ticket: int | None = None,
+    base_score: int | None = None,
+    cap: int | None = None,
+) -> str:
+    """Classify a room into a canonical privacy-safe tag from observed fee terms."""
+    t = ticket if (type(ticket) is int and ticket >= 0) else None
+    b = base_score if (type(base_score) is int and base_score > 0) else None
+    c = cap if (type(cap) is int and cap > 0) else None
+    if (t, b, c) == (100, 1000, 20000):
+        return "classic_entry"
+    if (t, b, c) == (600, 4000, 70000):
+        return "classic_middle"
+    if b == 1000 and t in (None, 100) and c in (None, 20000):
+        return "classic_entry"
+    if b == 4000 and t in (None, 600) and c in (None, 70000):
+        return "classic_middle"
+    if b is not None:
+        return f"classic_base_{b}"
+    return ""
+
+
+def normalize_room_filter(room_filter: str | None) -> str:
+    """Normalize a requested stats room filter ('' means all rooms)."""
+    raw = str(room_filter or "").strip().lower()
+    if not raw or raw == "all":
+        return ""
+    if raw in ("unknown", "unclassified"):
+        return "unknown"
+    return raw[:40]
+
+
+def room_display_label(room_tag: str) -> str:
+    tag = str(room_tag or "").strip()
+    if tag in _ROOM_LABELS:
+        return _ROOM_LABELS[tag][0]
+    if tag.startswith("classic_base_") and tag[13:].isdigit():
+        return f"经典场(底{tag[13:]})"
+    return tag or "未分类"
+
+
+def room_short_label(room_tag: str) -> str:
+    tag = str(room_tag or "").strip()
+    if tag in _ROOM_LABELS:
+        return _ROOM_LABELS[tag][1]
+    if tag.startswith("classic_base_") and tag[13:].isdigit():
+        return f"底{tag[13:]}"
+    return tag[:8] if tag else ""
+
+
+def room_sort_key(room_tag: str) -> tuple[int, str]:
+    tag = str(room_tag or "").strip()
+    if not tag:
+        return (99, "")
+    return (_ROOM_SORT_ORDER.get(tag, 50), tag)
+
+
+def relative_seat_label(my_seat: int, target_seat: int) -> str:
+    """Return relation of target_seat to my_seat under counterclockwise play."""
+    if type(my_seat) is not int or type(target_seat) is not int:
+        return ""
+    if my_seat not in range(4) or target_seat not in range(4):
+        return ""
+    diff = (my_seat - target_seat) % 4
+    return ("self", "right", "partner", "left")[diff]
+
+
+def format_beans_delta(value: int | None) -> str:
+    if value is None:
+        return "—"
+    v = int(value)
+    if v > 0:
+        return f"+{v:,}"
+    return f"{v:,}"
+
+
+def format_beans_compact(value: int | None) -> str:
+    if value is None:
+        return ""
+    v = int(value)
+    sign = "+" if v > 0 else ("-" if v < 0 else "")
+    av = abs(v)
+    if av >= 10000:
+        w = av / 10000.0
+        txt = f"{w:.2f}".rstrip("0").rstrip(".")
+        return f"{sign}{txt}w"
+    if av >= 1000:
+        k = av / 1000.0
+        txt = f"{k:.1f}".rstrip("0").rstrip(".")
+        return f"{sign}{txt}k"
+    return f"{sign}{av}"
+
+
 @dataclass(frozen=True, slots=True)
 class GameOutcome:
     """Verified GuanDan team outcome for one completed game."""

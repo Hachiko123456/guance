@@ -125,6 +125,18 @@ class StatsTelemetryCoordinator:
         self._model_identity_provider = model_identity_provider
         self._double_lock = threading.RLock()
         self._double_decisions: dict[tuple[str, str], dict[str, Any]] = {}
+        self._room_filter = ""
+
+    @property
+    def room_filter(self) -> str:
+        return self._room_filter
+
+    def set_room_filter(self, room_tag: str) -> None:
+        raw = str(room_tag or "").strip().lower()
+        norm = "" if (not raw or raw == "all") else ("unknown" if raw in ("unknown", "unclassified") else raw[:40])
+        if norm != self._room_filter:
+            self._room_filter = norm
+        self.publish()
 
     @property
     def store(self) -> Any:
@@ -171,6 +183,7 @@ class StatsTelemetryCoordinator:
         model_id: str,
         model_version: str,
         model_sha256: str,
+        room_tag: str = "",
         autoplay_used: bool,
         autoplay_plays: int,
         autoplay_passes: int,
@@ -182,6 +195,9 @@ class StatsTelemetryCoordinator:
         double_decision: str = "",
         double_reason: str = "",
         opening_strength: float | None = None,
+        episode_id: str = "",
+        capture_rel_path: str = "",
+        strategy_snapshot: str = "",
     ) -> MatchRecord | None:
         sid = str(table.get("session_id", "") or "").strip()
         gid = str(table.get("game_id", "") or "").strip()
@@ -204,6 +220,7 @@ class StatsTelemetryCoordinator:
                 model_id=model_id,
                 model_version=model_version,
                 model_sha256=model_sha256,
+                room_tag=room_tag,
                 autoplay_used=autoplay_used,
                 autoplay_plays=autoplay_plays,
                 autoplay_passes=autoplay_passes,
@@ -215,6 +232,9 @@ class StatsTelemetryCoordinator:
                 opening_strength=opening_strength,
                 autoplay_pauses=autoplay_pauses,
                 deferred_turns=deferred_turns,
+                episode_id=episode_id,
+                capture_rel_path=capture_rel_path,
+                strategy_snapshot=strategy_snapshot,
             )
         except TypeError:
             try:
@@ -375,7 +395,11 @@ class StatsTelemetryCoordinator:
         if self._store is None or not callable(apply_fn):
             return
         model_id, _, _ = self._model_identity_provider()
-        apply_fn(self._store.snapshot(current_model_id=model_id))
+        try:
+            snap = self._store.snapshot(current_model_id=model_id, room_filter=self._room_filter)
+        except TypeError:
+            snap = self._store.snapshot(current_model_id=model_id)
+        apply_fn(snap)
 
     def reset_session(self) -> None:
         self._store.reset_session()
@@ -399,7 +423,10 @@ class StatsTelemetryCoordinator:
             return None
         destination = self._exports_dir / f"win-stats-{time.strftime('%Y%m%d-%H%M%S')}.csv"
         try:
-            exported = Path(export_fn(destination))
+            try:
+                exported = Path(export_fn(destination, room_filter=self._room_filter))
+            except TypeError:
+                exported = Path(export_fn(destination))
         except Exception as exc:
             self._log.write("win_stats_export_failed", level="ERROR", message=type(exc).__name__)
             if callable(feedback_fn):

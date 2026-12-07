@@ -1,6 +1,7 @@
 """Qt-agnostic application controller connecting runtime, state, and model."""
 from __future__ import annotations
 
+import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
@@ -98,7 +99,9 @@ class GuanceController:
                  win_stats_store: Any | None = None,
                  initial_packaged_model: Path | None = None,
                  recover_paused_on_next_deal: bool = False,
-                 session_id: str = "desktop"):
+                 session_id: str = "desktop",
+                 screen_info: str = "",
+                 strategy_metadata_provider: Callable[[], Mapping[str, Any]] | None = None):
         self.viewmodel = viewmodel
         self._rematch = None
         self._rematch_host = accepted_host
@@ -120,6 +123,7 @@ class GuanceController:
         self._canonical_converter_factory = canonical_converter_factory
         self._decision_projector = confirmed_decision_projector
         self._catalog = catalog
+        self._strategy_metadata_provider = strategy_metadata_provider
         self._win_stats = win_stats_store if win_stats_store is not None else _InMemoryWinStats()
         self._stats_coordinator = StatsTelemetryCoordinator(
             store=self._win_stats,
@@ -140,7 +144,16 @@ class GuanceController:
             except Exception:
                 _app_version = ""
             try:
-                register_session_fn(session_id, app_version=str(_app_version))
+                register_session_fn(
+                    session_id,
+                    app_version=str(_app_version),
+                    screen_info=str(screen_info or "")[:120],
+                )
+            except TypeError:
+                try:
+                    register_session_fn(session_id, app_version=str(_app_version))
+                except Exception:
+                    pass
             except Exception:
                 pass
         self._live_subset = live_subset_provider or _NoLiveSubsetProvider()
@@ -388,6 +401,63 @@ class GuanceController:
     def _autoplay_double_count(self) -> int:
         return self._stats_coordinator.autoplay_double_count()
 
+    def _current_strategy_snapshot_for_stats(self) -> str:
+        """Build a bounded, privacy-safe JSON snapshot of active inference/strategy config."""
+        payload: dict[str, Any] = {
+            "vote_split_guard": os.environ.get("GUANCE_DANKS_VOTE_SPLIT_GUARD", "0"),
+            "native_env": os.environ.get("GUANCE_DANKS_NATIVE", "auto"),
+            "threads": int(self.preferences.get("inference_threads", 2) or 2),
+        }
+        provider = getattr(self, "_strategy_metadata_provider", None)
+        if callable(provider):
+            try:
+                extra = provider()
+                if isinstance(extra, Mapping):
+                    for k, v in extra.items():
+                        if isinstance(k, str) and isinstance(v, (str, int, float, bool)):
+                            payload[k[:32]] = v[:64] if isinstance(v, str) else v
+            except Exception:
+                pass
+        model = getattr(self, "_model", None)
+        if isinstance(model, ModelService):
+            meta = dict(model.status.metadata or {})
+            for src_key, dst_key in (
+                ("provider", "provider"),
+                ("backend", "backend"),
+                ("runtime", "runtime"),
+                ("device_evidence", "device"),
+            ):
+                val = str(meta.get(src_key, "") or "").strip()
+                if val:
+                    payload[dst_key] = val[:48]
+        autoplay = getattr(self.viewmodel, "autoplay", None)
+        ap_snap = getattr(autoplay, "snapshot", None)
+        if isinstance(ap_snap, dict):
+            dm = str(ap_snap.get("double_mode", "") or "").strip()
+            if dm:
+                payload["double_mode"] = dm[:32]
+        try:
+            return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))[:512]
+        except Exception:
+            return ""
+
+    def _capture_rel_path_for_game(self, game_id: str) -> str:
+        rec = self._debug_recorder
+        if rec is None or rec.session_dir is None or not game_id:
+            return ""
+        safe_game = DebugFrameRecorder._safe_game_name(game_id)
+        return f"{rec.session_dir.name}/games/{safe_game}"
+
+    def _episode_id_for_game(self, session_id: str, game_id: str) -> str:
+        rec = self._training_recorder
+        fn = getattr(rec, "episode_id_for_game", None)
+        if callable(fn):
+            try:
+                return str(fn(session_id, game_id) or "")
+            except Exception:
+                return ""
+        return ""
+
     def _record_win_stats_from_table(
         self,
         table: dict[str, Any],
@@ -403,6 +473,9 @@ class GuanceController:
         autoplay_pauses: int,
         deferred_turns: int,
         autoplay_double: int = 0,
+        episode_id: str = "",
+        capture_rel_path: str = "",
+        strategy_snapshot: str = "",
     ) -> MatchRecord | None:
         coord = getattr(self, "_stats_coordinator", None)
         if coord is None:
@@ -420,6 +493,9 @@ class GuanceController:
             autoplay_double=autoplay_double,
             autoplay_pauses=autoplay_pauses,
             deferred_turns=deferred_turns,
+            episode_id=episode_id,
+            capture_rel_path=capture_rel_path,
+            strategy_snapshot=strategy_snapshot,
         )
 
     def record_autoplay_event(self, event: str, payload: Mapping[str, Any] | None = None) -> None:
@@ -474,6 +550,9 @@ class GuanceController:
     def export_win_stats_csv(self) -> Path | None:
         return self._stats_coordinator.export_csv()
 
+    def set_win_stats_room_filter(self, room_tag: str) -> None:
+        self._stats_coordinator.set_room_filter(room_tag)
+
     def _attach_signals(self) -> None:
         self.viewmodel.startRequested.connect(self.start)
         self.viewmodel.stopRequested.connect(self.request_stop_graceful)
@@ -515,6 +594,8 @@ class GuanceController:
             self.viewmodel.winStatsClearAllRequested.connect(self.clear_all_win_stats)
         if hasattr(self.viewmodel, "winStatsExportRequested"):
             self.viewmodel.winStatsExportRequested.connect(self.export_win_stats_csv)
+        if hasattr(self.viewmodel, "winStatsRoomFilterRequested"):
+            self.viewmodel.winStatsRoomFilterRequested.connect(self.set_win_stats_room_filter)
 
     def refresh_catalog(self) -> None:
         with self._lock:
@@ -1812,6 +1893,8 @@ class GuanceController:
                     autoplay_used = bool(
                         self._current_game_autoplay_used or d_plays or d_passes or d_no_double or d_double
                     )
+                    sid_for_stats = str(table.get("session_id", "") or "")
+                    gid_for_stats = str(table.get("game_id", game_id) or game_id)
                     recorded = self._record_win_stats_from_table(
                         table,
                         started_at=getattr(self, "_current_game_started_at", ""),
@@ -1825,6 +1908,9 @@ class GuanceController:
                         autoplay_double=d_double,
                         autoplay_pauses=d_pauses,
                         deferred_turns=self._current_game_deferred_turns,
+                        episode_id=self._episode_id_for_game(sid_for_stats, gid_for_stats),
+                        capture_rel_path=self._capture_rel_path_for_game(gid_for_stats),
+                        strategy_snapshot=self._current_strategy_snapshot_for_stats(),
                     )
                     if recorded is not None:
                         self._publish_win_stats()
@@ -1833,11 +1919,15 @@ class GuanceController:
                             message=f"对局结算：{recorded.label}",
                             game_id=recorded.game_id,
                             model_id=recorded.model_id,
+                            room_tag=str(table.get("room_tag", "") or ""),
                             won=recorded.won,
                             grade_delta=recorded.grade_delta,
                             tier=recorded.tier,
                             autoplay_used=recorded.autoplay_used,
                         )
+                    elif state_phase == "settled":
+                        # Refresh UI snapshot after settled backfill (beans, room, final ranks, plays).
+                        self._publish_win_stats()
                 self.viewmodel.clear_advice("本局已结束，等待下一局。")
                 ui_phase = state_phase
                 detail = "本局已结算，等待下一局。" if state_phase == "settled" else "本局已结束，等待结算或下一局。"

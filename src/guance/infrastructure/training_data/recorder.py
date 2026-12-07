@@ -33,7 +33,7 @@ from typing import Any, Callable
 from guance.contracts import EngineUpdate
 
 from .collector import INVALIDATION_REASONS, TrainingDataCollector
-from .schema import SCHEMA_VERSION, canonical_json, finite_number, snapshot_update
+from .schema import SCHEMA_VERSION, canonical_json, finite_number, snapshot_update, stable_id
 
 
 class TrainingDataRecorder:
@@ -45,6 +45,7 @@ class TrainingDataRecorder:
         if type(max_queue) is not int or max_queue < 1:
             raise ValueError("invalid_max_queue")
         self.source_id = source_id if source_id is not None else uuid.uuid4().hex
+        self._source = source
         self._collector = TrainingDataCollector(
             source=source, source_id=self.source_id,
             rule_profile=rule_profile, rule_revision=rule_revision,
@@ -129,6 +130,17 @@ class TrainingDataRecorder:
     def boundary(self, reason: str = "reconnect") -> None:
         """Invalidate until a different fresh Deal; never fabricate a boundary."""
         self.invalidate_current(reason)
+
+    def episode_id_for_game(self, session_id: str, game_id: str) -> str:
+        """Return the deterministic episode_id for (session_id, game_id) without lock contention."""
+        sid = str(session_id or "").strip()
+        gid = str(game_id or "").strip()
+        if not sid or not gid:
+            return ""
+        try:
+            return stable_id(self._source, self.source_id, sid, gid)
+        except Exception:
+            return ""
 
     def stats(self) -> dict[str, Any]:
         with self._lock:

@@ -86,6 +86,110 @@ class ProtocolFrameError(ValueError):
         self.safe_protocol_detail = " ".join(parts)
 
 
+def _signed64(value: int) -> int:
+    return value - (1 << 64) if value >= (1 << 63) else value
+
+
+def _optional_room_terms(
+    command: int, group: dict[int, list[tuple[int, int | bytes]]],
+) -> tuple[int | None, int | None, int | None]:
+    """Extract pure numeric (ticket, base_score, cap) from cmd 3000 or 3010."""
+    if command == 3000:
+        t_num, b_num, c_num = 1, 2, 3
+    elif command == 3010:
+        t_num, b_num, c_num = 5, 6, 7
+    else:
+        return None, None, None
+    try:
+        t_ok, ticket = wire.optional_scalar(group, t_num)
+        b_ok, base_score = wire.optional_scalar(group, b_num)
+        c_ok, cap = wire.optional_scalar(group, c_num)
+    except ValueError:
+        return None, None, None
+    out_t = ticket if (t_ok and type(ticket) is int and 0 <= ticket <= 10_000_000) else None
+    out_b = base_score if (b_ok and type(base_score) is int and 1 <= base_score <= 100_000_000) else None
+    out_c = cap if (c_ok and type(cap) is int and 1 <= cap <= 1_000_000_000) else None
+    if out_b is None:
+        return None, None, None
+    return out_t, out_b, out_c
+
+
+def _optional_3008_economics(
+    group: dict[int, list[tuple[int, int | bytes]]],
+) -> dict[str, object]:
+    """Extract only pure numeric, privacy-safe 3008 settlement fields.
+
+    Deliberately never inspects field 13 (remaining hands) or field 22 (player
+    profile/nicknames/avatars). Any absent or malformed field degrades softly
+    to ``None`` so minimal/synthetic 3008 frames continue to parse cleanly.
+    """
+    result: dict[str, object] = {
+        "base_score": None,
+        "grade_multiplier": None,
+        "seat_double_multipliers": None,
+        "seat_bean_deltas": None,
+        "seat_settlement_flags": None,
+        "table_multiplier": None,
+        "double_factor": None,
+        "server_duration_s": None,
+    }
+    try:
+        ok, val = wire.optional_scalar(group, 2)
+        if ok and type(val) is int and 1 <= val <= 100_000_000:
+            result["base_score"] = val
+    except ValueError:
+        pass
+    try:
+        ok, val = wire.optional_scalar(group, 8)
+        if ok and type(val) is int and 1 <= val <= 64:
+            result["grade_multiplier"] = val
+    except ValueError:
+        pass
+    for field_num, key, signed in (
+        (10, "seat_double_multipliers", False),
+        (11, "seat_bean_deltas", True),
+        (12, "seat_settlement_flags", False),
+    ):
+        if field_num in group:
+            try:
+                vals = wire.packed_field(group, field_num)
+                if len(vals) == 4:
+                    if signed:
+                        decoded = tuple(_signed64(int(v)) for v in vals)
+                        if all(-1_000_000_000 <= x <= 1_000_000_000 for x in decoded):
+                            result[key] = decoded
+                    else:
+                        decoded = tuple(int(v) for v in vals)
+                        if all(0 <= x <= 1024 for x in decoded):
+                            result[key] = decoded
+            except ValueError:
+                pass
+    if 17 in group:
+        try:
+            n17 = wire.fields(wire.one_blob(group, 17))
+            f1 = n17.get(1, [])
+            f2 = n17.get(2, [])
+            if len(f1) == 1 and f1[0][0] == 1 and isinstance(f1[0][1], bytes) and len(f1[0][1]) == 8:
+                tm = struct.unpack("<d", f1[0][1])[0]
+                if math.isfinite(tm) and 0.0 <= tm <= 10_000.0:
+                    result["table_multiplier"] = round(tm, 4)
+            if len(f2) == 1 and f2[0][0] == 1 and isinstance(f2[0][1], bytes) and len(f2[0][1]) == 8:
+                df = struct.unpack("<d", f2[0][1])[0]
+                if math.isfinite(df) and 0.0 <= df <= 10_000.0:
+                    result["double_factor"] = round(df, 4)
+        except (ValueError, struct.error, TypeError):
+            pass
+    if 15 in group:
+        try:
+            n15 = wire.fields(wire.one_blob(group, 15))
+            ok, dur = wire.optional_scalar(n15, 8)
+            if ok and type(dur) is int and 1 <= dur <= 14400:
+                result["server_duration_s"] = dur
+        except ValueError:
+            pass
+    return result
+
+
 def _optional_3003_evidence(
     group: dict[int, list[tuple[int, int | bytes]]],
 ) -> tuple[tuple[int, ...] | None, tuple[float, ...] | None, int | None]:
@@ -370,9 +474,16 @@ def _parse_command_checked(
         wire.require(_TURN_TIMER_MIN <= timer9 <= _TURN_TIMER_MAX, "unsupported 3005 field9")
         wire.require(len(wire.one_blob(group, 11)) == _FIELD11_LENGTH_V20261014, "unsupported 3005 field11")
         own_hand = _private_cards(group, 10)
+        is_hosted = False
+        try:
+            h_ok, h_val = wire.optional_scalar(group, 13)
+            is_hosted = bool(h_ok and h_val == 1)
+        except ValueError:
+            is_hosted = False
         return ActionEvent(player=actor, kind="play", cards=cards, combo_type=combo,
                            next_player=next_player, remaining_after=remaining_after,
-                           finish_rank=finish_rank, own_hand_snapshot=own_hand, meta=meta)
+                           finish_rank=finish_rank, own_hand_snapshot=own_hand,
+                           is_hosted=is_hosted, meta=meta)
     if command == 3006:
         actor = _default_zero_scalar(group, 2)
         raw_next = _default_zero_scalar(group, 3)
@@ -387,8 +498,15 @@ def _parse_command_checked(
         timer5 = _required_scalar(group, 5)
         wire.require(_TURN_TIMER_MIN <= timer5 <= _TURN_TIMER_MAX, "unsupported 3006 field5")
         own_hand = _private_cards(group, 6)
+        is_hosted = False
+        try:
+            h_ok, h_val = wire.optional_scalar(group, 8)
+            is_hosted = bool(h_ok and h_val == 1)
+        except ValueError:
+            is_hosted = False
         return ActionEvent(player=actor, kind="pass", cards=(), next_player=next_player,
-                           reset_flag=reset_flag, own_hand_snapshot=own_hand, meta=meta)
+                           reset_flag=reset_flag, own_hand_snapshot=own_hand,
+                           is_hosted=is_hosted, meta=meta)
     if command == 3011:
         if shape == "1:0,2:0,3:2":
             wire.require(_required_scalar(group, 1) == 10 and _required_scalar(group, 2) == 2
@@ -458,11 +576,33 @@ def _parse_command_checked(
         ranks = tuple(wire.packed_field(group, 3))
         wire.require(len(ranks) == 4 and sorted(ranks) == [1, 2, 3, 4],
                      "invalid settlement ranking")
-        return SettlementEvent(ranks_by_seat=ranks, remaining_hands=tuple(hands), meta=meta)
+        econ = _optional_3008_economics(group)
+        return SettlementEvent(
+            ranks_by_seat=ranks,
+            remaining_hands=tuple(hands),
+            base_score=econ["base_score"],  # type: ignore[arg-type]
+            grade_multiplier=econ["grade_multiplier"],  # type: ignore[arg-type]
+            seat_double_multipliers=econ["seat_double_multipliers"],  # type: ignore[arg-type]
+            seat_bean_deltas=econ["seat_bean_deltas"],  # type: ignore[arg-type]
+            seat_settlement_flags=econ["seat_settlement_flags"],  # type: ignore[arg-type]
+            table_multiplier=econ["table_multiplier"],  # type: ignore[arg-type]
+            double_factor=econ["double_factor"],  # type: ignore[arg-type]
+            server_duration_s=econ["server_duration_s"],  # type: ignore[arg-type]
+            meta=meta,
+        )
     if command == 3003:
         seat_snapshot, reported_values, reported_flag = _optional_3003_evidence(group)
         return InformationalEvent(command=command, reported_seat_snapshot=seat_snapshot,
                                   reported_values=reported_values, reported_flag=reported_flag, meta=meta)
+    if command in (3000, 3010):
+        ticket, base_score, cap = _optional_room_terms(command, group)
+        return InformationalEvent(
+            command=command,
+            room_ticket=ticket,
+            room_base_score=base_score,
+            room_cap=cap,
+            meta=meta,
+        )
     if command in INFORMATIONAL_COMMANDS or command in COMMAND_VARIANTS:
         return InformationalEvent(command=command, meta=meta)
     raise ValueError(f"unsupported live command: {command}")

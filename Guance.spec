@@ -25,14 +25,17 @@ ROOT = Path(SPECPATH).resolve()
 sys.path.insert(0, str(ROOT))
 from scripts.build_release import (
     BUILD_PROFILE_ENV, CATALOG_BUNDLES_ENV, DANKS_VENDOR_MANIFEST, EXCLUDE_LEGACY_MODEL_ENV,
-    HAND_REVIEW_GLYPHS, HAND_REVIEW_PLUGIN, HAND_REVIEW_QT_DLLS,
+    HAND_REVIEW_GLYPHS, HAND_REVIEW_PLUGIN, HAND_REVIEW_PROFILES, HAND_REVIEW_QT_DLLS,
     PLAY_BUTTON_TEMPLATES, REMATCH_TEMPLATES,
-    PROFILE_DANKS_CPU, PROFILE_DEFAULT, allowed_qt_or_media_file, hand_review_sources,
+    PROFILE_DANKS_CPU, PROFILE_DANKS_ONNX, PROFILE_DEFAULT,
+    allowed_qt_or_media_file, bundle_provider_runtimes, hand_review_sources,
+    is_skipped_catalog_bundle,
 )
 
 PYSIDE6_ROOT = Path(PySide6.__file__).resolve().parent
 QML_ROOT = PYSIDE6_ROOT / "qml"
-HAND_REVIEW = os.environ.get(BUILD_PROFILE_ENV, PROFILE_DEFAULT) == PROFILE_DANKS_CPU
+BUILD_PROFILE = os.environ.get(BUILD_PROFILE_ENV, PROFILE_DEFAULT)
+HAND_REVIEW = BUILD_PROFILE in HAND_REVIEW_PROFILES
 
 
 def _qml_data(source: Path, *, recursive: bool) -> list[tuple[str, str]]:
@@ -127,6 +130,7 @@ TARGET_HIDDEN_IMPORTS = [
     "dis",
     "gzip",
     "heapq",
+    "importlib.metadata",
     "lzma",
     "numbers",
     "pickletools",
@@ -260,13 +264,11 @@ def _allowed_qt_or_media_entry(entry: tuple[str, str, str]) -> bool:
     return allowed_qt_or_media_file(destination, hand_review=HAND_REVIEW)
 
 
-# Provider families the default package may ship.  The legacy top-level
-# layout stays FableDan/numpy only (已有模型打包行为必须保留); the strict
-# catalog layout additionally accepts DanKS V3 torch bundles.
-_BUNDLE_PROVIDER_RUNTIMES = {
-    "fabledan": ("numpy", None),
-    "danks_v3": ("torch", 2),
-}
+# Provider families the package may ship. The legacy top-level layout stays
+# FableDan/numpy only; the strict catalog layout enforces bidirectional
+# runtime isolation (danks-onnx accepts only onnx; danks-cpu/default accept
+# only torch).
+_BUNDLE_PROVIDER_RUNTIMES = bundle_provider_runtimes(BUILD_PROFILE)
 
 
 def _validated_bundle_entries(bundle_root: Path) -> list[tuple[Path, Path]]:
@@ -369,6 +371,8 @@ def _model_bundle_datas() -> list[tuple[str, str]]:
     catalog_root = MODEL_BUNDLE_ROOT / "catalog"
     if catalog_root.is_dir():
         for bundle_root in sorted(path for path in catalog_root.iterdir() if path.is_dir()):
+            if is_skipped_catalog_bundle(bundle_root, profile=BUILD_PROFILE):
+                continue
             for source, relative in _validated_bundle_entries(bundle_root):
                 destination = Path("data/models/catalog") / bundle_root.name / relative.parent
                 entries.append((str(source), destination.as_posix()))
@@ -408,6 +412,9 @@ a = Analysis(
         "sympy",
         "mpmath",
         "functorch",
+        "onnxruntime",
+        "onnx",
+        "onnxscript",
         "PIL",
         "Pillow",
         "lxml",

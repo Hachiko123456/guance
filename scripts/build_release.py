@@ -64,9 +64,21 @@ EXCLUDE_LEGACY_MODEL_ENV = "GUANCE_BUILD_EXCLUDE_LEGACY_MODEL"
 PROFILE_DEFAULT = "default"
 PROFILE_MARVEL_GPU = "marvel-gpu"
 PROFILE_DANKS_CPU = "danks-cpu"
+PROFILE_DANKS_ONNX = "danks-onnx"
+HAND_REVIEW_PROFILES = frozenset({PROFILE_DANKS_CPU, PROFILE_DANKS_ONNX})
 BUILD_PROFILE_ENV = "GUANCE_BUILD_PROFILE"
 DANKS_NATIVE_DIR_NAME = "native"
 DANKS_VENDOR_MANIFEST = "guance/infrastructure/model/danks_v3/vendor/vendor_manifest.json"
+_CONTROLLED_CRT_NAMES = frozenset({
+    "concrt140.dll", "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll",
+    "msvcp140_codecvt_ids.dll", "vcruntime140.dll", "vcruntime140_1.dll",
+})
+_ORT_REQUIRED_TOP_FILES = ("__init__.py", "LICENSE", "ThirdPartyNotices.txt", "Privacy.md")
+_ORT_FORBIDDEN_PROVIDER_TOKENS = ("cuda", "directml", "tensorrt")
+_ORT_SKIP_DIRS = frozenset({"__pycache__", "test", "tests"})
+_ORT_SKIP_SUFFIXES = frozenset({".exp", ".lib", ".pdb", ".pyc", ".pyo"})
+_ORT_DIST_INFO_KEEP_NAMES = frozenset({"METADATA", "top_level.txt"})
+_DANKS_KNOWN_RUNTIMES = frozenset({"torch", "onnx"})
 # Windows PySide6 6.11.1 loads this backend for QWindowCapture. Its PE imports
 # name all five FFmpeg DLLs. Keep their wheel layout for the Qt runtime hook.
 HAND_REVIEW_QT_DLLS = (
@@ -206,7 +218,7 @@ def hand_review_sources(root: Path) -> dict[str, Path]:
         cv2 = metadata.distribution("opencv-python").locate_file("cv2")
         win32 = metadata.distribution("pywin32")
     except metadata.PackageNotFoundError as exc:
-        raise RuntimeError(f"danks-cpu hand review requires .[vision] and pywin32: {exc}") from None
+        raise RuntimeError(f"hand-review profiles require .[vision] and pywin32: {exc}") from None
     sources = {
         HAND_REVIEW_GLYPHS: root / "src" / HAND_REVIEW_GLYPHS,
         REMATCH_TEMPLATES: root / "src" / REMATCH_TEMPLATES,
@@ -302,18 +314,54 @@ def _require_same_inventory(source: Path, packaged: Path, *, label: str) -> None
         raise RuntimeError("; ".join(details))
 
 
-_BUNDLE_PROVIDER_RUNTIMES = {
-    "fabledan": ("numpy", None),
-    "danks_v3": ("torch", 2),
-}
+def bundle_provider_runtimes(profile: str = PROFILE_DEFAULT) -> dict[str, tuple[str, int | None]]:
+    """Return allowed (runtime, schema_version) pairs per provider for one profile."""
+    if profile == PROFILE_DANKS_ONNX:
+        return {
+            "fabledan": ("numpy", None),
+            "danks_v3": ("onnx", 2),
+        }
+    return {
+        "fabledan": ("numpy", None),
+        "danks_v3": ("torch", 2),
+    }
 
 
-def _validate_bundle_directory(bundle: Path, *, legacy: bool) -> list[Path]:
+_BUNDLE_PROVIDER_RUNTIMES = bundle_provider_runtimes(PROFILE_DEFAULT)
+
+
+def is_skipped_catalog_bundle(bundle: Path, *, profile: str) -> bool:
+    """Return True when a catalog dir is a valid DanKS V3 bundle for the other runtime.
+
+    Corrupt manifests or unknown runtime values return False so validation fails fast.
+    """
+    expected_runtime = bundle_provider_runtimes(profile)["danks_v3"][0]
+    manifest_path = bundle / "manifest.json"
+    if not manifest_path.is_file():
+        return False
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(manifest, dict):
+        return False
+    runtime = manifest.get("runtime")
+    return (
+        manifest.get("provider") == "danks_v3"
+        and runtime in _DANKS_KNOWN_RUNTIMES
+        and runtime != expected_runtime
+    )
+
+
+def _validate_bundle_directory(bundle: Path, *, legacy: bool,
+                               profile: str = PROFILE_DEFAULT) -> list[Path]:
     """Strictly validate one bundle directory; return its allowed file set.
 
     ``legacy=True`` keeps the historical top-level FableDan/numpy-only
-    contract; the catalog layout additionally accepts DanKS V3 torch bundles.
+    contract; the catalog layout enforces profile-specific DanKS V3 runtimes
+    (``torch`` under ``danks-cpu``/``default`` and ``onnx`` under ``danks-onnx``).
     """
+    allowed_runtimes = bundle_provider_runtimes(profile)
     manifest_path = bundle / "manifest.json"
     if not manifest_path.is_file():
         raise RuntimeError(f"model bundle manifest is missing: {manifest_path}")
@@ -321,10 +369,12 @@ def _validate_bundle_directory(bundle: Path, *, legacy: bool) -> list[Path]:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         artifact = manifest["artifact"]
         provider = manifest.get("provider")
-        expected_runtime, expected_schema = _BUNDLE_PROVIDER_RUNTIMES.get(provider, (None, None))
+        expected_runtime, expected_schema = allowed_runtimes.get(provider, (None, None))
         if (expected_runtime is None or manifest.get("runtime") != expected_runtime
                 or not isinstance(artifact, str)):
-            raise ValueError(f"only {sorted(_BUNDLE_PROVIDER_RUNTIMES)} bundles are allowed here")
+            raise ValueError(
+                f"profile {profile!r} does not accept {provider}/{manifest.get('runtime')} bundles"
+            )
         if legacy and provider != "fabledan":
             raise ValueError("only FableDan/numpy bundles are allowed in the default package")
         if expected_schema is not None and manifest.get("schema_version") != expected_schema:
@@ -373,7 +423,8 @@ def _validate_bundle_directory(bundle: Path, *, legacy: bool) -> list[Path]:
 
 
 def _model_bundle_files(root: Path, *,
-                        catalog_bundles: tuple[Path, ...] = ()) -> list[tuple[Path, Path]]:
+                        catalog_bundles: tuple[Path, ...] = (),
+                        profile: str = PROFILE_DEFAULT) -> list[tuple[Path, Path]]:
     """Return explicit source/package file pairs for approved default bundles."""
     if catalog_bundles:
         pairs: list[tuple[Path, Path]] = []
@@ -385,7 +436,7 @@ def _model_bundle_files(root: Path, *,
             if resolved.name in seen_names:
                 raise RuntimeError(f"duplicate catalog bundle name: {resolved.name}")
             seen_names.add(resolved.name)
-            for path in _validate_bundle_directory(resolved, legacy=False):
+            for path in _validate_bundle_directory(resolved, legacy=False, profile=profile):
                 destination = Path("data/models/catalog") / resolved.name
                 pairs.append((path, destination.joinpath(*path.relative_to(resolved).parts)))
         return pairs
@@ -396,13 +447,15 @@ def _model_bundle_files(root: Path, *,
     for bundle in sorted(path for path in source_root.iterdir() if path.is_dir()):
         if bundle.name == "catalog":
             continue  # strict catalog layout, scanned below
-        for path in _validate_bundle_directory(bundle, legacy=True):
+        for path in _validate_bundle_directory(bundle, legacy=True, profile=profile):
             destination = Path("data/models") / bundle.name
             pairs.append((path, destination.joinpath(*path.relative_to(bundle).parts)))
     catalog_root = source_root / "catalog"
     if catalog_root.is_dir():
         for bundle in sorted(path for path in catalog_root.iterdir() if path.is_dir()):
-            for path in _validate_bundle_directory(bundle, legacy=False):
+            if is_skipped_catalog_bundle(bundle, profile=profile):
+                continue
+            for path in _validate_bundle_directory(bundle, legacy=False, profile=profile):
                 destination = Path("data/models/catalog") / bundle.name
                 pairs.append((path, destination.joinpath(*path.relative_to(bundle).parts)))
     return pairs
@@ -766,13 +819,315 @@ def _validate_danks_package(package: Path, inputs: dict[str, Path], *,
         raise RuntimeError("danks-cpu package validation failed; static torch libraries are present")
 
 
+def _ort_required_binaries(ort_capi: Path) -> dict[str, Path]:
+    """Return all 3 required Windows CPU ONNX Runtime native binaries under capi/."""
+    required: dict[str, Path] = {}
+    for fixed in ("onnxruntime.dll", "onnxruntime_providers_shared.dll"):
+        candidate = ort_capi / fixed
+        if not candidate.is_file():
+            raise RuntimeError(f"danks-onnx profile missing required onnxruntime binary: {candidate}")
+        required[fixed] = candidate
+    pybind = sorted(
+        path for path in ort_capi.glob("onnxruntime_pybind11_state*.pyd") if path.is_file()
+    )
+    if len(pybind) != 1:
+        raise RuntimeError(
+            "danks-onnx profile requires exactly one onnxruntime_pybind11_state*.pyd "
+            f"in {ort_capi}; found {[path.name for path in pybind]}"
+        )
+    required[pybind[0].name] = pybind[0]
+    return required
+
+
+def _forbidden_ort_provider_files(root: Path) -> list[str]:
+    found: set[str] = set()
+    if not root.is_dir():
+        return []
+    for path in root.rglob("*"):
+        if not path.is_file():
+            continue
+        lower = path.name.lower()
+        if any(token in lower for token in _ORT_FORBIDDEN_PROVIDER_TOKENS):
+            found.add(path.relative_to(root).as_posix())
+    return sorted(found)
+
+
+def _validate_danks_onnx_bundle(bundle: Path) -> None:
+    """Strictly verify one DanKS V3 ONNX bundle directory."""
+    _validate_bundle_directory(bundle, legacy=False, profile=PROFILE_DANKS_ONNX)
+    if not (bundle / "SHA256SUMS").is_file():
+        raise RuntimeError(f"danks-onnx package validation failed; SHA256SUMS is missing: {bundle}")
+    manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
+    if manifest.get("provider") != "danks_v3":
+        raise RuntimeError("danks-onnx package validation failed; bundle must be DanKS V3")
+    if (manifest.get("runtime") != "onnx"
+            or manifest.get("backend") != "onnx"
+            or manifest.get("artifact_format") != "onnx"):
+        raise RuntimeError(
+            f"danks-onnx package validation failed; bundle must declare onnx runtime/backend/format: {bundle}"
+        )
+    if Path(str(manifest.get("artifact") or "")).suffix.lower() != ".onnx":
+        raise RuntimeError(f"danks-onnx package validation failed; artifact must be .onnx: {bundle}")
+
+
+def _danks_onnx_inputs(rules_source: Path | None, *,
+                       native_dir: Path | None = None,
+                       root: Path | None = None) -> dict[str, Path]:
+    """Resolve the CPU ONNX Runtime wheel allowlist without requiring torch."""
+    try:
+        dist = metadata.distribution("onnxruntime")
+        site_packages = Path(dist.locate_file("")).resolve()
+    except metadata.PackageNotFoundError:
+        raise RuntimeError(
+            "danks-onnx profile requires a CPU onnxruntime wheel in the build interpreter"
+        ) from None
+    ort_root = site_packages / "onnxruntime"
+    ort_capi = ort_root / "capi"
+    missing_top = [
+        str(ort_root / name)
+        for name in _ORT_REQUIRED_TOP_FILES
+        if not (ort_root / name).is_file()
+    ]
+    if missing_top or not ort_capi.is_dir() or not (ort_capi / "__init__.py").is_file():
+        raise RuntimeError(
+            f"danks-onnx profile requires a complete onnxruntime package in {site_packages}; "
+            f"missing={missing_top}"
+        )
+    forbidden = _forbidden_ort_provider_files(ort_capi)
+    if forbidden:
+        raise RuntimeError(
+            f"danks-onnx profile requires a CPU-only onnxruntime wheel; forbidden provider files: {forbidden}"
+        )
+    _ort_required_binaries(ort_capi)
+    dist_info_raw = getattr(dist, "_path", None)
+    dist_info = Path(dist_info_raw).resolve() if dist_info_raw is not None else None
+    if dist_info is None or not dist_info.is_dir():
+        matches = sorted(path for path in site_packages.glob("onnxruntime-*.dist-info") if path.is_dir())
+        dist_info = matches[0].resolve() if matches else None
+    if dist_info is None or not (dist_info / "METADATA").is_file():
+        raise RuntimeError(
+            f"danks-onnx profile requires onnxruntime .dist-info METADATA in {site_packages}"
+        )
+    inputs: dict[str, Path] = {
+        "site_packages": site_packages,
+        "ort_dist_info": dist_info,
+    }
+    if rules_source is not None:
+        rules_source = rules_source.resolve()
+        verified_rules_files(rules_source)
+        inputs["rules_source"] = rules_source
+    resolved_native: Path | None = None
+    if native_dir is not None:
+        resolved_native = native_dir.resolve()
+        _verified_danks_native_files(resolved_native)
+    elif root is not None:
+        default_native = (root / "runtime" / "local" / "danks_native").resolve()
+        if default_native.is_dir():
+            _verified_danks_native_files(default_native)
+            resolved_native = default_native
+    if resolved_native is not None:
+        inputs["native_dir"] = resolved_native
+    return inputs
+
+
+def _skip_ort_capi_file(relative: Path) -> bool:
+    if any(part in _ORT_SKIP_DIRS for part in relative.parts[:-1]):
+        return True
+    if relative.suffix.lower() in _ORT_SKIP_SUFFIXES:
+        return True
+    lower = relative.name.lower()
+    if lower in _CONTROLLED_CRT_NAMES:
+        return True
+    return any(token in lower for token in _ORT_FORBIDDEN_PROVIDER_TOKENS)
+
+
+def _install_danks_onnx_runtime(package: Path, inputs: dict[str, Path]) -> dict[str, int]:
+    """Copy ONLY the verified minimal CPU ONNX Runtime closure into danks_runtime."""
+    internal = package / "_internal"
+    runtime_root = internal / DANKS_RUNTIME_DIR_NAME
+    site_target = runtime_root / "site-packages"
+    if site_target.exists():
+        shutil.rmtree(site_target)
+    ort_source = inputs["site_packages"] / "onnxruntime"
+    ort_target = site_target / "onnxruntime"
+    copied = 0
+    for name in _ORT_REQUIRED_TOP_FILES:
+        source_file = ort_source / name
+        if not source_file.is_file():
+            raise RuntimeError(f"danks-onnx required top-level file is missing: {source_file}")
+        _copy_file(source_file, ort_target / name)
+        copied += 1
+    capi_source = ort_source / "capi"
+    capi_target = ort_target / "capi"
+    for path in sorted(capi_source.rglob("*")):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(capi_source)
+        if _skip_ort_capi_file(relative):
+            continue
+        _copy_file(path, capi_target / relative)
+        copied += 1
+    dist_info_source = inputs["ort_dist_info"]
+    dist_info_target = site_target / dist_info_source.name
+    dist_info_copied = 0
+    for path in sorted(dist_info_source.iterdir()):
+        if not path.is_file():
+            continue
+        upper = path.name.upper()
+        if path.name in _ORT_DIST_INFO_KEEP_NAMES or upper.startswith(("LICENSE", "NOTICE", "COPYING")):
+            _copy_file(path, dist_info_target / path.name)
+            dist_info_copied += 1
+            copied += 1
+    if not (dist_info_target / "METADATA").is_file():
+        raise RuntimeError(f"danks-onnx failed to install METADATA from {dist_info_source}")
+    rules_source = inputs.get("rules_source")
+    if rules_source is not None:
+        for relative in verified_rules_files(rules_source):
+            _copy_file(rules_source / relative, runtime_root / DANKS_RULES_DIR_NAME / relative)
+            copied += 1
+    native_dir = inputs.get("native_dir")
+    native_copied = 0
+    if native_dir is not None:
+        for filename, source in _verified_danks_native_files(native_dir):
+            _copy_file(source, runtime_root / DANKS_NATIVE_DIR_NAME / filename)
+            native_copied += 1
+            copied += 1
+    return {
+        "copied": copied,
+        "dist_info_files": dist_info_copied,
+        "native_binaries": native_copied,
+    }
+
+
+def _validate_danks_onnx_package(package: Path, inputs: dict[str, Path], *,
+                                 catalog_bundles: tuple[Path, ...] = (),
+                                 root: Path | None = None) -> None:
+    internal = package / "_internal"
+    runtime_root = internal / DANKS_RUNTIME_DIR_NAME
+    site_root = runtime_root / "site-packages"
+    ort_root = site_root / "onnxruntime"
+    ort_capi = ort_root / "capi"
+    required = [
+        *(ort_root / name for name in _ORT_REQUIRED_TOP_FILES),
+        ort_capi / "__init__.py",
+        site_root / inputs["ort_dist_info"].name / "METADATA",
+    ]
+    missing = [str(path) for path in required if not path.is_file()]
+    if missing:
+        raise RuntimeError(f"danks-onnx package validation failed; missing: {missing}")
+    source_bins = _ort_required_binaries(inputs["site_packages"] / "onnxruntime" / "capi")
+    packaged_bins = _ort_required_binaries(ort_capi)
+    if set(packaged_bins) != set(source_bins):
+        raise RuntimeError(
+            "danks-onnx package validation failed; onnxruntime binary set mismatch: "
+            f"expected={sorted(source_bins)} actual={sorted(packaged_bins)}"
+        )
+    for name, source_path in source_bins.items():
+        packaged_path = packaged_bins[name]
+        if (packaged_path.stat().st_size != source_path.stat().st_size
+                or _sha256(packaged_path) != _sha256(source_path)):
+            raise RuntimeError(
+                f"danks-onnx package validation failed; onnxruntime binary differs from wheel: {name}"
+            )
+    if (internal / "torch").exists() or (site_root / "torch").exists():
+        raise RuntimeError("danks-onnx package validation failed; torch package is present")
+    if (internal / "onnxruntime").exists() or (internal / "onnx").exists():
+        raise RuntimeError("danks-onnx package validation failed; top-level _internal/onnxruntime is present")
+    if (internal / "marvel_runtime").exists():
+        raise RuntimeError("danks-onnx package validation failed; MARVEL runtime is present")
+    torch_dlls = sorted(
+        path.relative_to(package).as_posix()
+        for path in package.rglob("*")
+        if path.is_file() and path.suffix.lower() == ".dll" and path.name.lower().startswith("torch")
+    )
+    if torch_dlls:
+        raise RuntimeError(f"danks-onnx package validation failed; torch DLLs are present: {torch_dlls}")
+    forbidden_providers = _forbidden_ort_provider_files(runtime_root)
+    if forbidden_providers:
+        raise RuntimeError(
+            f"danks-onnx package validation failed; forbidden GPU/DML/TRT provider files present: {forbidden_providers}"
+        )
+    duplicate_crts = sorted(
+        path.relative_to(runtime_root).as_posix()
+        for path in runtime_root.rglob("*")
+        if path.is_file() and path.suffix.lower() == ".dll" and path.name.lower() in _CONTROLLED_CRT_NAMES
+    )
+    if duplicate_crts:
+        raise RuntimeError(
+            f"danks-onnx package validation failed; duplicate CRT DLLs in danks_runtime: {duplicate_crts}"
+        )
+    if any(path.is_file() and path.suffix.lower() == ".lib" for path in runtime_root.rglob("*")):
+        raise RuntimeError("danks-onnx package validation failed; static libraries are present in danks_runtime")
+    stray_pt = sorted(
+        path.relative_to(package).as_posix()
+        for path in package.rglob("*")
+        if path.is_file() and path.suffix.lower() == ".pt"
+    )
+    if stray_pt:
+        raise RuntimeError(f"danks-onnx package validation failed; .pt weights are present: {stray_pt}")
+    models_root = internal / "data" / "models"
+    catalog_root = models_root / "catalog"
+    if not catalog_root.is_dir():
+        raise RuntimeError("danks-onnx package validation failed; catalog directory is missing")
+    if catalog_bundles:
+        for bundle in catalog_bundles:
+            packaged_bundle = catalog_root / bundle.name
+            _validate_bundle_directory(packaged_bundle, legacy=False, profile=PROFILE_DANKS_ONNX)
+    danks_bundle_count = 0
+    for bundle_dir in sorted(path for path in catalog_root.iterdir() if path.is_dir()):
+        _validate_bundle_directory(bundle_dir, legacy=False, profile=PROFILE_DANKS_ONNX)
+        manifest = json.loads((bundle_dir / "manifest.json").read_text(encoding="utf-8"))
+        if manifest.get("provider") == "danks_v3":
+            _validate_danks_onnx_bundle(bundle_dir)
+            danks_bundle_count += 1
+    if danks_bundle_count == 0:
+        raise RuntimeError(
+            "danks-onnx package validation failed; at least one verified DanKS V3 ONNX bundle is required"
+        )
+    if "native_dir" in inputs:
+        packaged_native = runtime_root / DANKS_NATIVE_DIR_NAME
+        _verified_danks_native_files(packaged_native)
+        packaged_manifest = internal / DANKS_VENDOR_MANIFEST
+        if not packaged_manifest.is_file():
+            raise RuntimeError("danks-onnx package validation failed; vendor_manifest.json is missing")
+        if root is not None:
+            source_manifest = root / "src" / DANKS_VENDOR_MANIFEST
+            if source_manifest.is_file() and _sha256(packaged_manifest) != _sha256(source_manifest):
+                raise RuntimeError("danks-onnx package validation failed; vendor_manifest.json differs from source")
+    helper = internal / "runtime" / "mitmproxy"
+    if "rules_source" in inputs:
+        rules_root = runtime_root / DANKS_RULES_DIR_NAME
+        try:
+            verified = set(verified_rules_files(rules_root))
+        except ValueError as exc:
+            raise RuntimeError(f"packaged DanKS rules validation failed: {exc}") from exc
+        if set(_file_inventory(rules_root)) != {path.as_posix() for path in verified}:
+            raise RuntimeError("packaged DanKS rules contain unexpected files")
+    elif helper.exists():
+        raise RuntimeError("danks-onnx capture runtime requires verified rules")
+    if any(not path.is_relative_to(helper / "_internal") for path in package.rglob("python314.dll")):
+        raise RuntimeError("danks-onnx package validation failed; Python 3.14 payload is present")
+
+
 def _validate_package(root: Path, package: Path | None = None, *, capture_runtime: bool = True,
                       marvel_inputs: dict[str, Path] | None = None,
                       danks_inputs: dict[str, Path] | None = None,
+                      danks_onnx_inputs: dict[str, Path] | None = None,
                       catalog_bundles: tuple[Path, ...] = (),
-                      exclude_legacy_model: bool = False) -> None:
+                      exclude_legacy_model: bool = False,
+                      profile: str | None = None) -> None:
     package = package if package is not None else root / "release" / "Guance"
     internal = package / "_internal"
+    if profile is not None:
+        resolved_profile = profile
+    elif danks_onnx_inputs is not None:
+        resolved_profile = PROFILE_DANKS_ONNX
+    elif danks_inputs is not None:
+        resolved_profile = PROFILE_DANKS_CPU
+    elif marvel_inputs is not None:
+        resolved_profile = PROFILE_MARVEL_GPU
+    else:
+        resolved_profile = PROFILE_DEFAULT
     required = [
         package / "Guance.exe",
         internal / "app.ico",
@@ -804,7 +1159,9 @@ def _validate_package(root: Path, package: Path | None = None, *, capture_runtim
     missing = [str(path) for path in required if not path.exists()]
     if missing:
         raise RuntimeError(f"package validation failed; missing required files: {missing}")
-    validate_hand_review_package(root, internal, enabled=danks_inputs is not None)
+    validate_hand_review_package(
+        root, internal, enabled=(danks_inputs is not None or danks_onnx_inputs is not None),
+    )
 
     _require_same_inventory(
         root / "src" / "guance" / "presentation" / "qml",
@@ -827,7 +1184,9 @@ def _validate_package(root: Path, package: Path | None = None, *, capture_runtim
     elif model.is_file() and (not packaged_model.is_file() or _sha256(model) != _sha256(packaged_model)):
         raise RuntimeError("package validation failed; packaged legacy model differs from the source model")
 
-    expected_bundles = _model_bundle_files(root, catalog_bundles=catalog_bundles)
+    expected_bundles = _model_bundle_files(
+        root, catalog_bundles=catalog_bundles, profile=resolved_profile,
+    )
     actual_bundle_root = internal / "data" / "models"
     # Expected destinations are relative to _internal (they carry the
     # data/models prefix); compare against the same base.
@@ -850,6 +1209,8 @@ def _validate_package(root: Path, package: Path | None = None, *, capture_runtim
         internal / "PySide6" / "qml" / "QtQuick" / "Controls" / "FluentWinUI3",
         internal / "PySide6" / "opengl32sw.dll",
         internal / "torch",
+        internal / "onnxruntime",
+        internal / "onnx",
         internal / "PIL",
         internal / "lxml",
         internal / "Pythonwin",
@@ -863,9 +1224,15 @@ def _validate_package(root: Path, package: Path | None = None, *, capture_runtim
         _validate_marvel_package(package, marvel_inputs)
     elif (internal / "marvel_runtime").exists():
         raise RuntimeError("package validation failed; MARVEL runtime is present in a non-GPU profile")
+    if danks_inputs is not None and danks_onnx_inputs is not None:
+        raise RuntimeError("package validation failed; danks-cpu and danks-onnx inputs are mutually exclusive")
     if danks_inputs is not None:
         _validate_danks_package(
             package, danks_inputs, catalog_bundles=catalog_bundles, root=root,
+        )
+    elif danks_onnx_inputs is not None:
+        _validate_danks_onnx_package(
+            package, danks_onnx_inputs, catalog_bundles=catalog_bundles, root=root,
         )
     elif (internal / DANKS_RUNTIME_DIR_NAME).exists():
         raise RuntimeError("package validation failed; DanKS runtime is present in a non-danks profile")
@@ -891,17 +1258,19 @@ def main() -> int:
         help="build an evaluation-only package without the independently frozen capture helper",
     )
     parser.add_argument(
-        "--profile", choices=(PROFILE_DEFAULT, PROFILE_MARVEL_GPU, PROFILE_DANKS_CPU),
+        "--profile",
+        choices=(PROFILE_DEFAULT, PROFILE_MARVEL_GPU, PROFILE_DANKS_CPU, PROFILE_DANKS_ONNX),
         default=PROFILE_DEFAULT,
         help="packaging profile; marvel-gpu adds the explicit local Torch/MARVEL allowlist, "
-             "danks-cpu adds CPU Torch, the DanKS catalog bundle and window hand review",
+             "danks-cpu adds CPU Torch, the DanKS catalog bundle and window hand review, "
+             "danks-onnx replaces CPU Torch with minimal CPU ONNX Runtime for .onnx bundles",
     )
     parser.add_argument("--danks-rules-source", type=Path,
-                        help="verified GD-RULES source root for danks-cpu builds that include capture")
+                        help="verified GD-RULES source root for danks-cpu/danks-onnx builds that include capture")
     parser.add_argument(
         "--danks-native-dir", type=Path, default=None,
         help="optional directory containing manifest-verified B1 DanKS native .pyd binaries "
-             "(auto-detects runtime/local/danks_native when present for danks-cpu)",
+             "(auto-detects runtime/local/danks_native when present for danks-cpu/danks-onnx)",
     )
     parser.add_argument(
         "--catalog-bundle", action="append", type=Path, default=[],
@@ -917,11 +1286,12 @@ def main() -> int:
     catalog_bundles = tuple(path.resolve() for path in args.catalog_bundle)
     marvel_inputs = None
     danks_inputs = None
-    if args.danks_rules_source is not None and (args.profile != PROFILE_DANKS_CPU
+    danks_onnx_inputs = None
+    if args.danks_rules_source is not None and (args.profile not in HAND_REVIEW_PROFILES
                                                or args.exclude_capture_runtime):
-        parser.error("--danks-rules-source is only used by danks-cpu with capture")
-    if args.danks_native_dir is not None and args.profile != PROFILE_DANKS_CPU:
-        parser.error("--danks-native-dir is only used by danks-cpu")
+        parser.error("--danks-rules-source is only used by danks-cpu/danks-onnx with capture")
+    if args.danks_native_dir is not None and args.profile not in HAND_REVIEW_PROFILES:
+        parser.error("--danks-native-dir is only used by danks-cpu/danks-onnx")
     if args.profile == PROFILE_MARVEL_GPU:
         if not args.exclude_capture_runtime:
             raise SystemExit("marvel-gpu profile requires --exclude-capture-runtime")
@@ -944,6 +1314,45 @@ def main() -> int:
             hand_review_sources(root)
         except (OSError, RuntimeError, ValueError) as exc:
             raise SystemExit(f"danks-cpu asset validation failed: {exc}") from None
+    if args.profile == PROFILE_DANKS_ONNX:
+        if not args.exclude_capture_runtime and args.danks_rules_source is None:
+            parser.error("danks-onnx with capture requires --danks-rules-source")
+        try:
+            danks_onnx_inputs = _danks_onnx_inputs(
+                args.danks_rules_source, native_dir=args.danks_native_dir, root=root,
+            )
+            if catalog_bundles:
+                danks_count = 0
+                for bundle in catalog_bundles:
+                    _validate_bundle_directory(bundle, legacy=False, profile=PROFILE_DANKS_ONNX)
+                    manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
+                    if manifest.get("provider") == "danks_v3":
+                        _validate_danks_onnx_bundle(bundle)
+                        danks_count += 1
+                if danks_count == 0:
+                    raise RuntimeError(
+                        "danks-onnx profile requires at least one verified DanKS V3 ONNX catalog bundle"
+                    )
+            else:
+                catalog_root = root / "data" / "models" / "catalog"
+                danks_count = 0
+                if catalog_root.is_dir():
+                    for bundle in sorted(path for path in catalog_root.iterdir() if path.is_dir()):
+                        if is_skipped_catalog_bundle(bundle, profile=PROFILE_DANKS_ONNX):
+                            continue
+                        _validate_bundle_directory(bundle, legacy=False, profile=PROFILE_DANKS_ONNX)
+                        manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
+                        if manifest.get("provider") == "danks_v3":
+                            _validate_danks_onnx_bundle(bundle)
+                            danks_count += 1
+                if danks_count == 0:
+                    raise RuntimeError(
+                        "danks-onnx profile found no DanKS V3 ONNX bundle in data/models/catalog; "
+                        "pass --catalog-bundle <onnx-bundle-dir>"
+                    )
+            hand_review_sources(root)
+        except (OSError, RuntimeError, ValueError, json.JSONDecodeError) as exc:
+            raise SystemExit(f"danks-onnx asset validation failed: {exc}") from None
     dist = (args.dist_dir if args.dist_dir is not None else root / "release").resolve()
     work_root = (args.work_dir if args.work_dir is not None else root / "build" / "pyinstaller").resolve()
     work = _mode_work_directory(
@@ -951,13 +1360,14 @@ def main() -> int:
     ).resolve()
     if args.profile != PROFILE_DEFAULT:
         work = (work_root / f"{_mode_work_directory(work_root, exclude_capture_runtime=args.exclude_capture_runtime).name}-{args.profile}").resolve()
+    active_danks_inputs = danks_inputs if danks_inputs is not None else danks_onnx_inputs
     try:
         _validate_output_paths(
             root, dist, work,
             custom=args.dist_dir is not None or args.work_dir is not None,
         )
-        if danks_inputs is not None and "rules_source" in danks_inputs:
-            _validate_rules_output(danks_inputs["rules_source"], dist, work, clean=args.clean)
+        if active_danks_inputs is not None and "rules_source" in active_danks_inputs:
+            _validate_rules_output(active_danks_inputs["rules_source"], dist, work, clean=args.clean)
         if args.exclude_capture_runtime:
             _validate_packaging_inputs(root, exclude_capture_runtime=True)
     except RuntimeError as exc:
@@ -970,7 +1380,7 @@ def main() -> int:
         "capture_runtime": "excluded" if args.exclude_capture_runtime else "included",
         "catalog_bundles": [path.name for path in catalog_bundles],
         "exclude_legacy_model": bool(args.exclude_legacy_model),
-        "danks_native": str(danks_inputs["native_dir"]) if danks_inputs and "native_dir" in danks_inputs else None,
+        "danks_native": str(active_danks_inputs["native_dir"]) if active_danks_inputs and "native_dir" in active_danks_inputs else None,
         "dist": str(dist),
         "work": str(work),
     }, sort_keys=True))
@@ -1022,11 +1432,16 @@ def main() -> int:
         if danks_inputs is not None:
             installed = _install_danks_runtime(dist / "Guance", danks_inputs)
             print(json.dumps({"danks_runtime_installed": installed}, sort_keys=True))
+        if danks_onnx_inputs is not None:
+            installed = _install_danks_onnx_runtime(dist / "Guance", danks_onnx_inputs)
+            print(json.dumps({"danks_onnx_runtime_installed": installed}, sort_keys=True))
         _validate_package(
             root, dist / "Guance", capture_runtime=not args.exclude_capture_runtime,
             marvel_inputs=marvel_inputs, danks_inputs=danks_inputs,
+            danks_onnx_inputs=danks_onnx_inputs,
             catalog_bundles=catalog_bundles,
             exclude_legacy_model=args.exclude_legacy_model,
+            profile=args.profile,
         )
     except (OSError, RuntimeError) as exc:
         elapsed = time.perf_counter() - started

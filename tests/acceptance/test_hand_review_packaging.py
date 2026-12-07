@@ -63,6 +63,8 @@ def _spec_options(tmp_path, monkeypatch, profile, exclude_capture):
     (tree / "runtime/mitmproxy/_internal").mkdir(parents=True, exist_ok=True)
     env = build._build_environment(exclude_capture_runtime=exclude_capture, profile=profile)
     monkeypatch.setenv(build.BUILD_PROFILE_ENV, env[build.BUILD_PROFILE_ENV])
+    monkeypatch.delenv(build.CATALOG_BUNDLES_ENV, raising=False)
+    monkeypatch.delenv(build.EXCLUDE_LEGACY_MODEL_ENV, raising=False)
     if exclude_capture:
         monkeypatch.setenv(build.CAPTURE_RUNTIME_ENV, env[build.CAPTURE_RUNTIME_ENV])
     else:
@@ -85,6 +87,7 @@ def _spec_options(tmp_path, monkeypatch, profile, exclude_capture):
 @pytest.mark.parametrize(("profile", "exclude_capture", "enabled"), [
     ("default", False, False), ("marvel-gpu", True, False),
     ("danks-cpu", True, True), ("danks-cpu", False, True),
+    ("danks-onnx", True, True), ("danks-onnx", False, True),
 ])
 def test_spec_inputs_and_lazy_imports_follow_profile(tmp_path, monkeypatch, profile, exclude_capture, enabled):
     monkeypatch.setenv(build.BUILD_PROFILE_ENV, "inherited-wrong-profile")
@@ -104,6 +107,8 @@ def test_spec_inputs_and_lazy_imports_follow_profile(tmp_path, monkeypatch, prof
     else:
         assert {"cv2", "PySide6.QtMultimedia"} <= set(options["excludes"])
     assert "PySide6.QtMultimediaWidgets" in options["excludes"]
+    assert {"onnxruntime", "onnx"} <= set(options["excludes"])
+    assert "importlib.metadata" in options["hiddenimports"]
     assert "PySide6.QtQuickControls2" in options["hiddenimports"]
 
 
@@ -392,4 +397,496 @@ def test_slim_filters_exclude_duplicate_torch_dev_deps_and_unused_qt_payload(tmp
     if sys.platform == "win32":
         options = _spec_options(tmp_path, monkeypatch, "danks-cpu", True)
         excluded = set(options["excludes"])
-        assert {"torch", "torchgen", "sympy", "mpmath", "PIL", "lxml", "pytest", "Pythonwin", "win32com"} <= excluded
+        assert {"torch", "torchgen", "sympy", "mpmath", "onnxruntime", "onnx", "PIL", "lxml", "pytest", "Pythonwin", "win32com"} <= excluded
+
+
+def _make_danks_catalog_bundle(bundle_dir: Path, *, runtime: str) -> Path:
+    from hashlib import sha256
+
+    ext = "onnx" if runtime == "onnx" else "pt"
+    weights = bundle_dir / "weights" / f"actor.{ext}"
+    weights.parent.mkdir(parents=True, exist_ok=True)
+    weights.write_bytes(f"synthetic-{runtime}-payload".encode("utf-8"))
+    digest = sha256(weights.read_bytes()).hexdigest()
+    manifest = {
+        "schema_version": 2,
+        "model_id": bundle_dir.name,
+        "provider": "danks_v3",
+        "backend": runtime,
+        "runtime": runtime,
+        "artifact": f"weights/actor.{ext}",
+        "artifact_format": ext,
+        "artifact_sha256": digest,
+        "runtime_contract": "danks.declared-facts.v1",
+    }
+    (bundle_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (bundle_dir / "SHA256SUMS").write_text(f"{digest}  weights/actor.{ext}\n", encoding="utf-8")
+    return bundle_dir
+
+
+def _spec_options_with_tree(tree: Path, monkeypatch, *, profile: str, exclude_capture: bool = True,
+                            catalog_bundles: tuple[Path, ...] = ()):
+    from PyInstaller.building import build_main
+
+    for name in ("src/guance/presentation/qml/Main.qml", "scripts/qt_runtime_hook.py",
+                 "app.ico", "runtime/mitmproxy/mitmdump.exe", "runtime/mitmproxy/addon.py",
+                 "src/" + GLYPHS, "src/" + REMATCH, "src/" + PLAY_BUTTONS):
+        path = tree / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not path.exists():
+            path.touch()
+    (tree / "runtime/mitmproxy/_internal").mkdir(parents=True, exist_ok=True)
+    env = build._build_environment(
+        exclude_capture_runtime=exclude_capture, profile=profile, catalog_bundles=catalog_bundles,
+    )
+    monkeypatch.setenv(build.BUILD_PROFILE_ENV, env[build.BUILD_PROFILE_ENV])
+    monkeypatch.delenv(build.EXCLUDE_LEGACY_MODEL_ENV, raising=False)
+    if exclude_capture:
+        monkeypatch.setenv(build.CAPTURE_RUNTIME_ENV, env[build.CAPTURE_RUNTIME_ENV])
+    else:
+        monkeypatch.delenv(build.CAPTURE_RUNTIME_ENV, raising=False)
+    if catalog_bundles:
+        monkeypatch.setenv(build.CATALOG_BUNDLES_ENV, env[build.CATALOG_BUNDLES_ENV])
+    else:
+        monkeypatch.delenv(build.CATALOG_BUNDLES_ENV, raising=False)
+
+    class BeforeAnalysis(Exception):
+        pass
+
+    def record(scripts, **options):
+        raise BeforeAnalysis(options)
+
+    monkeypatch.syspath_prepend(str(ROOT))
+    monkeypatch.setattr(build_main, "Analysis", record)
+    with pytest.raises(BeforeAnalysis) as stopped:
+        runpy.run_path(str(ROOT / "Guance.spec"), init_globals={"SPECPATH": str(tree)})
+    return stopped.value.args[0]
+
+
+def test_danks_onnx_constants_and_spec_ast_hidden_imports():
+    import ast
+
+    assert build.PROFILE_DANKS_ONNX == "danks-onnx"
+    assert build.HAND_REVIEW_PROFILES == frozenset({"danks-cpu", "danks-onnx"})
+    assert build.bundle_provider_runtimes("danks-onnx")["danks_v3"] == ("onnx", 2)
+    assert build.bundle_provider_runtimes("danks-cpu")["danks_v3"] == ("torch", 2)
+    tree = ast.parse((ROOT / "Guance.spec").read_text(encoding="utf-8"))
+    values = None
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+                getattr(target, "id", None) == "TARGET_HIDDEN_IMPORTS" for target in node.targets):
+            values = ast.literal_eval(node.value)
+    assert values is not None
+    assert "importlib.metadata" in set(values)
+
+
+@WINDOWS
+def test_danks_onnx_spec_bidirectional_bundle_isolation(tmp_path, monkeypatch):
+    tree = tmp_path / "source"
+    pt_bundle = _make_danks_catalog_bundle(tree / "data/models/catalog/danks-v3-pt-sample", runtime="torch")
+    onnx_bundle = _make_danks_catalog_bundle(tree / "data/models/catalog/danks-v3-onnx-sample", runtime="onnx")
+
+    # Explicit --catalog-bundle with .pt under danks-onnx MUST fail fast.
+    with pytest.raises(SystemExit, match="does not accept danks_v3/torch"):
+        _spec_options_with_tree(tree, monkeypatch, profile="danks-onnx", catalog_bundles=(pt_bundle,))
+
+    # Explicit --catalog-bundle with .onnx under danks-cpu MUST fail fast.
+    with pytest.raises(SystemExit, match="does not accept danks_v3/onnx"):
+        _spec_options_with_tree(tree, monkeypatch, profile="danks-cpu", catalog_bundles=(onnx_bundle,))
+
+    # Explicit --catalog-bundle with .onnx under danks-onnx succeeds.
+    options = _spec_options_with_tree(tree, monkeypatch, profile="danks-onnx", catalog_bundles=(onnx_bundle,))
+    datas = {(Path(dest) / Path(src).name).as_posix() for src, dest in options["datas"]}
+    assert "data/models/catalog/danks-v3-onnx-sample/weights/actor.onnx" in datas
+    assert not any(item.endswith(".pt") for item in datas)
+
+    # Omitted --catalog-bundle under danks-onnx auto-scan skips .pt dirs and keeps .onnx dirs.
+    options_auto = _spec_options_with_tree(tree, monkeypatch, profile="danks-onnx")
+    auto_datas = {(Path(dest) / Path(src).name).as_posix() for src, dest in options_auto["datas"]}
+    assert "data/models/catalog/danks-v3-onnx-sample/weights/actor.onnx" in auto_datas
+    assert not any("danks-v3-pt-sample" in item for item in auto_datas)
+
+    # Symmetric auto-scan: danks-cpu and default skip .onnx dirs and keep .pt dirs.
+    for torch_profile in ("danks-cpu", "default"):
+        options_torch = _spec_options_with_tree(tree, monkeypatch, profile=torch_profile)
+        torch_datas = {(Path(dest) / Path(src).name).as_posix() for src, dest in options_torch["datas"]}
+        assert "data/models/catalog/danks-v3-pt-sample/weights/actor.pt" in torch_datas
+        assert not any("danks-v3-onnx-sample" in item for item in torch_datas)
+
+    # Corrupt/unknown runtime value in catalog MUST fail fast (never silently skipped).
+    bad_dir = tree / "data/models/catalog/danks-v3-corrupt-runtime"
+    bad_dir.mkdir(parents=True)
+    (bad_dir / "manifest.json").write_text(json.dumps({
+        "schema_version": 2, "provider": "danks_v3", "runtime": "corrupt",
+        "artifact": "weights/a.bin", "artifact_sha256": "0" * 64,
+    }), encoding="utf-8")
+    for checked_profile in ("danks-onnx", "danks-cpu"):
+        with pytest.raises(SystemExit, match="does not accept danks_v3/corrupt"):
+            _spec_options_with_tree(tree, monkeypatch, profile=checked_profile)
+
+
+@WINDOWS
+def test_runtime_hook_registers_danks_onnx_capi_dll_directory(tmp_path):
+    site = tmp_path / "danks_runtime" / "site-packages"
+    capi = site / "onnxruntime" / "capi"
+    capi.mkdir(parents=True)
+    hook = ROOT / "scripts" / "qt_runtime_hook.py"
+    script = (
+        "import os, sys\n"
+        "recorded = []\n"
+        "orig_add = os.add_dll_directory\n"
+        "def wrapped(path):\n"
+        "    recorded.append(path)\n"
+        "    return orig_add(path)\n"
+        "os.add_dll_directory = wrapped\n"
+        "sys.frozen = True\n"
+        f"sys._MEIPASS = {str(tmp_path)!r}\n"
+        f"hook = {str(hook)!r}\n"
+        "exec(compile(open(hook, encoding='utf-8').read(), hook, 'exec'))\n"
+        f"assert {str(site)!r} in sys.path and sys.path[0] != {str(site)!r}\n"
+        f"assert {str(capi)!r} in recorded, recorded\n"
+        f"assert {str(capi)!r} in os.environ['PATH'].split(os.pathsep)\n"
+        "print('ORT_HOOK_OK')\n"
+    )
+    result = subprocess.run([sys.executable, "-I", "-B", "-c", script],
+                            capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    assert "ORT_HOOK_OK" in result.stdout
+
+
+def _fake_ort_site(site: Path) -> tuple[Path, Path]:
+    ort_root = site / "onnxruntime"
+    capi = ort_root / "capi"
+    capi.mkdir(parents=True)
+    for name in ("__init__.py", "LICENSE", "ThirdPartyNotices.txt", "Privacy.md"):
+        (ort_root / name).write_text(f"# {name}\n", encoding="utf-8")
+    (capi / "__init__.py").write_text("", encoding="utf-8")
+    (capi / "onnxruntime.dll").write_bytes(b"fake-ort-dll-v1")
+    (capi / "onnxruntime_pybind11_state.pyd").write_bytes(b"fake-ort-pybind-v1")
+    (capi / "onnxruntime_providers_shared.dll").write_bytes(b"fake-ort-shared-v1")
+    # Decoys that MUST be stripped by _install_danks_onnx_runtime (including uppercase/codecvt CRT)
+    (capi / "VCRUNTIME140.DLL").write_bytes(b"crt-dup-upper")
+    (capi / "msvcp140.dll").write_bytes(b"crt-dup")
+    (capi / "msvcp140_codecvt_ids.dll").write_bytes(b"crt-dup-codecvt")
+    (capi / "concrt140.dll").write_bytes(b"crt-dup")
+    (capi / "onnxruntime.lib").write_bytes(b"static-lib")
+    (capi / "__pycache__").mkdir()
+    (capi / "__pycache__" / "x.pyc").write_bytes(b"pyc")
+    (capi / "tests").mkdir()
+    (capi / "tests" / "test_ort.py").write_text("", encoding="utf-8")
+    for extra_pkg in ("transformers", "quantization", "tools"):
+        (ort_root / extra_pkg).mkdir()
+        (ort_root / extra_pkg / "__init__.py").write_text("", encoding="utf-8")
+    dist_info = site / "onnxruntime-1.32.0.dist-info"
+    dist_info.mkdir()
+    (dist_info / "METADATA").write_text("Name: onnxruntime\nVersion: 1.32.0\nLicense: MIT\n", encoding="utf-8")
+    (dist_info / "top_level.txt").write_text("onnxruntime\n", encoding="utf-8")
+    (dist_info / "RECORD").write_text("unused\n", encoding="utf-8")
+    return site, dist_info
+
+
+def test_danks_onnx_build_release_isolation_crt_stripping_and_binary_validation(tmp_path, monkeypatch, capsys):
+    # 1. Bidirectional catalog isolation in _model_bundle_files
+    root = tmp_path / "repo"
+    pt_bundle = _make_danks_catalog_bundle(root / "data/models/catalog/danks-v3-pt", runtime="torch")
+    onnx_bundle = _make_danks_catalog_bundle(root / "data/models/catalog/danks-v3-onnx", runtime="onnx")
+    with pytest.raises(RuntimeError, match="does not accept danks_v3/torch"):
+        build._model_bundle_files(root, catalog_bundles=(pt_bundle,), profile="danks-onnx")
+    with pytest.raises(RuntimeError, match="does not accept danks_v3/onnx"):
+        build._model_bundle_files(root, catalog_bundles=(onnx_bundle,), profile="danks-cpu")
+    explicit_pairs = build._model_bundle_files(root, catalog_bundles=(onnx_bundle,), profile="danks-onnx")
+    assert any(dest.as_posix().endswith("weights/actor.onnx") for _, dest in explicit_pairs)
+    auto_pairs = build._model_bundle_files(root, profile="danks-onnx")
+    assert any("danks-v3-onnx" in dest.as_posix() for _, dest in auto_pairs)
+    assert not any("danks-v3-pt" in dest.as_posix() for _, dest in auto_pairs)
+    for torch_profile in ("danks-cpu", "default"):
+        torch_pairs = build._model_bundle_files(root, profile=torch_profile)
+        assert any("danks-v3-pt" in dest.as_posix() for _, dest in torch_pairs)
+        assert not any("danks-v3-onnx" in dest.as_posix() for _, dest in torch_pairs)
+
+    # Corrupt/unknown runtime value is NEVER skipped by is_skipped_catalog_bundle and fails fast.
+    for bad_runtime in ("corrupt", None):
+        bad_dir = tmp_path / f"bad-{bad_runtime}"
+        bad_dir.mkdir()
+        (bad_dir / "manifest.json").write_text(json.dumps({
+            "schema_version": 2, "provider": "danks_v3", "runtime": bad_runtime,
+            "artifact": "weights/a.bin", "artifact_sha256": "0" * 64,
+        }), encoding="utf-8")
+        assert build.is_skipped_catalog_bundle(bad_dir, profile="danks-onnx") is False
+        assert build.is_skipped_catalog_bundle(bad_dir, profile="danks-cpu") is False
+    bad_cat = root / "data/models/catalog/danks-v3-corrupt"
+    bad_cat.mkdir(parents=True)
+    (bad_cat / "manifest.json").write_text(json.dumps({
+        "schema_version": 2, "provider": "danks_v3", "runtime": "corrupt",
+        "artifact": "weights/a.bin", "artifact_sha256": "0" * 64,
+    }), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="does not accept danks_v3/corrupt"):
+        build._model_bundle_files(root, profile="danks-onnx")
+    shutil.rmtree(bad_cat)
+
+    # Missing SHA256SUMS fails _validate_danks_onnx_bundle
+    no_sums = _make_danks_catalog_bundle(tmp_path / "no-sums-onnx", runtime="onnx")
+    (no_sums / "SHA256SUMS").unlink()
+    with pytest.raises(RuntimeError, match="SHA256SUMS is missing"):
+        build._validate_danks_onnx_bundle(no_sums)
+
+    # 2. Capture CLI gate requires --danks-rules-source under danks-onnx
+    monkeypatch.setattr(sys, "argv", ["build_release.py", "--profile", "danks-onnx"])
+    with pytest.raises(SystemExit) as error:
+        build.main()
+    assert error.value.code == 2
+    assert "danks-onnx with capture requires --danks-rules-source" in capsys.readouterr().err
+
+    # 2b. Zero ONNX bundles under auto-scan fails closed (does not fall back to .pt)
+    monkeypatch.setattr(sys, "argv", [
+        "build_release.py", "--profile", "danks-onnx", "--exclude-capture-runtime",
+    ])
+    with pytest.raises(SystemExit, match="found no DanKS V3 ONNX bundle"):
+        build.main()
+
+    # 3. _danks_onnx_inputs + _install_danks_onnx_runtime + _validate_danks_onnx_package
+    site, dist_info = _fake_ort_site(tmp_path / "site")
+
+    class _FakeDist:
+        _path = dist_info
+
+        def locate_file(self, path):
+            return site / path
+
+    monkeypatch.setattr(build.metadata, "distribution", lambda name: _FakeDist() if name == "onnxruntime" else (_ for _ in ()).throw(build.metadata.PackageNotFoundError(name)))
+    inputs = build._danks_onnx_inputs(None)
+    assert inputs["site_packages"] == site.resolve()
+    assert inputs["ort_dist_info"] == dist_info.resolve()
+
+    # Forbidden GPU/DML/TRT provider DLLs fail _danks_onnx_inputs
+    bad_gpu = site / "onnxruntime/capi/onnxruntime_providers_cuda.dll"
+    bad_gpu.write_bytes(b"cuda")
+    with pytest.raises(RuntimeError, match="CPU-only onnxruntime"):
+        build._danks_onnx_inputs(None)
+    bad_gpu.unlink()
+
+    # Install strips CRT DLLs, .lib, __pycache__, tests, and non-core ORT subpackages
+    package = tmp_path / "Guance"
+    internal = package / "_internal"
+    packaged_bundle = internal / "data/models/catalog/danks-v3-onnx"
+    shutil.copytree(onnx_bundle, packaged_bundle)
+    installed = build._install_danks_onnx_runtime(package, inputs)
+    assert installed["dist_info_files"] == 2
+    installed_site = internal / "danks_runtime/site-packages"
+    installed_capi = installed_site / "onnxruntime/capi"
+    assert (installed_capi / "onnxruntime.dll").is_file()
+    assert (installed_capi / "onnxruntime_pybind11_state.pyd").is_file()
+    assert (installed_capi / "onnxruntime_providers_shared.dll").is_file()
+    assert (installed_site / dist_info.name / "METADATA").is_file()
+    assert not (installed_site / dist_info.name / "RECORD").exists()
+    for stripped in ("VCRUNTIME140.DLL", "vcruntime140.dll", "msvcp140.dll",
+                     "msvcp140_codecvt_ids.dll", "concrt140.dll",
+                     "onnxruntime.lib", "__pycache__", "tests"):
+        assert not (installed_capi / stripped).exists(), stripped
+    for extra_pkg in ("transformers", "quantization", "tools"):
+        assert not (installed_site / "onnxruntime" / extra_pkg).exists(), extra_pkg
+
+    # Full validation passes cleanly
+    build._validate_danks_onnx_package(package, inputs, catalog_bundles=(onnx_bundle,))
+
+    # Zero packaged ONNX bundles fails validation
+    shutil.rmtree(packaged_bundle)
+    with pytest.raises(RuntimeError, match="at least one verified DanKS V3 ONNX bundle"):
+        build._validate_danks_onnx_package(package, inputs)
+    shutil.copytree(onnx_bundle, packaged_bundle)
+
+    # Stray .PT file anywhere inside package fails validation (case-insensitive)
+    stray_pt = internal / "stray_model.PT"
+    stray_pt.write_bytes(b"pt")
+    with pytest.raises(RuntimeError, match=r"\.pt weights are present"):
+        build._validate_danks_onnx_package(package, inputs, catalog_bundles=(onnx_bundle,))
+    stray_pt.unlink()
+
+    # Tampering any of the 3 binaries fails SHA-256 verification
+    for bin_name in ("onnxruntime.dll", "onnxruntime_pybind11_state.pyd", "onnxruntime_providers_shared.dll"):
+        target = installed_capi / bin_name
+        original = target.read_bytes()
+        target.write_bytes(original + b"X")
+        with pytest.raises(RuntimeError, match="differs from wheel"):
+            build._validate_danks_onnx_package(package, inputs, catalog_bundles=(onnx_bundle,))
+        target.write_bytes(original)
+
+    # Duplicate CRT DLL in danks_runtime fails validation
+    dup_crt = installed_capi / "vcruntime140.dll"
+    dup_crt.write_bytes(b"dup")
+    with pytest.raises(RuntimeError, match="duplicate CRT"):
+        build._validate_danks_onnx_package(package, inputs, catalog_bundles=(onnx_bundle,))
+    dup_crt.unlink()
+
+    # Stray torch DLL fails validation
+    stray_torch = internal / "torch_cpu.dll"
+    stray_torch.write_bytes(b"torch")
+    with pytest.raises(RuntimeError, match="torch DLLs"):
+        build._validate_danks_onnx_package(package, inputs, catalog_bundles=(onnx_bundle,))
+    stray_torch.unlink()
+
+
+def test_danks_onnx_inputs_succeeds_without_torch_installed(tmp_path):
+    script = f"""
+import importlib.metadata as metadata
+import sys
+
+class _BlockTorch:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "torch" or fullname.startswith("torch."):
+            raise ModuleNotFoundError("torch blocked", name=fullname)
+        return None
+
+sys.meta_path.insert(0, _BlockTorch())
+_orig_dist = metadata.distribution
+def _blocked_dist(name):
+    if name == "torch":
+        raise metadata.PackageNotFoundError("torch")
+    return _orig_dist(name)
+metadata.distribution = _blocked_dist
+
+sys.path.insert(0, {str(ROOT)!r})
+from scripts import build_release as build
+inputs = build._danks_onnx_inputs(None)
+assert "site_packages" in inputs and "ort_dist_info" in inputs
+assert "torch" not in sys.modules
+print("NO_TORCH_OK")
+"""
+    result = subprocess.run([sys.executable, "-B", "-c", script], cwd=tmp_path,
+                            capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    assert "NO_TORCH_OK" in result.stdout
+
+
+@WINDOWS
+def test_phase8_acceptance_handles_danks_onnx_privacy_and_license(tmp_path, monkeypatch):
+    from hashlib import sha256
+    from scripts import run_phase8_package_acceptance as phase8
+
+    package = tmp_path / "Guance"
+    internal = package / "_internal"
+    (internal / "danks_runtime" / "site-packages" / "onnxruntime" / "capi").mkdir(parents=True)
+    dist_info = internal / "danks_runtime" / "site-packages" / "onnxruntime-9.99.0.dist-info"
+    dist_info.mkdir(parents=True)
+    (dist_info / "METADATA").write_text(
+        "Name: onnxruntime\nVersion: 9.99.0-packaged\nLicense: MIT\n", encoding="utf-8",
+    )
+    (internal / "PySide6").mkdir(parents=True)
+    (internal / "shiboken6").mkdir(parents=True)
+    (package / "Guance.exe").write_bytes(b"not-a-pe")
+    for name, source in build.hand_review_sources(ROOT).items():
+        target = internal / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+
+    # _hand_review_report recognizes danks-onnx and rejects a Torch danks-cpu runtime under danks-onnx
+    assert phase8._hand_review_report(internal, "danks-onnx") == {"required": True, "status": "passed"}
+    torch_dir = internal / "danks_runtime" / "site-packages" / "torch"
+    torch_dir.mkdir()
+    assert phase8._hand_review_report(internal, "danks-onnx")["status"] == "failed"
+    torch_dir.rmdir()
+
+    # Force host metadata lookup for onnxruntime to fail, proving packaged .dist-info is used!
+    orig_meta = phase8.metadata.metadata
+    orig_ver = phase8.metadata.version
+
+    def _no_host_ort_meta(name):
+        if name.lower() == "onnxruntime":
+            raise phase8.metadata.PackageNotFoundError(name)
+        return orig_meta(name)
+
+    def _no_host_ort_ver(name):
+        if name.lower() == "onnxruntime":
+            raise phase8.metadata.PackageNotFoundError(name)
+        return orig_ver(name)
+
+    monkeypatch.setattr(phase8.metadata, "metadata", _no_host_ort_meta)
+    monkeypatch.setattr(phase8.metadata, "version", _no_host_ort_ver)
+
+    # Declared .onnx bundle passes privacy scan & records packaged onnxruntime metadata
+    bundle_dir = _make_danks_catalog_bundle(internal / "data/models/catalog/danks-v3-onnx-test", runtime="onnx")
+    evidence_ok = tmp_path / "evidence_ok"
+    monkeypatch.setattr(sys, "argv", [
+        "run_phase8_package_acceptance.py",
+        "--package-root", str(package),
+        "--evidence-root", str(evidence_ok),
+        "--profile", "danks-onnx",
+    ])
+    phase8.main()
+    privacy_ok = json.loads((evidence_ok / "reports/privacy-scan.json").read_text(encoding="utf-8"))
+    assert privacy_ok["status"] == "passed", privacy_ok
+    assert privacy_ok["declared_model_weights"] == 1
+    assert privacy_ok["checkpoint_present"] is False
+    assert privacy_ok["forbidden_paths"] == []
+    license_ok = json.loads((evidence_ok / "reports/license-redistribution.json").read_text(encoding="utf-8"))
+    pkg_map = {item["name"]: item for item in license_ok["packages"]}
+    assert pkg_map["onnxruntime"]["version"] == "9.99.0-packaged"
+
+    # Negative (a): rogue _internal/data/models/catalog/rogue/evil.onnx without SHA256SUMS
+    rogue_dir = internal / "data/models/catalog/rogue"
+    rogue_dir.mkdir(parents=True)
+    rogue_onnx = rogue_dir / "evil.onnx"
+    rogue_onnx.write_bytes(b"rogue-onnx")
+    evidence_rogue = tmp_path / "evidence_rogue"
+    monkeypatch.setattr(sys, "argv", [
+        "run_phase8_package_acceptance.py",
+        "--package-root", str(package),
+        "--evidence-root", str(evidence_rogue),
+        "--profile", "danks-onnx",
+    ])
+    assert phase8.main() == 2
+    privacy_rogue = json.loads((evidence_rogue / "reports/privacy-scan.json").read_text(encoding="utf-8"))
+    assert privacy_rogue["status"] == "failed"
+    assert privacy_rogue["checkpoint_present"] is True
+    assert "_internal/data/models/catalog/rogue/evil.onnx" in privacy_rogue["forbidden_paths"]
+
+    # Negative (c): matching SHA256SUMS WITHOUT valid manifest.json MUST still be flagged!
+    rogue_digest = sha256(rogue_onnx.read_bytes()).hexdigest()
+    (rogue_dir / "SHA256SUMS").write_text(f"{rogue_digest}  evil.onnx\n", encoding="utf-8")
+    evidence_nomanifest = tmp_path / "evidence_nomanifest"
+    monkeypatch.setattr(sys, "argv", [
+        "run_phase8_package_acceptance.py",
+        "--package-root", str(package),
+        "--evidence-root", str(evidence_nomanifest),
+        "--profile", "danks-onnx",
+    ])
+    assert phase8.main() == 2
+    privacy_nm = json.loads((evidence_nomanifest / "reports/privacy-scan.json").read_text(encoding="utf-8"))
+    assert privacy_nm["status"] == "failed"
+    assert privacy_nm["checkpoint_present"] is True
+    assert "_internal/data/models/catalog/rogue/evil.onnx" in privacy_nm["forbidden_paths"]
+    shutil.rmtree(rogue_dir)
+
+    # Negative (b): tampered SHA256SUMS on an otherwise valid bundle MUST be flagged!
+    sums_file = bundle_dir / "SHA256SUMS"
+    orig_sums = sums_file.read_text(encoding="utf-8")
+    sums_file.write_text(("f" * 64) + "  weights/actor.onnx\n", encoding="utf-8")
+    evidence_tampered = tmp_path / "evidence_tampered"
+    monkeypatch.setattr(sys, "argv", [
+        "run_phase8_package_acceptance.py",
+        "--package-root", str(package),
+        "--evidence-root", str(evidence_tampered),
+        "--profile", "danks-onnx",
+    ])
+    assert phase8.main() == 2
+    privacy_t = json.loads((evidence_tampered / "reports/privacy-scan.json").read_text(encoding="utf-8"))
+    assert privacy_t["status"] == "failed"
+    assert privacy_t["checkpoint_present"] is True
+    assert "_internal/data/models/catalog/danks-v3-onnx-test/weights/actor.onnx" in privacy_t["forbidden_paths"]
+    sums_file.write_text(orig_sums, encoding="utf-8")
+
+    # Negative (d): undeclared top-level stray .onnx file MUST fail privacy scan
+    stray = internal / "stray.onnx"
+    stray.write_bytes(b"undeclared-onnx")
+    evidence_bad = tmp_path / "evidence_bad"
+    monkeypatch.setattr(sys, "argv", [
+        "run_phase8_package_acceptance.py",
+        "--package-root", str(package),
+        "--evidence-root", str(evidence_bad),
+        "--profile", "danks-onnx",
+    ])
+    assert phase8.main() == 2
+    privacy_bad = json.loads((evidence_bad / "reports/privacy-scan.json").read_text(encoding="utf-8"))
+    assert privacy_bad["status"] == "failed"
+    assert privacy_bad["checkpoint_present"] is True
+    assert "_internal/stray.onnx" in privacy_bad["forbidden_paths"]

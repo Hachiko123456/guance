@@ -24,13 +24,8 @@ import io
 from pathlib import Path
 from typing import Any
 
-import torch
-
 from .source_identity import CHECKPOINT_SHA256
 from .vendor.danks.training import schema
-from .vendor.danks.training.model import (
-    build_selector_from_checkpoint, selector_model_type,
-)
 
 PAYLOAD_KEYS = {
     "action_support", "candidate_capacity", "candidate_dim", "feature_version",
@@ -57,7 +52,7 @@ class DanksV3LoaderError(ValueError):
 
 @dataclass(frozen=True)
 class LoadedSelector:
-    model: Any  # vendored Top10Selector (torch nn.Module)
+    model: Any  # vendored Top10Selector (torch nn.Module) or OnnxSelectorModel
     checkpoint_sha256: str
     model_type: str
     feature_version: str
@@ -67,14 +62,16 @@ class LoadedSelector:
     history_event_dim: int
     action_support: str
     candidate_capacity: int
+    runtime: str = "torch"
+    runtime_version: str = ""
 
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def load_selector(checkpoint_path: str | Path, *,
-                  expected_sha256: str = CHECKPOINT_SHA256) -> LoadedSelector:
+def load_torch_selector(checkpoint_path: str | Path, *,
+                        expected_sha256: str = CHECKPOINT_SHA256) -> LoadedSelector:
     path = Path(checkpoint_path)
     if not path.is_file():
         raise DanksV3LoaderError("MODEL_SOURCE_INVALID",
@@ -85,6 +82,16 @@ def load_selector(checkpoint_path: str | Path, *,
         raise DanksV3LoaderError(
             "MODEL_SOURCE_IDENTITY_MISMATCH",
             f"checkpoint sha256 {actual_sha256} != expected {expected_sha256}")
+    try:
+        import torch
+        from .vendor.danks.training.model import (
+            build_selector_from_checkpoint, selector_model_type,
+        )
+    except (ImportError, OSError) as exc:
+        raise DanksV3LoaderError(
+            "MODEL_UNAVAILABLE",
+            "PyTorch CPU runtime is unavailable",
+        ) from exc
     try:
         payload = torch.load(io.BytesIO(data), weights_only=True,
                              map_location="cpu")
@@ -138,6 +145,56 @@ def load_selector(checkpoint_path: str | Path, *,
         history_event_dim=int(payload["history_event_dim"]),
         action_support=str(payload["action_support"]),
         candidate_capacity=int(payload["candidate_capacity"]),
+        runtime="torch",
+        runtime_version=str(getattr(torch, "__version__", "") or ""),
+    )
+
+
+def load_onnx_selector(
+    model_path: str | Path,
+    *,
+    expected_sha256: str,
+    requested_device: str = "cpu",
+    threads: int | None = None,
+) -> LoadedSelector:
+    from .onnx_runtime import load_onnx_model
+
+    model, actual_sha256, metadata = load_onnx_model(
+        model_path,
+        expected_sha256=expected_sha256,
+        requested_device=requested_device,
+        threads=threads,
+    )
+    return LoadedSelector(
+        model=model,
+        checkpoint_sha256=actual_sha256,
+        model_type=str(metadata["model_type"]),
+        feature_version=str(metadata["feature_version"]),
+        state_dim=int(metadata["state_dim"]),
+        candidate_dim=int(metadata["candidate_dim"]),
+        history_length=int(metadata["history_length"]),
+        history_event_dim=int(metadata["history_event_dim"]),
+        action_support=str(metadata["action_support"]),
+        candidate_capacity=int(metadata["candidate_capacity"]),
+        runtime="onnx",
+        runtime_version=model.runtime_version,
+    )
+
+
+def load_selector(
+    checkpoint_path: str | Path,
+    *,
+    expected_sha256: str = CHECKPOINT_SHA256,
+    runtime: str = "torch",
+) -> LoadedSelector:
+    """Explicit runtime dispatch wrapper preserving backward-compatible symbol."""
+    if runtime == "torch":
+        return load_torch_selector(checkpoint_path, expected_sha256=expected_sha256)
+    if runtime == "onnx":
+        return load_onnx_selector(checkpoint_path, expected_sha256=expected_sha256)
+    raise DanksV3LoaderError(
+        "MODEL_VERSION_UNSUPPORTED",
+        f"unsupported selector runtime={runtime!r}",
     )
 
 
@@ -168,6 +225,8 @@ def _check_contract_fields(payload: dict[str, Any]) -> None:
 
 def _probe_forward(model: Any) -> None:
     """Synthetic forward under inference_mode; validates wiring finiteness."""
+    import torch
+
     state = torch.zeros((1, schema.STATE_DIM), dtype=torch.float32)
     candidates = torch.zeros((1, schema.TOPK, schema.CANDIDATE_DIM),
                              dtype=torch.float32)

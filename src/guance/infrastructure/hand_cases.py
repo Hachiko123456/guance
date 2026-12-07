@@ -217,7 +217,7 @@ _SCORE_KINDS = {"danks_v3_selector_logit", "policy"}
 _META_VALUES = {
     "provider": {"danks_v3"}, "model_version": _MODEL_VERSIONS, "score_kind": _SCORE_KINDS,
     "action_version": {"danks.action.v1"}, "strategy": {"structured-topk-selector"},
-    "backend": {"torch"}, "runtime": {"torch"}, "input_contract": PUBLIC_GAME_CONTRACT_ALIASES,
+    "backend": {"torch", "onnx"}, "runtime": {"torch", "onnx"}, "input_contract": PUBLIC_GAME_CONTRACT_ALIASES,
     "output_contract": ADVICE_CONTRACT_ALIASES, "wire_input_contract": PUBLIC_GAME_CONTRACT_ALIASES,
     "wire_output_contract": ADVICE_CONTRACT_ALIASES,
 }

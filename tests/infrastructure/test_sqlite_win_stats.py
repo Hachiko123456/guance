@@ -33,11 +33,11 @@ def _controller_paths(root: Path) -> dict[str, Path]:
     }
 
 
-def test_sqlite_database_enables_wal_and_creates_v2_schema(tmp_path: Path) -> None:
+def test_sqlite_database_enables_wal_and_creates_v3_schema(tmp_path: Path) -> None:
     db_path = tmp_path / "data" / "guance.db"
     db = GuanceDatabase(db_path)
     try:
-        assert db.schema_version() == SCHEMA_VERSION == 2
+        assert db.schema_version() == SCHEMA_VERSION == 3
         mode = str(db.conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
         assert mode == "wal"
         tables = {
@@ -54,6 +54,31 @@ def test_sqlite_database_enables_wal_and_creates_v2_schema(tmp_path: Path) -> No
             "double_decision",
             "double_reason",
             "opening_strength",
+            "room_tag",
+            "room_ticket",
+            "room_base_score",
+            "room_cap",
+            "first_seat",
+            "first_seat_rel",
+            "finish_ranks",
+            "my_bean_delta",
+            "net_bean_delta",
+            "my_double_mult",
+            "table_double_mults",
+            "table_bean_deltas",
+            "table_settle_flags",
+            "grade_multiplier",
+            "table_multiplier",
+            "double_factor",
+            "server_duration_s",
+            "my_hosted_actions",
+            "partner_hosted_actions",
+            "opp_hosted_actions",
+            "my_team_bombs",
+            "opp_team_bombs",
+            "episode_id",
+            "capture_rel_path",
+            "strategy_snapshot",
         } <= cols
     finally:
         db.close()
@@ -558,7 +583,7 @@ def test_sqlite_v1_to_v2_migration_and_double_flags_persistence(tmp_path: Path) 
     finally:
         raw.close()
 
-    # Open through SqliteWinStatsStore -> triggers automatic v1 -> v2 migration.
+    # Open through SqliteWinStatsStore -> triggers automatic v1 -> v2 -> v3 migration.
     app = _ensure_qapp()
     vm = GuanceViewModel()
     store = SqliteWinStatsStore(db_path)
@@ -570,7 +595,7 @@ def test_sqlite_v1_to_v2_migration_and_double_flags_persistence(tmp_path: Path) 
     )
     controller._active_catalog_id = "u000331"
     try:
-        assert store._db.schema_version() == 2
+        assert store._db.schema_version() == 3
 
         # Simulate live 2x doubled win via controller autoplay_double_decision + settled table.
         controller.record_autoplay_event(
@@ -665,3 +690,487 @@ def test_sqlite_v1_to_v2_migration_and_double_flags_persistence(tmp_path: Path) 
     finally:
         controller.close()
         store.close()
+
+
+def test_sqlite_v2_to_v3_migration_room_filtering_beans_and_autoplay_reconciliation(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "data" / "v2_upgrade.db"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    raw = sqlite3.connect(str(db_path))
+    try:
+        raw.executescript(
+            """
+            CREATE TABLE sessions (
+                session_id TEXT PRIMARY KEY, started_at TEXT NOT NULL,
+                app_version TEXT NOT NULL DEFAULT '', screen_info TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE matches (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL, game_id TEXT NOT NULL,
+                started_at TEXT, ended_at TEXT NOT NULL,
+                model_id TEXT NOT NULL DEFAULT 'unknown', model_version TEXT NOT NULL DEFAULT '',
+                level INTEGER NOT NULL DEFAULT 2, won INTEGER NOT NULL,
+                grade_delta INTEGER NOT NULL, tier TEXT NOT NULL,
+                my_seat INTEGER NOT NULL DEFAULT -1, my_rank INTEGER NOT NULL DEFAULT -1,
+                partner_rank INTEGER NOT NULL DEFAULT -1, play_mode TEXT NOT NULL DEFAULT 'assisted',
+                autoplay_used INTEGER NOT NULL DEFAULT 0, autoplay_plays INTEGER NOT NULL DEFAULT 0,
+                autoplay_passes INTEGER NOT NULL DEFAULT 0, autoplay_no_double INTEGER NOT NULL DEFAULT 0,
+                autoplay_double INTEGER NOT NULL DEFAULT 0, double_mode TEXT NOT NULL DEFAULT '',
+                double_decision TEXT NOT NULL DEFAULT '', double_reason TEXT NOT NULL DEFAULT '',
+                opening_strength REAL, autoplay_pauses INTEGER NOT NULL DEFAULT 0,
+                deferred_turns INTEGER NOT NULL DEFAULT 0, total_actions INTEGER NOT NULL DEFAULT 0,
+                total_tricks INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(session_id, game_id)
+            );
+            CREATE TABLE turn_telemetry (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL, game_id TEXT NOT NULL,
+                state_version INTEGER NOT NULL, recorded_at TEXT NOT NULL,
+                trick INTEGER NOT NULL DEFAULT 0, is_free_lead INTEGER NOT NULL DEFAULT 0,
+                hand_size INTEGER NOT NULL DEFAULT 0, model_id TEXT NOT NULL DEFAULT '',
+                advice_status TEXT NOT NULL, defer_code TEXT NOT NULL DEFAULT '',
+                top1_kind TEXT NOT NULL DEFAULT '', top1_score REAL, elapsed_ms REAL,
+                autoplay_action TEXT NOT NULL DEFAULT '', autoplay_pause_reason TEXT NOT NULL DEFAULT '',
+                UNIQUE(session_id, game_id, state_version)
+            );
+            INSERT INTO matches (
+                session_id, game_id, ended_at, model_id, level, won, grade_delta, tier, autoplay_used
+            ) VALUES (
+                'legacy-s', 'legacy-unknown', '2026-11-30T10:00:00+00:00', 'u000150', 2, 0, -2, 'single_loss', 1
+            );
+            PRAGMA user_version = 2;
+            """
+        )
+        raw.commit()
+    finally:
+        raw.close()
+
+    store = SqliteWinStatsStore(db_path)
+    try:
+        assert store._db.schema_version() == 3
+        # Ended match arrives first with autoplay_plays=1 (final play telemetry arrives right after).
+        ended_mid = {
+            "session_id": "s-v3",
+            "game_id": "g-mid-1",
+            "phase": "ended",
+            "level": 5,
+            "my_seat": 0,
+            "first_seat": 3,
+            "finish_ranks_by_seat": [1, -1, 2, -1],
+            "room_ticket": 600,
+            "room_base_score": 4000,
+            "room_cap": 70000,
+            "room_tag": "classic_middle",
+            "hosted_actions_by_seat": [0, 0, 0, 2],
+            "bombs_by_seat": [2, 1, 0, 0],
+        }
+        rec = store.record_from_table(
+            ended_mid,
+            model_id="hco-50",
+            autoplay_used=True,
+            autoplay_plays=1,
+            episode_id="ep-mid-1",
+            capture_rel_path="20261206-100000-abc/frames.jsonl",
+            strategy_snapshot='{"double_threshold":7.3}',
+        )
+        assert rec is not None
+        # Two play telemetry rows arrive; the second arrives AFTER ended -> must reconcile autoplay_plays to 2.
+        store.record_turn_telemetry(
+            session_id="s-v3", game_id="g-mid-1", state_version=10,
+            advice_status="ready", autoplay_action="play",
+        )
+        store.record_turn_telemetry(
+            session_id="s-v3", game_id="g-mid-1", state_version=12,
+            advice_status="ready", autoplay_action="play",
+        )
+        # Now 3008 settled arrives with pure numeric economics -> backfills in place without losing autoplay_plays=2.
+        settled_mid = {
+            **ended_mid,
+            "phase": "settled",
+            "finish_ranks_by_seat": [1, 3, 2, 4],
+            "settlement_metrics": {
+                "base_score": 4000,
+                "grade_multiplier": 4,
+                "seat_double_multipliers": [2, 1, 1, 1],
+                "seat_bean_deltas": [32000, -32000, 32000, -32000],
+                "seat_settlement_flags": [1, 1, 1, 1],
+                "table_multiplier": 8.0,
+                "double_factor": 2.0,
+                "server_duration_s": 142,
+            },
+        }
+        dup = store.record_from_table(
+            settled_mid,
+            model_id="hco-50",
+            autoplay_used=True,
+            autoplay_plays=1,
+        )
+        assert dup is None
+
+        # Add a classic_entry loss.
+        store.record_from_table(
+            {
+                "session_id": "s-v3",
+                "game_id": "g-entry-1",
+                "phase": "settled",
+                "level": 2,
+                "my_seat": 1,
+                "first_seat": 1,
+                "finish_ranks_by_seat": [1, 3, 2, 4],
+                "room_ticket": 100,
+                "room_base_score": 1000,
+                "room_cap": 20000,
+                "room_tag": "classic_entry",
+                "settlement_metrics": {
+                    "base_score": 1000,
+                    "grade_multiplier": 4,
+                    "seat_double_multipliers": [1, 1, 1, 1],
+                    "seat_bean_deltas": [4000, -4000, 4000, -4000],
+                    "seat_settlement_flags": [1, 1, 1, 1],
+                    "table_multiplier": 4.0,
+                    "double_factor": 1.0,
+                    "server_duration_s": 95,
+                },
+            },
+            model_id="u000331",
+            autoplay_used=True,
+            autoplay_plays=4,
+        )
+
+        snap_all = store.snapshot()
+        assert snap_all["total"]["games"] == 3
+        assert snap_all["beans_summary"]["tracked_games"] == 2
+        assert snap_all["beans_summary"]["beans_gross"] == 32000 - 4000
+        assert snap_all["beans_summary"]["beans_net"] == (32000 - 600) + (-4000 - 100)
+        assert snap_all["beans_summary"]["hosted_games"] == 1
+        assert snap_all["beans_summary"]["opp_hosted_games"] == 1
+        assert {r["room_tag"] for r in snap_all["by_room"]} == {
+            "classic_entry", "classic_middle", "unknown",
+        }
+
+        snap_mid = store.snapshot(room_filter="classic_middle")
+        assert snap_mid["active_room_filter"] == "classic_middle"
+        assert snap_mid["total"]["games"] == 1
+        assert snap_mid["beans_summary"]["beans_net"] == 31400
+        mid_row = snap_mid["recent_matches"][0]
+        assert mid_row["game_id"] == "g-mid-1"
+        assert mid_row["autoplay_plays"] == 2  # reconciled!
+        assert mid_row["net_bean_delta"] == 31400
+        assert mid_row["first_seat_rel"] == "right"
+        assert mid_row["any_hosted"] is True
+        assert mid_row["my_team_bombs"] == 2
+        assert mid_row["opp_team_bombs"] == 1
+        assert mid_row["episode_id"] == "ep-mid-1"
+        assert mid_row["capture_rel_path"] == "20261206-100000-abc/frames.jsonl"
+
+        snap_unk = store.snapshot(room_filter="unknown")
+        assert snap_unk["total"]["games"] == 1
+        assert snap_unk["recent_matches"][0]["game_id"] == "legacy-unknown"
+
+        csv_path = store.export_csv(
+            tmp_path / "exports" / "mid_only.csv", room_filter="classic_middle"
+        )
+        csv_text = csv_path.read_text(encoding="utf-8-sig")
+        rows = list(csv.DictReader(csv_text.splitlines()))
+        assert len(rows) == 1
+        assert rows[0]["room_tag"] == "classic_middle"
+        assert rows[0]["net_bean_delta"] == "31400"
+        assert rows[0]["finish_ranks"] == "1,3,2,4"
+        assert rows[0]["autoplay_plays"] == "2"
+        assert "opponent_hand" not in csv_text.lower()
+        assert "authorization" not in csv_text.lower()
+    finally:
+        store.close()
+
+
+def test_controller_wires_v3_metadata_room_filter_and_screen_info(tmp_path: Path) -> None:
+    app = _ensure_qapp()
+    vm = GuanceViewModel()
+    store = SqliteWinStatsStore(tmp_path / "data" / "ctrl_v3.db")
+    controller = GuanceController(
+        vm,
+        paths=_controller_paths(tmp_path),
+        win_stats_store=store,
+        session_id="ctrl-v3-sess",
+        screen_info='{"w":1920,"h":1080,"dpi_scale":1.25}',
+        strategy_metadata_provider=lambda: {
+            "double_threshold": 7.3,
+            "vendor_sha": "abc123",
+        },
+    )
+    controller._active_catalog_id = "hco-50"
+    try:
+        screen_row = store._db.conn.execute(
+            "SELECT screen_info FROM sessions WHERE session_id = ?", ("ctrl-v3-sess",)
+        ).fetchone()
+        assert screen_row is not None and "1920" in str(screen_row[0])
+
+        for gid, r_tag, ticket, base, cap, delta in (
+            ("g-e", "classic_entry", 100, 1000, 20000, 2000),
+            ("g-m", "classic_middle", 600, 4000, 70000, -8000),
+        ):
+            controller._handle_update(
+                EngineUpdate(
+                    kind="state",
+                    message="settlement",
+                    data={
+                        "phase": "settled",
+                        "game_id": gid,
+                        "my_seat": 0,
+                        "table": {
+                            "session_id": "ctrl-v3-sess",
+                            "game_id": gid,
+                            "state_version": 15,
+                            "phase": "settled",
+                            "level": 2,
+                            "my_seat": 0,
+                            "seat_confirmed": True,
+                            "first_seat": 0,
+                            "finish_ranks_by_seat": [1, 3, 2, 4] if delta > 0 else [3, 1, 4, 2],
+                            "room_ticket": ticket,
+                            "room_base_score": base,
+                            "room_cap": cap,
+                            "room_tag": r_tag,
+                            "settlement_metrics": {
+                                "base_score": base,
+                                "grade_multiplier": 2,
+                                "seat_double_multipliers": [1, 1, 1, 1],
+                                "seat_bean_deltas": [delta, -delta, delta, -delta],
+                                "seat_settlement_flags": [1, 1, 1, 1],
+                                "table_multiplier": 2.0,
+                                "double_factor": 1.0,
+                                "server_duration_s": 88,
+                            },
+                        },
+                    },
+                )
+            )
+        app.processEvents()
+        assert vm.winStats["total"]["games"] == 2
+        assert vm.winStats["active_room_filter"] == ""
+        strat_row = store._db.conn.execute(
+            "SELECT strategy_snapshot FROM matches WHERE game_id = ?", ("g-m",)
+        ).fetchone()
+        assert strat_row is not None and "double_threshold" in str(strat_row[0])
+
+        vm.request_win_stats_room_filter("classic_middle")
+        app.processEvents()
+        assert vm.winStats["active_room_filter"] == "classic_middle"
+        assert vm.winStats["total"]["games"] == 1
+        assert vm.winStats["beans_summary"]["beans_net"] == -8600
+
+        vm.request_win_stats_room_filter("")
+        app.processEvents()
+        assert vm.winStats["active_room_filter"] == ""
+        assert vm.winStats["total"]["games"] == 2
+    finally:
+        controller.close()
+        store.close()
+
+
+def test_backfill_match_metadata_script_upgrades_reconciles_and_is_idempotent(
+    tmp_path: Path,
+) -> None:
+    import base64
+    import importlib.util
+    import struct
+    from guance.domain.cards import full_deck
+
+    script_path = Path(__file__).resolve().parents[2] / "scripts" / "backfill_match_metadata.py"
+    spec = importlib.util.spec_from_file_location("backfill_match_metadata", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # Minimal protobuf helpers matching live wire format.
+    def _v(val: int) -> bytes:
+        out = bytearray()
+        while val >= 128:
+            out.append((val & 127) | 128)
+            val >>= 7
+        out.append(val)
+        return bytes(out)
+
+    def _f(num: int, wire: int, val: bytes | int) -> bytes:
+        out = bytearray(_v(num * 8 + wire))
+        if wire == 0:
+            out.extend(_v(int(val)))
+        elif wire == 1:
+            assert isinstance(val, bytes) and len(val) == 8
+            out.extend(val)
+        else:
+            assert isinstance(val, bytes)
+            out.extend(_v(len(val)))
+            out.extend(val)
+        return bytes(out)
+
+    def _rec(cmd: int, var: int, body: bytes) -> bytes:
+        env = _f(1, 0, cmd) + _f(3, 2, _f(var, 2, body))
+        sub = bytearray()
+        sub.extend((16 + len(env)).to_bytes(2, "big"))
+        sub.extend((15815).to_bytes(2, "big"))
+        sub.extend((2).to_bytes(2, "big"))
+        sub.extend(b"\x00" * 8)
+        sub.extend((len(env) + 2).to_bytes(4, "big"))
+        sub.extend(env)
+        return bytes(sub)
+
+    def _agg(recs: list[bytes]) -> bytes:
+        body = len(recs).to_bytes(2, "big") + b"".join(recs)
+        agg_body = (len(body) + 2).to_bytes(2, "big") + body
+        raw = bytearray(24 + len(agg_body))
+        raw[8:10] = b"\xff\xfd"
+        raw[24:] = agg_body
+        raw[0:2] = len(raw).to_bytes(2, "big")
+        return bytes(raw)
+
+    # 1. Build synthetic v2 DB with 1 settled game and off-by-1 autoplay_plays.
+    db_path = tmp_path / "data" / "guance.db"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    raw = sqlite3.connect(str(db_path))
+    try:
+        raw.executescript(
+            """
+            CREATE TABLE sessions (
+                session_id TEXT PRIMARY KEY, started_at TEXT NOT NULL,
+                app_version TEXT NOT NULL DEFAULT '', screen_info TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE matches (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL, game_id TEXT NOT NULL,
+                started_at TEXT, ended_at TEXT NOT NULL,
+                model_id TEXT NOT NULL DEFAULT 'unknown', model_version TEXT NOT NULL DEFAULT '',
+                level INTEGER NOT NULL DEFAULT 2, won INTEGER NOT NULL,
+                grade_delta INTEGER NOT NULL, tier TEXT NOT NULL,
+                my_seat INTEGER NOT NULL DEFAULT -1, my_rank INTEGER NOT NULL DEFAULT -1,
+                partner_rank INTEGER NOT NULL DEFAULT -1, play_mode TEXT NOT NULL DEFAULT 'assisted',
+                autoplay_used INTEGER NOT NULL DEFAULT 0, autoplay_plays INTEGER NOT NULL DEFAULT 0,
+                autoplay_passes INTEGER NOT NULL DEFAULT 0, autoplay_no_double INTEGER NOT NULL DEFAULT 0,
+                autoplay_double INTEGER NOT NULL DEFAULT 0, double_mode TEXT NOT NULL DEFAULT '',
+                double_decision TEXT NOT NULL DEFAULT '', double_reason TEXT NOT NULL DEFAULT '',
+                opening_strength REAL, autoplay_pauses INTEGER NOT NULL DEFAULT 0,
+                deferred_turns INTEGER NOT NULL DEFAULT 0, total_actions INTEGER NOT NULL DEFAULT 0,
+                total_tricks INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(session_id, game_id)
+            );
+            CREATE TABLE turn_telemetry (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL, game_id TEXT NOT NULL,
+                state_version INTEGER NOT NULL, recorded_at TEXT NOT NULL,
+                trick INTEGER NOT NULL DEFAULT 0, is_free_lead INTEGER NOT NULL DEFAULT 0,
+                hand_size INTEGER NOT NULL DEFAULT 0, model_id TEXT NOT NULL DEFAULT '',
+                advice_status TEXT NOT NULL, defer_code TEXT NOT NULL DEFAULT '',
+                top1_kind TEXT NOT NULL DEFAULT '', top1_score REAL, elapsed_ms REAL,
+                autoplay_action TEXT NOT NULL DEFAULT '', autoplay_pause_reason TEXT NOT NULL DEFAULT '',
+                UNIQUE(session_id, game_id, state_version)
+            );
+            INSERT INTO matches (
+                session_id, game_id, started_at, ended_at, model_id, level, won, grade_delta,
+                tier, my_seat, my_rank, partner_rank, autoplay_used, autoplay_plays
+            ) VALUES (
+                '20261206-120000-test', 'game-0001', '2026-12-06T04:00:00+00:00',
+                '2026-12-06T04:02:00+00:00', 'hco-50', 5, 1, 3, 'double_win', 0, 1, 2, 1, 1
+            );
+            INSERT INTO turn_telemetry (
+                session_id, game_id, state_version, recorded_at, advice_status, autoplay_action
+            ) VALUES
+                ('20261206-120000-test', 'game-0001', 1, '2026-12-06T04:00:30+00:00', 'ready', 'play'),
+                ('20261206-120000-test', 'game-0001', 2, '2026-12-06T04:01:59+00:00', 'ready', 'play');
+            PRAGMA user_version = 2;
+            """
+        )
+        raw.commit()
+    finally:
+        raw.close()
+
+    # 2. Build matching synthetic capture frames.jsonl + manifest.
+    captures_dir = tmp_path / "debug" / "captures"
+    sess_dir = captures_dir / "20261206-120000-test"
+    sess_dir.mkdir(parents=True, exist_ok=True)
+    deck = list(full_deck())
+    packed_hand = b"".join(_v(c) for c in deck[:27])
+    neg = (1 << 64) - 16000
+    f3000 = _rec(3000, 1, _f(1, 0, 600) + _f(2, 0, 4000) + _f(3, 0, 70000))
+    f3001 = _rec(3001, 2, _f(1, 0, 27) + _f(2, 2, packed_hand) + _f(3, 0, 0) + _f(4, 0, 5))
+    f3004 = _rec(3004, 5, _f(1, 0, 0) + _f(2, 0, 20) + _f(3, 0, 2) + _f(4, 0, 35))
+    f3008 = _rec(
+        3008,
+        9,
+        _f(2, 0, 4000)
+        + _f(3, 2, b"\x01\x03\x02\x04")
+        + _f(8, 0, 4)
+        + _f(10, 2, b"\x02\x01\x01\x01")
+        + _f(11, 2, b"".join(_v(x) for x in (16000, neg, 16000, neg)))
+        + _f(12, 2, b"\x01\x01\x01\x01")
+        + _f(15, 2, _f(8, 0, 120))
+        + _f(17, 2, _f(1, 1, struct.pack("<d", 8.0)) + _f(2, 1, struct.pack("<d", 2.0))),
+    )
+    from datetime import datetime, timezone
+    from guance.infrastructure.protocol.live import GAME_HOST
+
+    ts_start = datetime(2026, 12, 6, 4, 0, 1, tzinfo=timezone.utc).timestamp()
+    ts_end = datetime(2026, 12, 6, 4, 2, 0, tzinfo=timezone.utc).timestamp()
+    frames = [
+        {"host": GAME_HOST, "direction": "server", "received_at": ts_start, "sequence": 1,
+         "payload_b64": base64.b64encode(_agg([f3000, f3001, f3004])).decode("ascii")},
+        {"host": GAME_HOST, "direction": "server", "received_at": ts_end, "sequence": 2,
+         "payload_b64": base64.b64encode(_agg([f3008])).decode("ascii")},
+    ]
+    (sess_dir / "frames.jsonl").write_text(
+        "\n".join(json.dumps(f) for f in frames) + "\n", encoding="utf-8"
+    )
+    manifests_dir = tmp_path / "training_data" / "manifests"
+    manifests_dir.mkdir(parents=True, exist_ok=True)
+    (manifests_dir / "ep_20261206.json").write_text(
+        json.dumps({
+            "episodes": [{
+                "session_id": "20261206-120000-test",
+                "game_id": "game-0001",
+                "episode_id": "ep-test-0001",
+            }]
+        }),
+        encoding="utf-8",
+    )
+
+    # Dry run must leave DB at v2.
+    dry = mod.backfill_database(
+        db_path=db_path, captures_dir=captures_dir, manifests_dir=manifests_dir,
+        dry_run=True, create_backup=False,
+    )
+    assert dry["schema_version"] == 2
+    assert dry["matched_captures"] == 1
+    assert dry["updated_rows"] == 1
+    assert dry["autoplay_plays_reconciled"] == 1
+
+    # Live run upgrades to v3, creates backup, backfills room/beans/episode/autoplay_plays.
+    live = mod.backfill_database(
+        db_path=db_path, captures_dir=captures_dir, manifests_dir=manifests_dir,
+        dry_run=False, create_backup=True,
+    )
+    assert live["schema_version"] == 3
+    assert live["integrity_check"] == "ok"
+    assert live["backup_path"] and Path(live["backup_path"]).is_file()
+    assert live["updated_rows"] == 1
+    assert live["episode_ids_backfilled"] == 1
+    assert live["autoplay_plays_reconciled"] == 1
+
+    store = SqliteWinStatsStore(db_path)
+    try:
+        snap = store.snapshot(room_filter="classic_middle")
+        assert snap["total"]["games"] == 1
+        assert snap["beans_summary"]["beans_net"] == 15400
+        row = snap["recent_matches"][0]
+        assert row["episode_id"] == "ep-test-0001"
+        assert row["autoplay_plays"] == 2
+    finally:
+        store.close()
+
+    # Second run must be strictly idempotent (zero rows changed).
+    second = mod.backfill_database(
+        db_path=db_path, captures_dir=captures_dir, manifests_dir=manifests_dir,
+        dry_run=False, create_backup=False,
+    )
+    assert second["updated_rows"] == 0
+    assert second["episode_ids_backfilled"] == 0
+    assert second["autoplay_plays_reconciled"] == 0

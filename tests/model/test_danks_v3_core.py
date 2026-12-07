@@ -8,15 +8,17 @@ row-normalization semantics are self-contained.
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 import math
 import os
 from pathlib import Path
 
 import pytest
-import torch
 
-from guance.infrastructure.model.danks_v3.loader import DanksV3LoaderError, load_selector
+from guance.infrastructure.model.danks_v3.loader import (
+    DanksV3LoaderError, load_onnx_selector, load_selector,
+)
 from guance.infrastructure.model.danks_v3.core import (
     DanksV3CoreError, RecommendationEngine, engine_label, normalize_engine_rows,
     three_field_key, to_danks_label,
@@ -33,13 +35,32 @@ BASELINE_NEWRET_V3 = ROOT / "tests/fixtures/danks_v3" / \
     "baseline_opening_newret_v3.json"
 CHECKPOINT_PATH = Path(os.environ.get(
     "GUANCE_DANKS_CHECKPOINT", r"E:\Downloads\top10_selector_v3_online.pt"))
+ONNX_FALLBACK_BUNDLES = (
+    ROOT / "local_data/models/catalog/danks-v3-newretv3-hco-u000020-onnx",
+    ROOT / "local_data/models/catalog/danks-v3-top10-v1-onnx",
+)
+
+
+def _torch_available() -> bool:
+    try:
+        return importlib.util.find_spec("torch") is not None
+    except (ImportError, ValueError):
+        return False
+
+
 _real_checkpoint = pytest.mark.skipif(
-    not CHECKPOINT_PATH.is_file() or not BASELINE.is_file() or not BASELINE_NEWRET_V3.is_file(),
-    reason="frozen checkpoint or baseline not on this host")
+    not _torch_available() or not CHECKPOINT_PATH.is_file()
+    or not BASELINE.is_file() or not BASELINE_NEWRET_V3.is_file(),
+    reason="torch runtime, frozen checkpoint, or baseline not available on this host")
 
 
 @pytest.fixture(scope="module")
 def _pinned_threads():
+    if not _torch_available():
+        yield
+        return
+    import torch
+
     previous = torch.get_num_threads()
     torch.set_num_threads(1)
     yield
@@ -48,14 +69,25 @@ def _pinned_threads():
 
 @pytest.fixture(scope="module")
 def engine(_pinned_threads, tmp_path_factory):
-    if CHECKPOINT_PATH.is_file():
-        loaded = load_selector(CHECKPOINT_PATH)
-    else:
-        from test_danks_v3_loader import _base_payload, _save_checkpoint
+    if _torch_available():
+        if CHECKPOINT_PATH.is_file():
+            loaded = load_selector(CHECKPOINT_PATH)
+        else:
+            from test_danks_v3_loader import _base_payload, _save_checkpoint
 
-        checkpoint, digest = _save_checkpoint(_base_payload(), tmp_path_factory.mktemp("selector"))
-        loaded = load_selector(checkpoint, expected_sha256=digest)
-    return RecommendationEngine(loaded)
+            checkpoint, digest = _save_checkpoint(_base_payload(), tmp_path_factory.mktemp("selector"))
+            loaded = load_selector(checkpoint, expected_sha256=digest)
+        return RecommendationEngine(loaded)
+    for bundle_dir in ONNX_FALLBACK_BUNDLES:
+        manifest_path = bundle_dir / "manifest.json"
+        if manifest_path.is_file():
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            loaded = load_onnx_selector(
+                bundle_dir / manifest["artifact"],
+                expected_sha256=manifest["artifact_sha256"],
+            )
+            return RecommendationEngine(loaded)
+    pytest.skip("neither torch nor an exported .onnx DanKS V3 bundle is available")
 
 
 def test_normalize_engine_rows_preserves_index_and_card_order():

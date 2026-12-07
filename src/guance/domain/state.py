@@ -19,6 +19,7 @@ from guance.public_state_contract import (
 )
 from guance.domain.card_counter import count_visible_cards
 from guance.domain.cards import card_parts, validate_deck
+from guance.domain.win_stats import classify_room_tag
 from guance.domain.events import (
     UNCONFIRMED_SEAT, ActionEvent, DealEvent, InformationalEvent,
     OwnSeatCandidateEvent, SettlementEvent, SeatRelation, SourceMeta, StartEvent,
@@ -120,6 +121,13 @@ class GameState:
         self._reported_seat_snapshot: tuple[int, ...] | None = None
         self._reported_values: tuple[float, ...] | None = None
         self._reported_flag: int | None = None
+        # Pure numeric room/telemetry metadata; never model inputs or opponent hands.
+        self._room_ticket: int | None = None
+        self._room_base_score: int | None = None
+        self._room_cap: int | None = None
+        self._hosted_actions_by_seat: list[int] = [0, 0, 0, 0]
+        self._bombs_by_seat: list[int] = [0, 0, 0, 0]
+        self._settlement_metrics: dict[str, object] | None = None
         # V2 is a facts projection of this aggregate, not a second rule engine.
         self.public_state_revision = 0
         self.leader_seat: int | None = None
@@ -149,7 +157,26 @@ class GameState:
         other._v2_evidence = self._v2_evidence.copy()
         other._v2_history = self._v2_history.copy()
         other._exchange_card_locations = self._exchange_card_locations.copy()
+        other._hosted_actions_by_seat = self._hosted_actions_by_seat.copy()
+        other._bombs_by_seat = self._bombs_by_seat.copy()
+        other._settlement_metrics = (
+            dict(self._settlement_metrics) if self._settlement_metrics is not None else None
+        )
         return other
+
+    def set_room_terms(
+        self,
+        ticket: int | None,
+        base_score: int | None,
+        cap: int | None,
+    ) -> None:
+        """Attach pure numeric room fee terms observed from cmd 3000/3010."""
+        if type(ticket) is int and ticket >= 0:
+            self._room_ticket = ticket
+        if type(base_score) is int and base_score > 0:
+            self._room_base_score = base_score
+        if type(cap) is int and cap > 0:
+            self._room_cap = cap
 
     def _touch_v2(self, evidence: EvidenceRef, *fields: str) -> None:
         self.public_state_revision += 1
@@ -399,6 +426,8 @@ class GameState:
             if self.remaining[event.player] != 0:
                 require(event.finish_rank is None, "finish rank on non-finishing action")
             require(event.combo_type is not None and event.combo_type > 0, "missing combo type")
+            if event.combo_type in {8, 9, 10, 11}:
+                self._bombs_by_seat[event.player] += 1
             self._played_public.update(event.cards)
             self._played_by_seat[event.player].extend(event.cards)
             if self.remaining[event.player] == 0:
@@ -414,6 +443,8 @@ class GameState:
             require(not event.cards, "pass contains cards")
         else:
             raise StateError("unsupported action kind")
+        if event.is_hosted:
+            self._hosted_actions_by_seat[event.player] += 1
         if event.own_hand_snapshot is not None:
             checked_cards(event.own_hand_snapshot)
             if (
@@ -536,6 +567,26 @@ class GameState:
         require(self.phase == "ended", "settlement before observed game end")
         self._finish_rank_by_seat = list(event.ranks_by_seat)
         # Do NOT retain event.remaining_hands or append them to history/observations.
+        if self._room_base_score is None and type(event.base_score) is int and event.base_score > 0:
+            self._room_base_score = event.base_score
+        metrics: dict[str, object] = {}
+        if event.base_score is not None:
+            metrics["base_score"] = int(event.base_score)
+        if event.grade_multiplier is not None:
+            metrics["grade_multiplier"] = int(event.grade_multiplier)
+        if event.seat_double_multipliers is not None:
+            metrics["seat_double_multipliers"] = list(event.seat_double_multipliers)
+        if event.seat_bean_deltas is not None:
+            metrics["seat_bean_deltas"] = list(event.seat_bean_deltas)
+        if event.seat_settlement_flags is not None:
+            metrics["seat_settlement_flags"] = list(event.seat_settlement_flags)
+        if event.table_multiplier is not None:
+            metrics["table_multiplier"] = float(event.table_multiplier)
+        if event.double_factor is not None:
+            metrics["double_factor"] = float(event.double_factor)
+        if event.server_duration_s is not None:
+            metrics["server_duration_s"] = int(event.server_duration_s)
+        self._settlement_metrics = metrics or None
         self.phase = "settled"
         self.state_version += 1
         self._play_phase_v2(evidence)
@@ -880,6 +931,17 @@ class GameState:
             "card_counter": counter,
             "counter_unseen_total": sum(row["remaining"] for row in counter),
             "counter_public_remaining_total": sum(row["remaining"] for row in counter),
+            "room_tag": classify_room_tag(
+                self._room_ticket, self._room_base_score, self._room_cap
+            ),
+            "room_ticket": self._room_ticket,
+            "room_base_score": self._room_base_score,
+            "room_cap": self._room_cap,
+            "hosted_actions_by_seat": list(self._hosted_actions_by_seat),
+            "bombs_by_seat": list(self._bombs_by_seat),
+            "settlement_metrics": (
+                dict(self._settlement_metrics) if self._settlement_metrics is not None else None
+            ),
             "multiplier_evidence": {
                 "reported_seat_snapshot": (
                     list(self._reported_seat_snapshot)

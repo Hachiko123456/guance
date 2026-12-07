@@ -179,3 +179,49 @@ def test_controller_records_game_outcome_once_and_wires_reset_signals(tmp_path: 
         assert vm.winStats["total"]["games"] == 0
     finally:
         controller.close()
+
+
+def test_room_classification_and_bean_formatting_helpers() -> None:
+    from guance.domain.win_stats import (
+        classify_room_tag,
+        format_beans_compact,
+        format_beans_delta,
+        normalize_room_filter,
+        relative_seat_label,
+        room_display_label,
+        room_short_label,
+    )
+
+    assert classify_room_tag(100, 1000, 20000) == "classic_entry"
+    assert classify_room_tag(600, 4000, 70000) == "classic_middle"
+    assert classify_room_tag(None, 1000, None) == "classic_entry"
+    assert classify_room_tag(None, 4000, None) == "classic_middle"
+    assert classify_room_tag(1500, 12000, 200000) == "classic_base_12000"
+    assert classify_room_tag(None, None, None) == ""
+
+    assert normalize_room_filter("") == ""
+    assert normalize_room_filter("all") == ""
+    assert normalize_room_filter("classic_entry") == "classic_entry"
+    assert normalize_room_filter("CLASSIC_MIDDLE") == "classic_middle"
+    assert normalize_room_filter("unknown") == "unknown"
+
+    assert room_display_label("classic_entry") == "经典初级场"
+    assert room_display_label("classic_middle") == "经典中级场"
+    assert room_display_label("") == "未分类"
+    assert room_short_label("classic_entry") == "初级"
+    assert room_short_label("classic_middle") == "中级"
+    assert room_short_label("unknown") == "未知"
+
+    # Counterclockwise turn order: my_seat -> right (+3 mod 4, i.e. (my-target)%4==1) -> partner -> left.
+    assert relative_seat_label(0, 0) == "self"
+    assert relative_seat_label(0, 3) == "right"
+    assert relative_seat_label(0, 2) == "partner"
+    assert relative_seat_label(0, 1) == "left"
+    assert relative_seat_label(-1, 0) == ""
+
+    assert format_beans_delta(None) == "—"
+    assert format_beans_delta(2900) == "+2,900"
+    assert format_beans_delta(-16600) == "-16,600"
+    assert format_beans_compact(None) == ""
+    assert format_beans_compact(2900) == "+2.9k"
+    assert format_beans_compact(-181815) == "-18.18w"
