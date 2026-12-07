@@ -27,6 +27,8 @@ env/
 /release/
 /release_local/
 /runtime/local/
+/runtime/capture/
+/runtime/.capture-runtime.json
 /runtime/mitmproxy/
 /runtime/.mitmproxy-runtime.json
 *.exe

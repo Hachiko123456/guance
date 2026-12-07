@@ -180,16 +180,18 @@ $env:QT_QPA_PLATFORM = 'offscreen'
 ```powershell
 & $PY -B scripts/build_release.py `
   --profile danks-onnx `
+  --capture-backend go `
   --catalog-bundle local_data/models/catalog/danks-v3-newretv3-hco-u000020-onnx `
   --exclude-legacy-model `
   --danks-rules-source build/acceptance/windows-live-exe-20261122/rules-source `
-  --danks-native-dir runtime/local/danks_native
+  --danks-native-dir runtime/local/danks_native `
+  --dist-archive 7z
 ```
-*(如需预装 `danks-v3-newretv3-hco-u000050-onnx` 或后续新导出 `.onnx` 包，替换 `--catalog-bundle` 路径即可。)*
+*(如需预装 `danks-v3-newretv3-hco-u000050-onnx` 或后续新导出 `.onnx` 包，替换 `--catalog-bundle` 路径即可；如需应急回退旧 mitmproxy，可传 `--capture-backend mitmproxy`。)*
 
 **构建后强核验指标**：
-- `release/Guance` 体积在预期基线内（当前基线 **`~335 MB`** / Deflate-6 ZIP **`~138 MB`**；显著膨胀 `> +15 MB` 须追查原因）
-- `release/Guance` 内 `0` 个 `torch` 命名文件、`0` 个 `*cuda*`/`*directml*`/`*tensorrt*` 文件、`0` 个 `.pt` 文件、`0` 处 `mitmproxy` 之外的重复受控 CRT DLL
+- `release/Guance` 体积在预期基线内（当前基线 **`~276 MB`** / LZMA2 固实 `.7z` **`~78 MB`**；显著膨胀 `> +15 MB` 须追查原因）
+- `release/Guance` 内 `0` 个 `torch` 命名文件、`0` 个 `*cuda*`/`*directml*`/`*tensorrt*` 文件、`0` 个 `.pt` 文件、`0` 个 `python314.dll`、`0` 个 `QtWidgets.pyd`/`Qt6Widgets.dll`、`0` 处重复受控 CRT DLL（含抓包组件全包在内）
 - `_internal/danks_runtime/site-packages/onnxruntime/capi/` 下 3 枚原生二进制（`onnxruntime.dll`、`onnxruntime_pybind11_state.pyd`、`onnxruntime_providers_shared.dll`）SHA-256 与源 wheel 字节级一致
 - `validate_hand_review_package(REPO, INTERNAL, enabled=True)` 通过
 
@@ -202,7 +204,7 @@ $env:QT_QPA_PLATFORM = 'offscreen'
 1. **`Guance.exe --version`**：退出码 `0`，输出 `0.1.0`。
 2. **`Guance.exe --frozen-smoke --smoke-theme dark --smoke-state demo --smoke-report <tmp.json>`**：退出码 `0`，`status == "passed"`，`main_window_created == True`，`qml_errors` 为空，且 **`module_guards` 全部为 `False`**（含 `torch_loaded`、`onnxruntime_loaded`、`external_guandan_loaded`、`native_guandan_loaded`、`marvel_runtime_loaded`）。
 3. **`Guance.exe --exit-after 1.5`**：退出码 `0`，`stderr` 无 `TypeError` / `QObject::disconnect`，临时 `GUANCE_DATA_DIR/models/catalog/` 仅自动 seed 出打包的 `.onnx` 目录。
-4. **`_internal/runtime/mitmproxy/mitmdump.exe --version`**：退出码 `0`，输出 `Mitmproxy: ...`。
+4. **`_internal/runtime/capture/guance-capture.exe --version`**：退出码 `0`，输出 `guance-capture 0.1.0 (go-mitmproxy v1.9.5)`（并能在隔离 `confdir` 正常生成 `mitmproxy-ca-cert.cer`）。
 5. **`Guance.exe --model-worker --model-bundle <packaged-onnx> --threads 2`（强制 `GUANCE_DANKS_NATIVE=1`）**：
    - `loaded` 事件含 `runtime == "onnx"`、`device_evidence == "danks.v3.cpu.native"`、冷启动 `< 1.0 s`、`stderr == ""`；
    - 发送真实 Lead（`danks-p1-open-00`）与 Follow（`danks-p1-follow-00`，携带 `DeclaredFacts`）推理请求，结果全部通过 `validate_advice_for_view`，并与宿主机 PyTorch 同权重模型对拍：**Top-1 100% 一致**，分数差 `< 1e-4`。
@@ -212,7 +214,7 @@ $env:QT_QPA_PLATFORM = 'offscreen'
 
 ### L7：Phase 8 闭环审计与终态台账（`release` P0 阻断）
 
-1. 将 `release/Guance` 复制到临时目录并移除临时副本中的 `_internal/runtime/mitmproxy`（构造无抓包评估副本，不改动原 `release/Guance`），执行：
+1. 将 `release/Guance` 复制到临时目录并移除临时副本中的 `_internal/runtime/capture`（或 `_internal/runtime/mitmproxy`）（构造无抓包评估副本，不改动原 `release/Guance`），执行：
    ```powershell
    & $PY -B scripts/run_phase8_package_acceptance.py `
      --profile danks-onnx `

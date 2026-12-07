@@ -631,8 +631,7 @@ def run(manifest: Path, report: Path) -> int:
             return 2
         positions, images, steps = _load(manifest, record)
         from PySide6.QtCore import QThread
-        from PySide6.QtGui import QFontDatabase
-        from PySide6.QtWidgets import QApplication
+        from PySide6.QtGui import QFontDatabase, QGuiApplication
 
         report.parent.mkdir(parents=True, exist_ok=True)
         artifacts = Path(tempfile.mkdtemp(prefix="hand-replay-", dir=report.parent))
@@ -642,10 +641,10 @@ def run(manifest: Path, report: Path) -> int:
             data = stack.enter_context(tempfile.TemporaryDirectory(prefix="guance-hand-user-"))
             stack.enter_context(_environment(GUANCE_DATA_DIR=data, QT_QPA_PLATFORM="offscreen",
                                              QT_QUICK_BACKEND="software", QML_DISABLE_DISK_CACHE="1"))
-            require(threading.current_thread() is threading.main_thread(), "QApplication owner thread required")
-            app = QApplication.instance() or QApplication([])
-            require(isinstance(app, QApplication) and QThread.currentThread() == app.thread(),
-                    "QApplication owner thread required")
+            require(threading.current_thread() is threading.main_thread(), "QGuiApplication owner thread required")
+            app = QGuiApplication.instance() or QGuiApplication([])
+            require(isinstance(app, QGuiApplication) and QThread.currentThread() == app.thread(),
+                    "QGuiApplication owner thread required")
             if sys.platform == "win32":
                 # The offscreen font database may lack Chinese text or playing-card suits.
                 fonts = Path(os.environ["WINDIR"]) / "Fonts"

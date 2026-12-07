@@ -590,9 +590,7 @@ class RuntimeService:
             self._emit_status({"state": "closed"})
 
     def _build_config(self) -> CaptureConfig:
-        helper_path = self.options.helper_path or (
-            self.paths.runtime_dir / "mitmproxy" / "mitmdump.exe"
-        )
+        helper_path = self._helper_path()
         return CaptureConfig(
             helper_path=helper_path,
             addon_path=self.options.addon_path or self._default_addon_path(),
@@ -658,7 +656,11 @@ class RuntimeService:
         return Path(__file__).resolve().parents[2] / "infrastructure" / "capture" / "addon.py"
 
     def _helper_path(self) -> Path:
-        return self.options.helper_path or (self.paths.runtime_dir / "mitmproxy" / "mitmdump.exe")
+        if self.options.helper_path is not None:
+            return self.options.helper_path
+        from guance.ports.capture import resolve_bundled_capture_helper
+
+        return resolve_bundled_capture_helper(self.paths.runtime_dir)[0]
 
     def _inspect_certificate(self) -> dict[str, Any]:
         try:

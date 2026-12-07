@@ -24,7 +24,7 @@ from PyInstaller.building.datastruct import TOC
 ROOT = Path(SPECPATH).resolve()
 sys.path.insert(0, str(ROOT))
 from scripts.build_release import (
-    BUILD_PROFILE_ENV, CATALOG_BUNDLES_ENV, DANKS_VENDOR_MANIFEST, EXCLUDE_LEGACY_MODEL_ENV,
+    BUILD_PROFILE_ENV, CAPTURE_BACKEND_ENV, CATALOG_BUNDLES_ENV, DANKS_VENDOR_MANIFEST, EXCLUDE_LEGACY_MODEL_ENV,
     HAND_REVIEW_GLYPHS, HAND_REVIEW_PLUGIN, HAND_REVIEW_PROFILES, HAND_REVIEW_QT_DLLS,
     PLAY_BUTTON_TEMPLATES, REMATCH_TEMPLATES,
     PROFILE_DANKS_CPU, PROFILE_DANKS_ONNX, PROFILE_DEFAULT,
@@ -70,12 +70,14 @@ def _is_qml_entry(entry: tuple[str, str, str]) -> bool:
 
 APP_ICON = ROOT / "app.ico"
 APP_QML = ROOT / "src" / "guance" / "presentation" / "qml"
+CAPTURE_RUNTIME = ROOT / "runtime" / "capture"
 MITMPROXY_RUNTIME = ROOT / "runtime" / "mitmproxy"
 MODEL = ROOT / "data" / "profiles" / "tencent_daguandan" / "models" / "best.npz"
 MODEL_BUNDLE_ROOT = ROOT / "data" / "models"
 VENDOR_MANIFEST = ROOT / "src" / DANKS_VENDOR_MANIFEST
 RUNTIME_HOOK = ROOT / "scripts" / "qt_runtime_hook.py"
 EXCLUDE_CAPTURE_RUNTIME = os.environ.get("GUANCE_EXPERIMENTAL_PACKAGE_NO_CAPTURE_RUNTIME") == "1"
+CAPTURE_BACKEND = os.environ.get(CAPTURE_BACKEND_ENV, "auto").strip().lower() or "auto"
 EXCLUDE_LEGACY_MODEL = os.environ.get(EXCLUDE_LEGACY_MODEL_ENV) == "1"
 SELECTED_CATALOG_BUNDLES = tuple(
     Path(item).resolve()
@@ -84,21 +86,34 @@ SELECTED_CATALOG_BUNDLES = tuple(
 )
 
 required_inputs = [APP_ICON, APP_QML, RUNTIME_HOOK]
-if not EXCLUDE_CAPTURE_RUNTIME:
-    required_inputs.append(MITMPROXY_RUNTIME)
 for required in required_inputs:
     if not required.exists():
         raise SystemExit(f"required packaging input is missing: {required}")
 
+USE_GO_CAPTURE = False
 if not EXCLUDE_CAPTURE_RUNTIME:
-    if not (MITMPROXY_RUNTIME / "mitmdump.exe").is_file():
-        raise SystemExit(f"mitmdump.exe is missing from the prepared runtime: {MITMPROXY_RUNTIME}")
-    if not (MITMPROXY_RUNTIME / "_internal").is_dir():
-        raise SystemExit(
-            f"mitmproxy _internal directory is missing: {MITMPROXY_RUNTIME / '_internal'}"
-        )
-    if not (MITMPROXY_RUNTIME / "addon.py").is_file():
-        raise SystemExit(f"mitmproxy addon is missing: {MITMPROXY_RUNTIME / 'addon.py'}")
+    if CAPTURE_BACKEND == "go":
+        USE_GO_CAPTURE = True
+    elif CAPTURE_BACKEND == "mitmproxy":
+        USE_GO_CAPTURE = False
+    elif CAPTURE_BACKEND == "auto":
+        USE_GO_CAPTURE = (CAPTURE_RUNTIME / "guance-capture.exe").is_file()
+    else:
+        raise SystemExit(f"unsupported capture backend: {CAPTURE_BACKEND}")
+    if USE_GO_CAPTURE:
+        if not (CAPTURE_RUNTIME / "guance-capture.exe").is_file():
+            raise SystemExit(f"guance-capture.exe is missing from the prepared runtime: {CAPTURE_RUNTIME}")
+    else:
+        if not MITMPROXY_RUNTIME.exists():
+            raise SystemExit(f"required packaging input is missing: {MITMPROXY_RUNTIME}")
+        if not (MITMPROXY_RUNTIME / "mitmdump.exe").is_file():
+            raise SystemExit(f"mitmdump.exe is missing from the prepared runtime: {MITMPROXY_RUNTIME}")
+        if not (MITMPROXY_RUNTIME / "_internal").is_dir():
+            raise SystemExit(
+                f"mitmproxy _internal directory is missing: {MITMPROXY_RUNTIME / '_internal'}"
+            )
+        if not (MITMPROXY_RUNTIME / "addon.py").is_file():
+            raise SystemExit(f"mitmproxy addon is missing: {MITMPROXY_RUNTIME / 'addon.py'}")
 
 
 # These are imported by the application or are needed by its QML plugin graph.
@@ -112,7 +127,6 @@ TARGET_HIDDEN_IMPORTS = [
     "PySide6.QtQml",
     "PySide6.QtQuick",
     "PySide6.QtQuickControls2",
-    "PySide6.QtWidgets",
     # The optional marvel-gpu profile vendors Torch at build time and imports it
     # lazily at runtime, so PyInstaller's static analysis cannot see Torch's
     # standard-library imports.  These pure-Python modules are imported by
@@ -181,7 +195,7 @@ else:
 
 # QML imports used by the application:
 #   QtQuick, QtQuick.Controls, QtQuick.Controls.Basic,
-#   QtQuick.Layouts, QtQuick.Templates, QtQuick.Window, and Qt.labs.platform.
+#   QtQuick.Dialogs, QtQuick.Layouts, QtQuick.Templates, and QtQuick.Window.
 # Keep the base Controls/impl/Templates plugins because Basic controls depend
 # on them. Other built-in styles and the large FluentWinUI3 tree are not used.
 TARGET_QML_PATHS = [
@@ -189,10 +203,10 @@ TARGET_QML_PATHS = [
     ("QtQuick/Controls", False),
     ("QtQuick/Controls/Basic", True),
     ("QtQuick/Controls/impl", True),
+    ("QtQuick/Dialogs", True),
     ("QtQuick/Templates", False),
     ("QtQuick/Layouts", False),
     ("QtQuick/Window", False),
-    ("Qt/labs/platform", True),
 ]
 
 target_qml_datas: list[tuple[str, str]] = []
@@ -210,12 +224,14 @@ for relative, recursive in TARGET_QML_PATHS:
 # QML plugin DLLs are data from Qt's point of view, but they must remain next
 # to their qmldir files so the QML engine can discover them.
 TARGET_QT_DLLS = [
-    "Qt6LabsPlatform.dll",
     "Qt6OpenGL.dll",
     "Qt6QuickControls2.dll",
     "Qt6QuickControls2Basic.dll",
     "Qt6QuickControls2BasicStyleImpl.dll",
     "Qt6QuickControls2Impl.dll",
+    "Qt6QuickDialogs2.dll",
+    "Qt6QuickDialogs2QuickImpl.dll",
+    "Qt6QuickDialogs2Utils.dll",
     "Qt6QmlWorkerScript.dll",
     "Qt6QuickLayouts.dll",
     "Qt6QuickTemplates2.dll",
@@ -440,6 +456,15 @@ a = Analysis(
         "pandas",
         "IPython",
         "mitmproxy",
+        "py7zr",
+        "pybcj",
+        "pyppmd",
+        "inflate64",
+        "multivolumefile",
+        "texttable",
+        "brotli",
+        "backports.zstd",
+        "Cryptodome",
         "tkinter",
         "_tkinter",
         "tcl",
@@ -474,6 +499,7 @@ a = Analysis(
         *hand_review_excludes,
         "PySide6.QtMultimediaWidgets",
         "PySide6.QtOpenGLWidgets",
+        "PySide6.QtWidgets",
         "PySide6.QtPdf",
         "PySide6.QtPdfWidgets",
         "PySide6.QtPositioning",
@@ -522,14 +548,18 @@ a.binaries = TOC(
 for source in CONTROLLED_CRT_SOURCES:
     a.binaries.append((source.name, str(source), "BINARY"))
 
-# mitmdump is a separate frozen executable. Add it after Analysis to preserve
-# its own DLLs and keep its Python runtime out of the main EXE's DLL search path.
+# The capture helper is a separate executable. Add it after Analysis to keep it
+# verbatim and out of the main EXE's DLL search path.
 if not EXCLUDE_CAPTURE_RUNTIME:
-    capture_destination = Path("runtime") / "mitmproxy"
-    a.datas.extend(
-        (str(capture_destination / path.relative_to(MITMPROXY_RUNTIME)), str(path), "DATA")
-        for path in sorted(MITMPROXY_RUNTIME.rglob("*")) if path.is_file()
-    )
+    if USE_GO_CAPTURE:
+        go_helper = CAPTURE_RUNTIME / "guance-capture.exe"
+        a.datas.append((str(Path("runtime") / "capture" / "guance-capture.exe"), str(go_helper), "DATA"))
+    else:
+        capture_destination = Path("runtime") / "mitmproxy"
+        a.datas.extend(
+            (str(capture_destination / path.relative_to(MITMPROXY_RUNTIME)), str(path), "DATA")
+            for path in sorted(MITMPROXY_RUNTIME.rglob("*")) if path.is_file()
+        )
 
 pyz = PYZ(a.pure)
 

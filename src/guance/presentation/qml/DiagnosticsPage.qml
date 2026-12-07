@@ -1,7 +1,7 @@
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls.Basic
-import Qt.labs.platform as Platform
+import QtQuick.Dialogs as Dialogs
 
 ScrollView {
     id: page
@@ -35,13 +35,17 @@ ScrollView {
         function onHandCaseSelectionChanged() { Qt.callLater(page.syncPicker) }
     }
 
-    Platform.FileDialog {
+    Dialogs.FileDialog {
         id: importCaseDialog
         objectName: "importHandCaseDialog"
         title: "导入手牌核对案例"
-        fileMode: Platform.FileDialog.OpenFile
+        fileMode: Dialogs.FileDialog.OpenFile
         nameFilters: ["手牌核对案例 (*.zip)"]
-        onAccepted: viewModel.request_import_hand_case(file.toString())
+        property url file
+        onAccepted: {
+            const chosen = selectedFile.toString() ? selectedFile : file
+            viewModel.request_import_hand_case(chosen.toString())
+        }
     }
 
     Timer {

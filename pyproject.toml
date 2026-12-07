@@ -28,6 +28,9 @@ onnx-export = [
   "onnx==1.23.2",
   "onnxscript==0.7.2",
 ]
+packaging = [
+  "py7zr>=1.0",
+]
 
 [project.gui-scripts]
 guance-hand-review = "guance.hand_preview:main"

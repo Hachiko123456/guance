@@ -6,6 +6,7 @@ import io
 import json
 import socket
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import replace
@@ -770,3 +771,97 @@ def test_second_runtime_cannot_take_over_first_runtime_lease(tmp_path: Path) -> 
     assert blocked["ok"] is False
     assert blocked["error_code"] == "RUNTIME_ALREADY_ACTIVE"
     assert first.stop()["ok"] is True
+
+
+def test_resolve_bundled_capture_helper_prefers_go_and_supports_mitmproxy_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from guance.infrastructure.capture.command import (
+        CAPTURE_BACKEND_ENV,
+        is_go_capture_helper,
+        resolve_bundled_capture_helper,
+    )
+
+    runtime_dir = tmp_path / "runtime"
+    monkeypatch.delenv(CAPTURE_BACKEND_ENV, raising=False)
+
+    # Neither bundled helper exists -> missing mitmdump path (preserves frozen no-capture contract)
+    helper, addon = resolve_bundled_capture_helper(runtime_dir)
+    assert helper == runtime_dir / "mitmproxy" / "mitmdump.exe"
+    assert not helper.is_file()
+    assert not is_go_capture_helper(helper)
+
+    # Create both Go and mitmproxy helpers
+    go_helper = runtime_dir / "capture" / "guance-capture.exe"
+    mitm_helper = runtime_dir / "mitmproxy" / "mitmdump.exe"
+    go_helper.parent.mkdir(parents=True)
+    mitm_helper.parent.mkdir(parents=True)
+    go_helper.write_bytes(b"go")
+    mitm_helper.write_bytes(b"mitm")
+
+    # Default prefers Go single-binary helper
+    helper, _ = resolve_bundled_capture_helper(runtime_dir)
+    assert helper == go_helper
+    assert is_go_capture_helper(helper)
+
+    # Command for Go helper omits -s addon flag while preserving all CLI flags
+    go_cmd = build_mitm_command(
+        CaptureConfig(
+            helper_path=go_helper,
+            addon_path=tmp_path / "nonexistent-addon.py",
+            confdir=tmp_path / "conf",
+            listen_port=18181,
+            mode=CaptureMode.DIRECT,
+            allowed_hosts=("hlxyxws.huanle.qq.com",),
+        )
+    )
+    assert go_cmd[0] == str(go_helper)
+    assert "-s" not in go_cmd
+    assert "--allow-hosts" in go_cmd
+    assert "--quiet" in go_cmd
+
+    # Explicit emergency rollback selects legacy mitmdump
+    monkeypatch.setenv(CAPTURE_BACKEND_ENV, "mitmproxy")
+    helper, addon = resolve_bundled_capture_helper(runtime_dir)
+    assert helper == mitm_helper
+    assert addon == runtime_dir / "mitmproxy" / "addon.py"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows guance-capture.exe integration")
+def test_subprocess_supervisor_runs_real_guance_capture_and_generates_ca(tmp_path: Path) -> None:
+    import socket
+    from guance.infrastructure.windows.certificate import WindowsCertificateManager
+
+    repo_root = Path(__file__).resolve().parents[2]
+    go_helper = repo_root / "runtime" / "capture" / "guance-capture.exe"
+    if not go_helper.is_file():
+        pytest.skip("runtime/capture/guance-capture.exe not built")
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+
+    confdir = tmp_path / "conf"
+    statuses: list[dict] = []
+    supervisor = SubprocessCaptureSupervisor()
+    config = CaptureConfig(
+        helper_path=go_helper,
+        addon_path=tmp_path / "missing-addon.py",
+        confdir=confdir,
+        listen_host="127.0.0.1",
+        listen_port=port,
+        mode=CaptureMode.DIRECT,
+        allowed_hosts=("hlxyxws.huanle.qq.com",),
+    )
+    try:
+        supervisor.start(config, on_frame=lambda _f: None, on_status=statuses.append)
+        assert supervisor.wait_ready(5.0) is True
+        assert (confdir / "mitmproxy-ca.pem").is_file()
+        assert (confdir / "mitmproxy-ca-cert.pem").is_file()
+        assert (confdir / "mitmproxy-ca-cert.cer").is_file()
+        cert_status = WindowsCertificateManager(confdir, trust_checker=lambda _p: False).inspect()
+        assert cert_status.state == "untrusted"
+        assert len(cert_status.fingerprint) == 64
+    finally:
+        supervisor.stop(3.0)
+    assert supervisor.running is False

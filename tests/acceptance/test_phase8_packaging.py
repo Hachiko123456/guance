@@ -85,3 +85,27 @@ def test_spec_guards_all_preflight_capture_runtime_checks() -> None:
     assert "MITMPROXY_RUNTIME / 'mitmdump.exe'" in guard or 'MITMPROXY_RUNTIME / "mitmdump.exe"' in guard
     assert "MITMPROXY_RUNTIME / '_internal'" in guard or 'MITMPROXY_RUNTIME / "_internal"' in guard
     assert "MITMPROXY_RUNTIME / 'addon.py'" in guard or 'MITMPROXY_RUNTIME / "addon.py"' in guard
+
+
+def test_go_capture_backend_input_validation_and_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from scripts.build_release import CAPTURE_BACKEND_ENV
+
+    root = tmp_path / "source"
+    _minimal_packaging_source(root)
+
+    with pytest.raises(RuntimeError, match="guance-capture.exe"):
+        _validate_packaging_inputs(root, exclude_capture_runtime=False, capture_backend="go")
+
+    go_helper = root / "runtime" / "capture" / "guance-capture.exe"
+    go_helper.parent.mkdir(parents=True)
+    go_helper.write_bytes(b"MZ-fake")
+
+    # Go backend succeeds without any runtime/mitmproxy directory!
+    _validate_packaging_inputs(root, exclude_capture_runtime=False, capture_backend="go")
+    _validate_packaging_inputs(root, exclude_capture_runtime=False, capture_backend="auto")
+
+    monkeypatch.setenv(CAPTURE_BACKEND_ENV, "mitmproxy")
+    excluded = _build_environment(exclude_capture_runtime=True, capture_backend="go")
+    assert CAPTURE_BACKEND_ENV not in excluded
+    included = _build_environment(exclude_capture_runtime=False, capture_backend="go")
+    assert included[CAPTURE_BACKEND_ENV] == "go"

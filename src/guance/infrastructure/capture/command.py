@@ -1,11 +1,19 @@
-"""Command construction for the bundled mitmdump helper."""
+"""Command construction and discovery for the bundled capture helper."""
 from __future__ import annotations
 
 import os
 import re
 from pathlib import Path
 
-from guance.ports.capture import CaptureConfig, CaptureMode
+from guance.ports.capture import (
+    CAPTURE_BACKEND_ENV,
+    GO_CAPTURE_HELPER_NAME,
+    MITM_CAPTURE_HELPER_NAME,
+    CaptureConfig,
+    CaptureMode,
+    is_go_capture_helper,
+    resolve_bundled_capture_helper,
+)
 
 
 class CaptureCommandError(ValueError):
@@ -28,9 +36,10 @@ def build_mitm_command(config: CaptureConfig) -> list[str]:
     """
     helper = Path(config.helper_path)
     addon = Path(config.addon_path)
+    go_helper = is_go_capture_helper(helper)
     if not helper.name:
         raise CaptureCommandError("capture helper path is empty")
-    if not addon.name:
+    if not go_helper and not addon.name:
         raise CaptureCommandError("capture addon path is empty")
     listen_host = _safe_argument(config.listen_host, "listen_host")
     if config.mode is CaptureMode.DIRECT:
@@ -46,6 +55,7 @@ def build_mitm_command(config: CaptureConfig) -> list[str]:
     if config.allowed_hosts:
         joined = "|".join(re.escape(host) for host in config.allowed_hosts)
         allowed_hosts = ["--allow-hosts", rf"(?i)^(?:{joined})\.?(:[0-9]+)?$"]
+    addon_args = [] if go_helper else ["-s", os.fspath(addon)]
     return [
         os.fspath(helper),
         *mode_args,
@@ -59,8 +69,7 @@ def build_mitm_command(config: CaptureConfig) -> list[str]:
         "block_global=false",
         "--quiet",
         *allowed_hosts,
-        "-s",
-        os.fspath(addon),
+        *addon_args,
     ]
 
 
@@ -69,4 +78,13 @@ def build_mitm_command(config: CaptureConfig) -> list[str]:
 build_capture_command = build_mitm_command
 
 
-__all__ = ["CaptureCommandError", "build_capture_command", "build_mitm_command"]
+__all__ = [
+    "CAPTURE_BACKEND_ENV",
+    "CaptureCommandError",
+    "GO_CAPTURE_HELPER_NAME",
+    "MITM_CAPTURE_HELPER_NAME",
+    "build_capture_command",
+    "build_mitm_command",
+    "is_go_capture_helper",
+    "resolve_bundled_capture_helper",
+]

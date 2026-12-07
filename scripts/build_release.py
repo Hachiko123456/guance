@@ -11,6 +11,8 @@ import shutil
 import subprocess
 import sys
 import time
+import tomllib
+import zipfile
 
 # Keep the builder and the frozen runtime on the same bundle and rules identities.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -59,6 +61,10 @@ def _validate_output_paths(root: Path, dist: Path, work: Path, *, custom: bool) 
 
 
 CAPTURE_RUNTIME_ENV = "GUANCE_EXPERIMENTAL_PACKAGE_NO_CAPTURE_RUNTIME"
+CAPTURE_BACKEND_ENV = "GUANCE_CAPTURE_BACKEND"
+CAPTURE_BACKEND_AUTO = "auto"
+CAPTURE_BACKEND_GO = "go"
+CAPTURE_BACKEND_MITMPROXY = "mitmproxy"
 CATALOG_BUNDLES_ENV = "GUANCE_BUILD_CATALOG_BUNDLES"
 EXCLUDE_LEGACY_MODEL_ENV = "GUANCE_BUILD_EXCLUDE_LEGACY_MODEL"
 PROFILE_DEFAULT = "default"
@@ -98,15 +104,16 @@ _EXCLUDED_NON_RUNTIME_DLLS = {
     "mfc140u.dll", "pythoncom312.dll", "win32ui.pyd",
 }
 QT_ROOT_DLLS = {
-    "Qt6Core.dll", "Qt6Gui.dll", "Qt6LabsPlatform.dll", "Qt6Network.dll", "Qt6OpenGL.dll",
+    "Qt6Core.dll", "Qt6Gui.dll", "Qt6Network.dll", "Qt6OpenGL.dll",
     "Qt6Qml.dll", "Qt6QmlMeta.dll", "Qt6QmlModels.dll", "Qt6QmlWorkerScript.dll",
     "Qt6Quick.dll", "Qt6QuickControls2.dll", "Qt6QuickControls2Basic.dll",
-    "Qt6QuickControls2BasicStyleImpl.dll", "Qt6QuickControls2Impl.dll", "Qt6QuickLayouts.dll",
-    "Qt6QuickTemplates2.dll", "Qt6Widgets.dll",
+    "Qt6QuickControls2BasicStyleImpl.dll", "Qt6QuickControls2Impl.dll",
+    "Qt6QuickDialogs2.dll", "Qt6QuickDialogs2QuickImpl.dll", "Qt6QuickDialogs2Utils.dll",
+    "Qt6QuickLayouts.dll", "Qt6QuickTemplates2.dll",
 }
 QT_PLUGINS = {
     "PySide6/plugins/platforms/qwindows.dll", "PySide6/plugins/platforms/qoffscreen.dll",
-    "PySide6/plugins/styles/qmodernwindowsstyle.dll", "PySide6/plugins/imageformats/qgif.dll",
+    "PySide6/plugins/imageformats/qgif.dll",
     "PySide6/plugins/imageformats/qico.dll", "PySide6/plugins/imageformats/qjpeg.dll",
     "PySide6/plugins/networkinformation/qnetworklistmanager.dll",
     "PySide6/plugins/tls/qcertonlybackend.dll", "PySide6/plugins/tls/qschannelbackend.dll",
@@ -156,7 +163,12 @@ def _mode_work_directory(work: Path, *, exclude_capture_runtime: bool) -> Path:
     return work / _build_identity(exclude_capture_runtime=exclude_capture_runtime)
 
 
-def _validate_packaging_inputs(root: Path, *, exclude_capture_runtime: bool) -> None:
+def _validate_packaging_inputs(
+    root: Path,
+    *,
+    exclude_capture_runtime: bool,
+    capture_backend: str = CAPTURE_BACKEND_AUTO,
+) -> None:
     """Validate only inputs used by the selected package identity."""
     required = [
         root / "app.ico",
@@ -164,13 +176,28 @@ def _validate_packaging_inputs(root: Path, *, exclude_capture_runtime: bool) -> 
         root / "scripts" / "qt_runtime_hook.py",
     ]
     if not exclude_capture_runtime:
-        runtime = root / "runtime" / "mitmproxy"
-        required.extend((
-            runtime,
-            runtime / "mitmdump.exe",
-            runtime / "_internal",
-            runtime / "addon.py",
-        ))
+        go_helper = root / "runtime" / "capture" / "guance-capture.exe"
+        mitm_runtime = root / "runtime" / "mitmproxy"
+        if capture_backend == CAPTURE_BACKEND_GO:
+            required.append(go_helper)
+        elif capture_backend == CAPTURE_BACKEND_MITMPROXY:
+            required.extend((
+                mitm_runtime,
+                mitm_runtime / "mitmdump.exe",
+                mitm_runtime / "_internal",
+                mitm_runtime / "addon.py",
+            ))
+        elif capture_backend == CAPTURE_BACKEND_AUTO:
+            if not go_helper.is_file():
+                required.extend((
+                    go_helper,
+                    mitm_runtime,
+                    mitm_runtime / "mitmdump.exe",
+                    mitm_runtime / "_internal",
+                    mitm_runtime / "addon.py",
+                ))
+        else:
+            raise RuntimeError(f"unsupported capture backend: {capture_backend}")
     missing = [str(path) for path in required if not path.exists()]
     if missing:
         raise RuntimeError(f"required packaging input is missing: {missing}")
@@ -179,11 +206,13 @@ def _validate_packaging_inputs(root: Path, *, exclude_capture_runtime: bool) -> 
 def _build_environment(*, exclude_capture_runtime: bool,
                        profile: str = PROFILE_DEFAULT,
                        catalog_bundles: tuple[Path, ...] = (),
-                       exclude_legacy_model: bool = False) -> dict[str, str]:
+                       exclude_legacy_model: bool = False,
+                       capture_backend: str = CAPTURE_BACKEND_AUTO) -> dict[str, str]:
     """Return an explicit environment so build modes cannot inherit each other."""
     env = os.environ.copy()
     env[BUILD_PROFILE_ENV] = profile
     env.pop(CAPTURE_RUNTIME_ENV, None)
+    env.pop(CAPTURE_BACKEND_ENV, None)
     env.pop(CATALOG_BUNDLES_ENV, None)
     env.pop(EXCLUDE_LEGACY_MODEL_ENV, None)
     if catalog_bundles:
@@ -198,6 +227,8 @@ def _build_environment(*, exclude_capture_runtime: bool,
             python_root, python_root / "Scripts", windows / "System32", windows,
             windows / "System32" / "Wbem",
         ) if path.exists())
+    elif capture_backend != CAPTURE_BACKEND_AUTO:
+        env[CAPTURE_BACKEND_ENV] = capture_backend
     return env
 
 
@@ -246,7 +277,7 @@ def allowed_qt_or_media_file(path: PurePosixPath, *, hand_review: bool) -> bool:
         return name.endswith(_ALLOWED_QT_TRANSLATION_SUFFIXES)
     if path.parts[:2] == ("PySide6", "qml") and (name.endswith(".qmltypes") or name.endswith(".metainfo")):
         return False
-    if path.parent.parts == ("PySide6",) and name == "opengl32sw.dll":
+    if path.parent.parts == ("PySide6",) and name in {"opengl32sw.dll", "qtwidgets.pyd"}:
         return False
     if path.parts[:1] in {("Pythonwin",), ("win32com",)} or name in _EXCLUDED_NON_RUNTIME_DLLS:
         return False
@@ -619,7 +650,7 @@ def _validate_marvel_package(package: Path, inputs: dict[str, Path]) -> None:
     descriptor = json.loads(
         (runtime_root / "bundles" / inputs["bundle"].name / "deployment.json").read_text(encoding="utf-8"))
     _verify_source_tree(runtime_root / "source", descriptor)
-    if (internal / "runtime" / "mitmproxy").exists():
+    if (internal / "runtime" / "mitmproxy").exists() or (internal / "runtime" / "capture").exists():
         raise RuntimeError("marvel-gpu package validation failed; capture runtime must be excluded")
     if list(package.rglob("python314.dll")):
         raise RuntimeError("marvel-gpu package validation failed; Python 3.14 payload is present")
@@ -802,7 +833,8 @@ def _validate_danks_package(package: Path, inputs: dict[str, Path], *,
             source_manifest = root / "src" / DANKS_VENDOR_MANIFEST
             if source_manifest.is_file() and _sha256(packaged_manifest) != _sha256(source_manifest):
                 raise RuntimeError("danks-cpu package validation failed; vendor_manifest.json differs from source")
-    helper = internal / "runtime" / "mitmproxy"
+    go_helper = internal / "runtime" / "capture" / "guance-capture.exe"
+    mitm_helper = internal / "runtime" / "mitmproxy"
     if "rules_source" in inputs:
         rules_root = runtime_root / DANKS_RULES_DIR_NAME
         try:
@@ -811,9 +843,12 @@ def _validate_danks_package(package: Path, inputs: dict[str, Path], *,
             raise RuntimeError(f"packaged DanKS rules validation failed: {exc}") from exc
         if set(_file_inventory(rules_root)) != {path.as_posix() for path in verified}:
             raise RuntimeError("packaged DanKS rules contain unexpected files")
-    elif helper.exists():
+    elif go_helper.is_file() or mitm_helper.exists():
         raise RuntimeError("danks-cpu capture runtime requires verified rules")
-    if any(not path.is_relative_to(helper / "_internal") for path in package.rglob("python314.dll")):
+    if any(
+        not (mitm_helper.exists() and path.is_relative_to(mitm_helper / "_internal"))
+        for path in package.rglob("python314.dll")
+    ):
         raise RuntimeError("danks-cpu package validation failed; Python 3.14 payload is present")
     if list((torch_root / "lib").glob("*.lib")):
         raise RuntimeError("danks-cpu package validation failed; static torch libraries are present")
@@ -1094,7 +1129,8 @@ def _validate_danks_onnx_package(package: Path, inputs: dict[str, Path], *,
             source_manifest = root / "src" / DANKS_VENDOR_MANIFEST
             if source_manifest.is_file() and _sha256(packaged_manifest) != _sha256(source_manifest):
                 raise RuntimeError("danks-onnx package validation failed; vendor_manifest.json differs from source")
-    helper = internal / "runtime" / "mitmproxy"
+    go_helper = internal / "runtime" / "capture" / "guance-capture.exe"
+    mitm_helper = internal / "runtime" / "mitmproxy"
     if "rules_source" in inputs:
         rules_root = runtime_root / DANKS_RULES_DIR_NAME
         try:
@@ -1103,13 +1139,17 @@ def _validate_danks_onnx_package(package: Path, inputs: dict[str, Path], *,
             raise RuntimeError(f"packaged DanKS rules validation failed: {exc}") from exc
         if set(_file_inventory(rules_root)) != {path.as_posix() for path in verified}:
             raise RuntimeError("packaged DanKS rules contain unexpected files")
-    elif helper.exists():
+    elif go_helper.is_file() or mitm_helper.exists():
         raise RuntimeError("danks-onnx capture runtime requires verified rules")
-    if any(not path.is_relative_to(helper / "_internal") for path in package.rglob("python314.dll")):
+    if any(
+        not (mitm_helper.exists() and path.is_relative_to(mitm_helper / "_internal"))
+        for path in package.rglob("python314.dll")
+    ):
         raise RuntimeError("danks-onnx package validation failed; Python 3.14 payload is present")
 
 
 def _validate_package(root: Path, package: Path | None = None, *, capture_runtime: bool = True,
+                      capture_backend: str = CAPTURE_BACKEND_AUTO,
                       marvel_inputs: dict[str, Path] | None = None,
                       danks_inputs: dict[str, Path] | None = None,
                       danks_onnx_inputs: dict[str, Path] | None = None,
@@ -1128,6 +1168,24 @@ def _validate_package(root: Path, package: Path | None = None, *, capture_runtim
         resolved_profile = PROFILE_MARVEL_GPU
     else:
         resolved_profile = PROFILE_DEFAULT
+    use_go_capture = False
+    if capture_runtime:
+        if capture_backend == CAPTURE_BACKEND_GO:
+            use_go_capture = True
+        elif capture_backend == CAPTURE_BACKEND_MITMPROXY:
+            use_go_capture = False
+        else:
+            use_go_capture = (internal / "runtime" / "capture" / "guance-capture.exe").is_file()
+    capture_required: list[Path] = []
+    if capture_runtime:
+        if use_go_capture:
+            capture_required = [internal / "runtime" / "capture" / "guance-capture.exe"]
+        else:
+            capture_required = [
+                internal / "runtime" / "mitmproxy" / "mitmdump.exe",
+                internal / "runtime" / "mitmproxy" / "addon.py",
+                internal / "runtime" / "mitmproxy" / "_internal",
+            ]
     required = [
         package / "Guance.exe",
         internal / "app.ico",
@@ -1145,16 +1203,14 @@ def _validate_package(root: Path, package: Path | None = None, *, capture_runtim
         internal / "PySide6" / "qml" / "QtQuick" / "Templates" / "qtquicktemplates2plugin.dll",
         internal / "PySide6" / "qml" / "QtQuick" / "Layouts" / "qmldir",
         internal / "PySide6" / "qml" / "QtQuick" / "Window" / "qmldir",
-        internal / "PySide6" / "qml" / "Qt" / "labs" / "platform" / "qmldir",
+        internal / "PySide6" / "qml" / "QtQuick" / "Dialogs" / "qmldir",
+        internal / "PySide6" / "qml" / "QtQuick" / "Dialogs" / "qtquickdialogsplugin.dll",
+        internal / "PySide6" / "qml" / "QtQuick" / "Dialogs" / "quickimpl" / "qmldir",
+        internal / "PySide6" / "qml" / "QtQuick" / "Dialogs" / "quickimpl" / "qtquickdialogs2quickimplplugin.dll",
         internal / "PySide6" / "qml" / "QtQuick" / "Controls" / "Basic" / "qtquickcontrols2basicstyleplugin.dll",
         internal / "PySide6" / "qml" / "QtQuick" / "Layouts" / "qquicklayoutsplugin.dll",
         internal / "PySide6" / "qml" / "QtQuick" / "Window" / "quickwindowplugin.dll",
-        internal / "PySide6" / "qml" / "Qt" / "labs" / "platform" / "labsplatformplugin.dll",
-        *([
-            internal / "runtime" / "mitmproxy" / "mitmdump.exe",
-            internal / "runtime" / "mitmproxy" / "addon.py",
-            internal / "runtime" / "mitmproxy" / "_internal",
-        ] if capture_runtime else []),
+        *capture_required,
     ]
     missing = [str(path) for path in required if not path.exists()]
     if missing:
@@ -1169,12 +1225,24 @@ def _validate_package(root: Path, package: Path | None = None, *, capture_runtim
         label="application QML",
     )
     if capture_runtime:
-        _require_same_inventory(
-            root / "runtime" / "mitmproxy",
-            internal / "runtime" / "mitmproxy",
-            label="mitmproxy frozen runtime",
-        )
-    elif (internal / "runtime" / "mitmproxy").exists():
+        if use_go_capture:
+            source_go = root / "runtime" / "capture" / "guance-capture.exe"
+            packaged_go = internal / "runtime" / "capture" / "guance-capture.exe"
+            if not source_go.is_file() or _sha256(source_go) != _sha256(packaged_go):
+                raise RuntimeError("package validation failed; packaged guance-capture.exe differs from build input")
+            if (internal / "runtime" / "mitmproxy").exists():
+                raise RuntimeError("package validation failed; legacy mitmproxy runtime is present alongside Go capture helper")
+            if list(package.rglob("python314.dll")):
+                raise RuntimeError("package validation failed; Python 3.14 payload is present in Go capture package")
+        else:
+            _require_same_inventory(
+                root / "runtime" / "mitmproxy",
+                internal / "runtime" / "mitmproxy",
+                label="mitmproxy frozen runtime",
+            )
+            if (internal / "runtime" / "capture").exists():
+                raise RuntimeError("package validation failed; Go capture runtime is present alongside legacy mitmproxy")
+    elif (internal / "runtime" / "mitmproxy").exists() or (internal / "runtime" / "capture").exists():
         raise RuntimeError("package validation failed; excluded capture runtime is present")
     model = root / "data" / "profiles" / "tencent_daguandan" / "models" / "best.npz"
     packaged_model = internal / "data" / "profiles" / "tencent_daguandan" / "models" / "best.npz"
@@ -1208,6 +1276,9 @@ def _validate_package(root: Path, package: Path | None = None, *, capture_runtim
         internal / "PySide6" / "qml" / "QtQuick" / "VirtualKeyboard",
         internal / "PySide6" / "qml" / "QtQuick" / "Controls" / "FluentWinUI3",
         internal / "PySide6" / "opengl32sw.dll",
+        internal / "PySide6" / "QtWidgets.pyd",
+        internal / "PySide6" / "Qt6Widgets.dll",
+        internal / "PySide6" / "Qt6LabsPlatform.dll",
         internal / "torch",
         internal / "onnxruntime",
         internal / "onnx",
@@ -1238,6 +1309,127 @@ def _validate_package(root: Path, package: Path | None = None, *, capture_runtim
         raise RuntimeError("package validation failed; DanKS runtime is present in a non-danks profile")
 
 
+def _project_version(root: Path) -> str:
+    pyproject = root / "pyproject.toml"
+    if not pyproject.is_file():
+        return "0.1.0"
+    try:
+        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        version = str(data.get("project", {}).get("version") or "").strip()
+        return version or "0.1.0"
+    except (OSError, ValueError):
+        return "0.1.0"
+
+
+def _find_7z_executable() -> str | None:
+    found = shutil.which("7z") or shutil.which("7za")
+    if found:
+        return found
+    for candidate in (
+        Path(r"C:\Program Files\7-Zip\7z.exe"),
+        Path(r"C:\Program Files (x86)\7-Zip\7z.exe"),
+    ):
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def create_distribution_archive(
+    package_dir: Path,
+    archive_path: Path,
+    *,
+    fmt: str,
+) -> dict[str, object]:
+    """Create a verified portable distribution archive (.7z LZMA2 solid or .zip) plus .sha256."""
+    if fmt not in {"7z", "zip"}:
+        raise ValueError(f"unsupported distribution archive format: {fmt}")
+    package_dir = package_dir.resolve()
+    if not package_dir.is_dir():
+        raise RuntimeError(f"distribution archive source directory is missing: {package_dir}")
+    archive_path = archive_path.resolve()
+    archive_path.parent.mkdir(parents=True, exist_ok=True)
+    files = sorted(path for path in package_dir.rglob("*") if path.is_file())
+    if not files:
+        raise RuntimeError(f"distribution archive source directory is empty: {package_dir}")
+    source_bytes = sum(path.stat().st_size for path in files)
+    tmp_archive = archive_path.with_name(archive_path.name + ".tmp")
+    if tmp_archive.exists():
+        tmp_archive.unlink()
+    try:
+        if fmt == "7z":
+            sevenz = _find_7z_executable()
+            if sevenz:
+                cmd = [
+                    sevenz, "a", "-t7z", "-m0=lzma2", "-mx=9", "-ms=on", "-y",
+                    str(tmp_archive), package_dir.name,
+                ]
+                proc = subprocess.run(
+                    cmd, cwd=package_dir.parent, capture_output=True, text=True, check=False,
+                )
+                if proc.returncode != 0 or not tmp_archive.is_file():
+                    raise RuntimeError(
+                        f"7z archive creation failed (exit={proc.returncode}): {proc.stderr[-500:]}"
+                    )
+                verify = subprocess.run(
+                    [sevenz, "t", str(tmp_archive)],
+                    cwd=package_dir.parent, capture_output=True, text=True, check=False,
+                )
+                if verify.returncode != 0:
+                    raise RuntimeError(f"7z archive integrity test failed: {verify.stderr[-500:]}")
+                backend = "7z-cli"
+            else:
+                try:
+                    import py7zr
+                except ImportError as exc:
+                    raise RuntimeError(
+                        "7z archive creation requires 7z.exe on PATH or py7zr (pip install py7zr)"
+                    ) from exc
+                filters = [{"id": py7zr.FILTER_LZMA2, "preset": 7}]
+                with py7zr.SevenZipFile(tmp_archive, mode="w", filters=filters) as zf:
+                    for file in files:
+                        arcname = f"{package_dir.name}/{file.relative_to(package_dir).as_posix()}"
+                        zf.write(file, arcname=arcname)
+                with py7zr.SevenZipFile(tmp_archive, mode="r") as check:
+                    bad = check.testzip()
+                    if bad is not None:
+                        raise RuntimeError(f"7z archive integrity check failed on member: {bad}")
+                backend = f"py7zr-{getattr(py7zr, '__version__', 'unknown')}"
+        else:
+            with zipfile.ZipFile(
+                tmp_archive, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=6,
+            ) as zf:
+                for file in files:
+                    arcname = f"{package_dir.name}/{file.relative_to(package_dir).as_posix()}"
+                    zf.write(file, arcname=arcname)
+            with zipfile.ZipFile(tmp_archive, mode="r") as check:
+                bad = check.testzip()
+                if bad is not None:
+                    raise RuntimeError(f"zip archive integrity check failed on member: {bad}")
+            backend = "zipfile-deflate6"
+
+        tmp_archive.replace(archive_path)
+    except Exception:
+        if tmp_archive.exists():
+            tmp_archive.unlink()
+        raise
+
+    digest = _sha256(archive_path)
+    archive_bytes = archive_path.stat().st_size
+    sha256_path = archive_path.with_name(archive_path.name + ".sha256")
+    sha256_path.write_text(f"{digest}  {archive_path.name}\n", encoding="utf-8")
+    return {
+        "archive": str(archive_path),
+        "sha256_file": str(sha256_path),
+        "format": fmt,
+        "backend": backend,
+        "bytes": archive_bytes,
+        "source_bytes": source_bytes,
+        "ratio": round(archive_bytes / max(1, source_bytes), 4),
+        "file_count": len(files),
+        "sha256": digest,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -1256,6 +1448,12 @@ def main() -> int:
     parser.add_argument(
         "--exclude-capture-runtime", action="store_true",
         help="build an evaluation-only package without the independently frozen capture helper",
+    )
+    parser.add_argument(
+        "--capture-backend",
+        choices=(CAPTURE_BACKEND_GO, CAPTURE_BACKEND_MITMPROXY),
+        default=CAPTURE_BACKEND_GO,
+        help="capture helper backend when capture runtime is included (default: go single-binary guance-capture.exe)",
     )
     parser.add_argument(
         "--profile",
@@ -1279,6 +1477,18 @@ def main() -> int:
     parser.add_argument(
         "--exclude-legacy-model", action="store_true",
         help="omit legacy data/profiles/tencent_daguandan/models/best.npz from the package",
+    )
+    parser.add_argument(
+        "--dist-archive",
+        choices=("none", "7z", "zip"),
+        default="none",
+        help="optional portable distribution archive to build after validation (7z uses solid LZMA2)",
+    )
+    parser.add_argument(
+        "--dist-output",
+        type=Path,
+        default=None,
+        help="optional output path for --dist-archive (defaults to <dist>/Guance-<version>-<profile>-win64.<ext>)",
     )
     args = parser.parse_args()
 
@@ -1378,6 +1588,7 @@ def main() -> int:
         "build_identity": identity,
         "profile": args.profile,
         "capture_runtime": "excluded" if args.exclude_capture_runtime else "included",
+        "capture_backend": None if args.exclude_capture_runtime else args.capture_backend,
         "catalog_bundles": [path.name for path in catalog_bundles],
         "exclude_legacy_model": bool(args.exclude_legacy_model),
         "danks_native": str(active_danks_inputs["native_dir"]) if active_danks_inputs and "native_dir" in active_danks_inputs else None,
@@ -1394,13 +1605,18 @@ def main() -> int:
 
         if not args.exclude_capture_runtime:
             prepare = subprocess.run(
-                [sys.executable, str(root / "scripts" / "prepare_runtime.py")],
+                [sys.executable, str(root / "scripts" / "prepare_runtime.py"),
+                 "--backend", args.capture_backend],
                 cwd=root,
                 check=False,
             )
             if prepare.returncode:
                 raise RuntimeError(f"runtime preparation failed with exit code {prepare.returncode}")
-            _validate_packaging_inputs(root, exclude_capture_runtime=False)
+            _validate_packaging_inputs(
+                root,
+                exclude_capture_runtime=False,
+                capture_backend=args.capture_backend,
+            )
 
         command = [
             sys.executable,
@@ -1421,6 +1637,7 @@ def main() -> int:
             profile=args.profile,
             catalog_bundles=catalog_bundles,
             exclude_legacy_model=args.exclude_legacy_model,
+            capture_backend=args.capture_backend,
         )
         build = subprocess.run(command, cwd=root, env=build_env, check=False)
         if build.returncode:
@@ -1437,12 +1654,21 @@ def main() -> int:
             print(json.dumps({"danks_onnx_runtime_installed": installed}, sort_keys=True))
         _validate_package(
             root, dist / "Guance", capture_runtime=not args.exclude_capture_runtime,
+            capture_backend=args.capture_backend,
             marvel_inputs=marvel_inputs, danks_inputs=danks_inputs,
             danks_onnx_inputs=danks_onnx_inputs,
             catalog_bundles=catalog_bundles,
             exclude_legacy_model=args.exclude_legacy_model,
             profile=args.profile,
         )
+        if args.dist_archive != "none":
+            version = _project_version(root)
+            default_name = f"Guance-{version}-{args.profile}-win64.{args.dist_archive}"
+            archive_path = (args.dist_output if args.dist_output is not None else dist / default_name).resolve()
+            archive_info = create_distribution_archive(
+                dist / "Guance", archive_path, fmt=args.dist_archive,
+            )
+            print(json.dumps({"dist_archive": archive_info}, sort_keys=True))
     except (OSError, RuntimeError) as exc:
         elapsed = time.perf_counter() - started
         print(f"build failed after {elapsed:.1f}s: {exc}", file=sys.stderr)

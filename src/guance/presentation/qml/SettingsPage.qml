@@ -1,7 +1,7 @@
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls
-import Qt.labs.platform
+import QtQuick.Dialogs as Dialogs
 
 ScrollView {
     id: page
@@ -11,12 +11,17 @@ ScrollView {
 
     property bool modelDetailsExpanded: false
 
-    FileDialog {
+    Dialogs.FileDialog {
         id: modelDialog
         objectName: "modelFileDialog"
         title: "选择模型包或 legacy 模型"
+        fileMode: Dialogs.FileDialog.OpenFile
         nameFilters: ["模型清单 (manifest.json)", "legacy NumPy 模型 (*.npz)", "模型文件 (*)"]
-        onAccepted: if (viewModel) viewModel.request_model_import(file)
+        property url file
+        onAccepted: {
+            const chosen = selectedFile.toString() ? selectedFile : file
+            if (viewModel) viewModel.request_model_import(chosen)
+        }
     }
 
     Popup {

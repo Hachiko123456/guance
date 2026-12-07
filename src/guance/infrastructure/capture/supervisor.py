@@ -18,7 +18,7 @@ from guance.contracts import SourceFrame
 from guance.infrastructure.windows.worker_job import create_worker_job
 from guance.ports.capture import CaptureConfig, FrameHandler, StatusHandler
 
-from .command import build_mitm_command
+from .command import build_mitm_command, is_go_capture_helper
 from .diagnostics import redact_text, redact_value
 
 FRAME_PREFIX = "GUANCE_FRAME "
@@ -102,7 +102,7 @@ class SubprocessCaptureSupervisor:
                 raise CaptureStartError("capture helper is already running")
             if not Path(config.helper_path).is_file():
                 raise CaptureStartError(f"capture helper not found: {config.helper_path}")
-            if not Path(config.addon_path).is_file():
+            if not is_go_capture_helper(config.helper_path) and not Path(config.addon_path).is_file():
                 raise CaptureStartError(f"capture addon not found: {config.addon_path}")
             try:
                 config.confdir.mkdir(parents=True, exist_ok=True)

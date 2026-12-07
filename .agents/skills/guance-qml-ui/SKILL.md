@@ -60,7 +60,7 @@ Guance sits docked beside WeChat Daguandan (`520–600px` side panel or stacked 
 ## 2. PyInstaller & QML Module Whitelist Guardrails
 
 `Guance.spec` deliberately ships only a strict subset of Qt6 QML plugins:
-- **ALLOWED**: `QtQuick`, `QtQuick.Controls`, `QtQuick.Controls.Basic`, `QtQuick.Layouts`, `QtQuick.Templates`, `QtQuick.Window`, `Qt.labs.platform`, `Guance.Presentation 1.0`, and built-in `Canvas`.
+- **ALLOWED**: `QtQuick`, `QtQuick.Controls`, `QtQuick.Controls.Basic`, `QtQuick.Dialogs`, `QtQuick.Layouts`, `QtQuick.Templates`, `QtQuick.Window`, `Guance.Presentation 1.0`, and built-in `Canvas`.
 - **FORBIDDEN**: `QtQuick.Effects`, `QtQuick.Shapes`, `QtCharts`, `QtGraphs`, `QtSvg`, `Qt5Compat.GraphicalEffects`.
 
 All sparklines, progress bars, distribution bars, and glow effects must be built using `Rectangle`, `Gradient`, `Canvas`, `Behavior`, and `NumberAnimation`/`ColorAnimation`.

@@ -11,8 +11,7 @@ from uuid import uuid4
 
 from PySide6 import __version__ as PYSIDE_VERSION
 from PySide6.QtCore import QCoreApplication, QEvent, QTimer, qInstallMessageHandler, qVersion
-from PySide6.QtGui import QFont, QIcon
-from PySide6.QtWidgets import QApplication
+from PySide6.QtGui import QFont, QGuiApplication, QIcon
 import shiboken6
 
 from .config import app_paths, ensure_app_paths
@@ -77,7 +76,9 @@ def _application_icon_path() -> Path:
 
 def _capture_helper_status(paths: dict[str, Path]) -> tuple[str, str]:
     """Report controlled helper availability without frozen-package fallback."""
-    bundled = paths["runtime_dir"] / "mitmproxy" / "mitmdump.exe"
+    from .infrastructure.capture.command import resolve_bundled_capture_helper
+
+    bundled, _addon = resolve_bundled_capture_helper(paths["runtime_dir"])
     if bundled.is_file():
         return "available", str(bundled)
     if not getattr(sys, "frozen", False):
@@ -150,7 +151,7 @@ def _run_frozen_smoke(args: Any) -> int:
             })
 
     previous_handler = qInstallMessageHandler(handler)
-    app = QApplication.instance() or QApplication([])
+    app = QGuiApplication.instance() or QGuiApplication([])
     app.setApplicationName("掼策 Phase 8 Smoke")
     app.setFont(QFont("Microsoft YaHei UI", 9))
     icon_path = _application_icon_path()
@@ -286,7 +287,7 @@ def _discover_dev_rules_source(root_dir: Path) -> Path | None:
 def _collect_screen_info() -> str:
     """Return compact primary-screen geometry/DPR metadata when a Qt app exists."""
     try:
-        app = QApplication.instance()
+        app = QGuiApplication.instance()
         screen = app.primaryScreen() if app is not None else None
         if screen is None:
             return ""
@@ -462,7 +463,7 @@ def run_gui(args: Any, extra: list[str] | None = None) -> int:
 
     from .application.single_instance import SingleInstance, SingleInstanceError
 
-    app = QApplication.instance() or QApplication([])
+    app = QGuiApplication.instance() or QGuiApplication([])
     app.setApplicationName("掼策")
     root_holder: dict[str, Any] = {"root": None}
 

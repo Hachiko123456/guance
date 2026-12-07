@@ -171,16 +171,15 @@ def _dependency_probe():
     import numpy as np
     import PySide6
     from PySide6.QtCore import QTimer
-    from PySide6.QtGui import QColor, QImage
+    from PySide6.QtGui import QColor, QGuiApplication, QImage
     from PySide6.QtMultimedia import QMediaCaptureSession, QVideoFrame, QVideoSink, QWindowCapture
-    from PySide6.QtWidgets import QApplication
     import pywintypes
     import win32gui
     from guance.infrastructure.vision.glyphs import _bank
     from guance.infrastructure.vision.hand import HandReader
     from guance.infrastructure.vision.window import image_rgb
 
-    app = QApplication([])
+    app = QGuiApplication([])
     capture = QWindowCapture()
     session = QMediaCaptureSession()
     sink = QVideoSink()
@@ -890,3 +889,53 @@ def test_phase8_acceptance_handles_danks_onnx_privacy_and_license(tmp_path, monk
     assert privacy_bad["status"] == "failed"
     assert privacy_bad["checkpoint_present"] is True
     assert "_internal/stray.onnx" in privacy_bad["forbidden_paths"]
+
+
+def test_qtwidgets_trim_and_dist_archive_7z_and_zip_roundtrip(tmp_path, monkeypatch):
+    import zipfile
+    from pathlib import PurePosixPath
+
+    # QtWidgets & deprecated Qt.labs.platform are excluded; QtQuick.Dialogs + QtOpenGL stay allowed
+    assert not build.allowed_qt_or_media_file(PurePosixPath("PySide6/QtWidgets.pyd"), hand_review=True)
+    assert not build.allowed_qt_or_media_file(PurePosixPath("PySide6/Qt6Widgets.dll"), hand_review=True)
+    assert not build.allowed_qt_or_media_file(PurePosixPath("PySide6/Qt6LabsPlatform.dll"), hand_review=True)
+    assert not build.allowed_qt_or_media_file(
+        PurePosixPath("PySide6/plugins/styles/qmodernwindowsstyle.dll"), hand_review=True,
+    )
+    assert build.allowed_qt_or_media_file(PurePosixPath("PySide6/QtOpenGL.pyd"), hand_review=True)
+    assert build.allowed_qt_or_media_file(PurePosixPath("PySide6/Qt6QuickDialogs2.dll"), hand_review=True)
+    assert build.allowed_qt_or_media_file(PurePosixPath("PySide6/Qt6QuickDialogs2QuickImpl.dll"), hand_review=True)
+
+    if sys.platform == "win32":
+        options = _spec_options(tmp_path, monkeypatch, "danks-onnx", True)
+        assert "PySide6.QtWidgets" in options["excludes"]
+        assert "py7zr" in options["excludes"]
+        assert "PySide6.QtOpenGL" in options["hiddenimports"]
+
+    # Distribution archive (.7z LZMA2 solid + .zip) round-trip and .sha256 sidecar verification
+    pkg = tmp_path / "Guance"
+    (pkg / "_internal").mkdir(parents=True)
+    sample_a = b"guance-compressible-payload-" * 512
+    sample_b = bytes(range(256)) * 16
+    (pkg / "Guance.exe").write_bytes(sample_a)
+    (pkg / "_internal" / "data.bin").write_bytes(sample_b)
+
+    archive_zip = tmp_path / "out" / "Guance-0.1.0-danks-onnx-win64.zip"
+    info_zip = build.create_distribution_archive(pkg, archive_zip, fmt="zip")
+    assert archive_zip.is_file()
+    assert Path(info_zip["sha256_file"]).read_text(encoding="utf-8") == f"{info_zip['sha256']}  {archive_zip.name}\n"
+    with zipfile.ZipFile(archive_zip, "r") as zf:
+        assert zf.read("Guance/Guance.exe") == sample_a
+        assert zf.read("Guance/_internal/data.bin") == sample_b
+
+    py7zr = pytest.importorskip("py7zr")
+    archive_7z = tmp_path / "out" / "Guance-0.1.0-danks-onnx-win64.7z"
+    info_7z = build.create_distribution_archive(pkg, archive_7z, fmt="7z")
+    assert archive_7z.is_file()
+    assert info_7z["bytes"] < info_zip["bytes"]
+    assert Path(info_7z["sha256_file"]).read_text(encoding="utf-8") == f"{info_7z['sha256']}  {archive_7z.name}\n"
+    extract_dir = tmp_path / "extracted_7z"
+    with py7zr.SevenZipFile(archive_7z, "r") as sz:
+        sz.extractall(path=extract_dir)
+    assert (extract_dir / "Guance" / "Guance.exe").read_bytes() == sample_a
+    assert (extract_dir / "Guance" / "_internal" / "data.bin").read_bytes() == sample_b

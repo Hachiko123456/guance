@@ -34,6 +34,7 @@ REQUIRED_QT = {
     "Qt6Core.dll", "Qt6Gui.dll", "Qt6Network.dll", "Qt6Qml.dll",
     "Qt6QmlMeta.dll", "Qt6QmlModels.dll", "Qt6QmlWorkerScript.dll",
     "Qt6Quick.dll", "Qt6OpenGL.dll", "Qt6QuickControls2.dll",
+    "Qt6QuickDialogs2.dll", "Qt6QuickDialogs2QuickImpl.dll", "Qt6QuickDialogs2Utils.dll",
 }
 REQUIRED_CRT = {"msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"}
 _TORCH_RUNTIME_PACKAGES = ("torch", "torchgen", "sympy", "mpmath")
@@ -413,8 +414,8 @@ def main() -> int:
             and path.relative_to(package).as_posix() not in declared_model_files
             for path in files),
         "declared_model_weights": declared_weight_count,
-        "capture_helper_present": bool(by_name.get("mitmdump.exe")),
-        "capture_helper_policy": "excluded from this evaluation-only candidate because its independent Python 3.14 runtime violates the CPython 3.12 closure gate",
+        "capture_helper_present": bool(by_name.get("mitmdump.exe") or by_name.get("guance-capture.exe")),
+        "capture_helper_policy": "excluded from this evaluation-only candidate (neither guance-capture.exe nor mitmdump.exe may be present in a no-capture audit)",
         "external_marvel_packaged": False,
     }
     privacy_report["status"] = "passed" if not forbidden_paths and not sensitive_hits and not privacy_report["python314_present"] and not privacy_report["checkpoint_present"] and not privacy_report["capture_helper_present"] else "failed"
@@ -434,7 +435,11 @@ def main() -> int:
         "crt": {"version": "14.44.35211.0", "source": "PySide6 wheel", "redistribution_review": "Microsoft Visual C++ runtime redistribution terms apply"},
         "fabledan_model": {"packaged": bool(list(package.rglob("best.npz"))), "redistribution_rights": "unverified"},
         "external_marvel": {"checkpoint_packaged": False, "source_packaged": False, "native_runtime_packaged": False, "redistribution_rights": "unverified"},
-        "capture_helper": {"packaged": False, "reason": "excluded from experimental candidate; independent runtime is Python 3.14"},
+        "capture_helper": (
+            {"packaged": True, "helper": "guance-capture.exe", "library": "github.com/lqqyt2423/go-mitmproxy v1.9.5", "license": "MIT"}
+            if by_name.get("guance-capture.exe")
+            else {"packaged": False, "reason": "excluded from evaluation-only no-capture candidate"}
+        ),
         "candidate_classification": "local experimental/evaluation-only",
         "redistribution_authorized": False,
         "publish": False,

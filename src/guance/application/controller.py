@@ -981,8 +981,9 @@ class GuanceController:
         return result
 
     def _mode_options(self) -> RuntimeOptions:
-        helper = self.paths["runtime_dir"] / "mitmproxy" / "mitmdump.exe"
-        addon = self.paths["runtime_dir"] / "mitmproxy" / "addon.py"
+        from guance.ports.capture import resolve_bundled_capture_helper
+
+        helper, addon = resolve_bundled_capture_helper(self.paths["runtime_dir"])
         # A frozen no-capture package must remain explicitly unavailable.  It must
         # never discover an unrelated system helper or source-tree addon after the
         # package audit deliberately excluded its controlled runtime.

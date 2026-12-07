@@ -6,6 +6,7 @@ Windows adapters remain responsible for all operating-system side effects.
 """
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -13,6 +14,44 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from guance.contracts import SourceFrame
+
+CAPTURE_BACKEND_ENV = "GUANCE_CAPTURE_BACKEND"
+GO_CAPTURE_HELPER_NAME = "guance-capture.exe"
+MITM_CAPTURE_HELPER_NAME = "mitmdump.exe"
+
+
+def is_go_capture_helper(helper_path: Path | str | None) -> bool:
+    """Return True when ``helper_path`` names the headless Go capture binary."""
+    if helper_path is None:
+        return False
+    return Path(helper_path).name.lower() in {"guance-capture.exe", "guance-capture"}
+
+
+def resolve_bundled_capture_helper(
+    runtime_dir: Path,
+    *,
+    backend: str | None = None,
+) -> tuple[Path, Path]:
+    """Resolve ``(helper_path, addon_path)`` strictly inside ``runtime_dir``.
+
+    By default, prefers the single-binary Go helper
+    ``runtime/capture/guance-capture.exe`` when present and falls back to
+    ``runtime/mitmproxy/mitmdump.exe`` when only the legacy helper exists or
+    when ``GUANCE_CAPTURE_BACKEND=mitmproxy`` is explicitly requested.
+    """
+    selected = (
+        backend if backend is not None else os.environ.get(CAPTURE_BACKEND_ENV, "")
+    ).strip().lower()
+    go_helper = runtime_dir / "capture" / GO_CAPTURE_HELPER_NAME
+    mitm_helper = runtime_dir / "mitmproxy" / MITM_CAPTURE_HELPER_NAME
+    mitm_addon = runtime_dir / "mitmproxy" / "addon.py"
+    if selected == "mitmproxy":
+        return mitm_helper, mitm_addon
+    if selected == "go":
+        return go_helper, mitm_addon
+    if go_helper.is_file():
+        return go_helper, mitm_addon
+    return mitm_helper, mitm_addon
 
 
 class CaptureMode(StrEnum):
@@ -317,6 +356,7 @@ class ProxyStateConflictError(RuntimeError):
 
 
 __all__ = [
+    "CAPTURE_BACKEND_ENV",
     "CaptureConfig",
     "CaptureMode",
     "CaptureProcessPort",
@@ -324,6 +364,8 @@ __all__ = [
     "CertificatePort",
     "CertificateStatus",
     "FrameHandler",
+    "GO_CAPTURE_HELPER_NAME",
+    "MITM_CAPTURE_HELPER_NAME",
     "PlatformUnavailableError",
     "ProxyPort",
     "ProxySnapshot",
@@ -332,4 +374,6 @@ __all__ = [
     "RuntimePaths",
     "StatusHandler",
     "UpstreamProxy",
+    "is_go_capture_helper",
+    "resolve_bundled_capture_helper",
 ]

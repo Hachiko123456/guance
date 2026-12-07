@@ -10,7 +10,7 @@ from guance.presentation.viewmodel import GuanceViewModel
 def load_ui():
     app=QApplication.instance() or QApplication([])
     vm=GuanceViewModel()
-    engine=QQmlApplicationEngine(app)
+    engine=QQmlApplicationEngine()
     warnings=[]
     engine.warnings.connect(lambda items: warnings.extend(item.toString() for item in items))
     engine.rootContext().setContextProperty("viewModel", vm)
