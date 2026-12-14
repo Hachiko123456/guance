@@ -25,10 +25,85 @@ from guance.contracts import (
     decode_canonical_advice,
     validate_advice_for_view,
 )
+from guance.ports.model import DANKS_PROVIDERS
 from guance.ports.vision import ActionButtons, HandReading
 
 
 _WINDOW_LOSS_REASONS = frozenset({"waiting_window", "unavailable_window", "ambiguous_window"})
+TRANSIENT_BLUR_GRACE_SECONDS = 0.45
+FOCUS_RECOVERY_COOLDOWN_SECONDS = 600.0
+FOCUS_RECOVERY_IDLE_FALLBACK_SECONDS = 10.0
+FOCUS_RECOVERY_SETTLE_SECONDS = 0.15
+FOCUS_RECOVERY_PARK_DRIFT_PX = 12
+_TRANSIENT_SHELL_EXES = frozenset({
+    "textinputhost.exe",
+    "searchhost.exe",
+    "shellexperiencehost.exe",
+})
+
+
+def _default_describe_foreground(fg_hwnd: int, *, game_hwnd: int = 0) -> dict[str, object]:
+    from guance.infrastructure.windows.mouse_input import describe_foreground_window
+
+    return describe_foreground_window(fg_hwnd, game_hwnd=game_hwnd)
+
+
+def _default_point_hits_game(point: tuple[int, int], game_hwnd: int) -> bool:
+    from guance.infrastructure.windows.mouse_input import point_hits_window
+
+    return point_hits_window(point, game_hwnd)
+
+
+def _default_system_tick_ms() -> int | None:
+    from guance.infrastructure.windows.mouse_input import system_tick_ms
+
+    return system_tick_ms()
+
+
+def _is_transient_foreground_blur(fg_hwnd: int, fg_info: dict[str, object]) -> bool:
+    """Allow brief passive grace ONLY for fg==0 or non-overlapping Windows input/shell overlays."""
+    if bool(fg_info.get("fg_minimized", False)):
+        return False
+    if fg_hwnd <= 0 or bool(fg_info.get("fg_is_zero", False)):
+        return True
+    exe = str(fg_info.get("fg_exe") or "").strip().lower()
+    if exe in _TRANSIENT_SHELL_EXES and not bool(fg_info.get("fg_overlaps_game", False)):
+        return True
+    return False
+
+
+def _is_recoverable_wechat_host_blur(fg_info: dict[str, object]) -> bool:
+    """Gate 1 & Gate 3: strict WeChatAppEx Chrome_WidgetWin_0 non-topmost whitelist."""
+    if bool(fg_info.get("fg_minimized", False)) or bool(fg_info.get("fg_is_zero", False)):
+        return False
+    if bool(fg_info.get("fg_topmost", False)):
+        return False
+    exe = str(fg_info.get("fg_exe") or "").strip().lower()
+    cls = str(fg_info.get("fg_class") or "").strip()
+    return exe == "wechatappex.exe" and cls == "Chrome_WidgetWin_0"
+
+
+def _fg_event_fields(fg_info: dict[str, object]) -> dict[str, object]:
+    fields: dict[str, object] = {}
+    summary = str(fg_info.get("summary") or "").strip()
+    if summary:
+        fields["pause_detail"] = summary[:160]
+    for skey in ("fg_exe", "fg_class", "fg_size"):
+        val = str(fg_info.get(skey) or "").strip()
+        if val:
+            fields[skey] = val[:64]
+    for bkey in (
+        "fg_same_pid",
+        "fg_overlaps_game",
+        "fg_is_zero",
+        "fg_minimized",
+        "fg_topmost",
+        "fg_has_title",
+        "fg_owned_by_game",
+    ):
+        if bkey in fg_info:
+            fields[bkey] = bool(fg_info.get(bkey))
+    return fields
 
 
 def _foreground_hwnd() -> int:
@@ -60,6 +135,10 @@ def _refocus_window(hwnd: int) -> bool:
 
         if not win32gui.IsWindow(hwnd) or win32gui.IsIconic(hwnd):
             return False
+        try:
+            win32gui.BringWindowToTop(hwnd)
+        except Exception:
+            pass
         win32gui.SetForegroundWindow(hwnd)
         return int(win32gui.GetForegroundWindow() or 0) == hwnd
     except Exception:
@@ -139,6 +218,11 @@ class AutoPlaySession(QObject):
         foreground_fn=_foreground_hwnd,
         own_window_fn=_is_own_process_window,
         refocus_fn=_refocus_window,
+        describe_foreground_fn=_default_describe_foreground,
+        unattended_check_fn=None,
+        point_hits_game_fn=_default_point_hits_game,
+        input_tick_fn=_default_system_tick_ms,
+        clock_fn=monotonic,
         cursor_pos_fn=_physical_cursor_pos,
         hand_diagnoser=None,
         settlement_diagnoser=None,
@@ -174,6 +258,11 @@ class AutoPlaySession(QObject):
         self._foreground_fn = foreground_fn
         self._own_window_fn = own_window_fn
         self._refocus_fn = refocus_fn
+        self._describe_foreground_fn = describe_foreground_fn
+        self._unattended_check_fn = unattended_check_fn
+        self._point_hits_game_fn = point_hits_game_fn
+        self._input_tick_fn = input_tick_fn
+        self._clock_fn = clock_fn
         self._cursor_pos_fn = cursor_pos_fn
         self._incident_store = incident_store
         self._event_callback = event_callback
@@ -183,6 +272,14 @@ class AutoPlaySession(QObject):
         self._running = False
         self._awaiting_initial_foreground = False
         self._last_game_hwnd = 0
+        self._last_park_pos: tuple[int, int] | None = None
+        self._last_own_input_tick: int | None = None
+        self._focus_recovered_games: set[tuple[str, str]] = set()
+        self._last_focus_recovery_at = 0.0
+        self._transient_blur_since = 0.0
+        self._transient_blur_info: dict[str, object] = {}
+        self._last_pause_fg_info: dict[str, object] = {}
+        self._last_pause_turn_key: tuple[str, str, int] | None = None
         self._last_ref_miss_at = 0.0
         self._last_settlement_diag_at = 0.0
         self._last_turn_wait_diag_at = 0.0
@@ -281,6 +378,10 @@ class AutoPlaySession(QObject):
         snap = self._engine.snapshot()
         with self._gate:
             self._awaiting_initial_foreground = bool(snap.get("enabled") is True)
+            self._transient_blur_since = 0.0
+            self._transient_blur_info = {}
+            self._last_pause_fg_info = {}
+            self._last_pause_turn_key = None
             self._next = None
             self._last_rematch_watch_frame = None
             self._last_ack_watch_frame = None
@@ -317,6 +418,8 @@ class AutoPlaySession(QObject):
         self._engine.pause("window_lost", detail)
         with self._gate:
             self._awaiting_initial_foreground = False
+            self._transient_blur_since = 0.0
+            self._transient_blur_info = {}
             self._last_game_hwnd = 0
             self._next = None
             self._last_rematch_watch_frame = None
@@ -403,10 +506,188 @@ class AutoPlaySession(QObject):
         self._engine.pause("hotkey_stop")
         with self._gate:
             self._awaiting_initial_foreground = False
+            self._transient_blur_since = 0.0
+            self._transient_blur_info = {}
+            self._last_pause_fg_info = {}
+            self._last_pause_turn_key = None
             self._next = None
             self._last_rematch_watch_frame = None
             self._last_ack_watch_frame = None
         self._publish()
+
+    def _safe_describe_foreground(self, fg: int, game_hwnd: int) -> dict[str, object]:
+        raw: object = None
+        fn = self._describe_foreground_fn
+        if callable(fn):
+            try:
+                raw = fn(fg, game_hwnd=game_hwnd)
+            except TypeError:
+                try:
+                    raw = fn(fg)
+                except Exception:
+                    raw = None
+            except Exception:
+                raw = None
+        if isinstance(raw, dict):
+            fg_is_zero = bool(raw.get("fg_is_zero", fg <= 0))
+            fg_exe = str(raw.get("fg_exe") or "").strip()[:64]
+            fg_class = str(raw.get("fg_class") or "").strip()[:64]
+            fg_size = str(raw.get("fg_size") or "").strip()[:32]
+            fg_same_pid = bool(raw.get("fg_same_pid", False))
+            fg_overlaps_game = bool(raw.get("fg_overlaps_game", False))
+            fg_minimized = bool(raw.get("fg_minimized", False))
+            fg_topmost = bool(raw.get("fg_topmost", False))
+            fg_has_title = bool(raw.get("fg_has_title", False))
+            fg_owned_by_game = bool(raw.get("fg_owned_by_game", False))
+            summary = str(raw.get("summary") or "").strip()[:160]
+        else:
+            fg_is_zero = fg <= 0
+            fg_exe = ""
+            fg_class = ""
+            fg_size = ""
+            fg_same_pid = False
+            fg_overlaps_game = False
+            fg_minimized = False
+            fg_topmost = False
+            fg_has_title = False
+            fg_owned_by_game = False
+            summary = ""
+        if not summary:
+            if fg_minimized:
+                summary = "游戏窗口已最小化"
+            elif fg_is_zero:
+                summary = "fg=0(无前台窗口)"
+            else:
+                parts = [f"fg={fg_exe}" if fg_exe else "fg=unknown"]
+                if fg_class:
+                    parts.append(f"cls={fg_class}")
+                if fg_size:
+                    parts.append(f"sz={fg_size}")
+                if fg_topmost:
+                    parts.append("topmost")
+                if fg_owned_by_game:
+                    parts.append("owned")
+                if fg_same_pid:
+                    parts.append("same_pid")
+                if fg_overlaps_game:
+                    parts.append("overlap")
+                summary = "|".join(parts)[:140]
+        return {
+            "fg_is_zero": fg_is_zero,
+            "fg_exe": fg_exe,
+            "fg_class": fg_class,
+            "fg_size": fg_size,
+            "fg_same_pid": fg_same_pid,
+            "fg_overlaps_game": fg_overlaps_game,
+            "fg_minimized": fg_minimized,
+            "fg_topmost": fg_topmost,
+            "fg_has_title": fg_has_title,
+            "fg_owned_by_game": fg_owned_by_game,
+            "summary": summary,
+        }
+
+    def _is_unattended_for_recovery(self) -> bool:
+        """Gate 2: fail-closed proof that no human moved mouse or pressed keys."""
+        if self._unattended_check_fn is not None:
+            try:
+                return bool(self._unattended_check_fn())
+            except Exception:
+                return False
+        if sys.platform != "win32":
+            return False
+        try:
+            from guance.infrastructure.windows import mouse_input
+
+            if mouse_input.check_user_interrupt(None):
+                return False
+            with self._gate:
+                last_park = self._last_park_pos
+                last_own_tick = self._last_own_input_tick
+            if last_park is not None:
+                cur_pos = self._cursor_pos_fn() if self._cursor_pos_fn is not None else None
+                if cur_pos is None:
+                    return False
+                if (
+                    max(abs(int(cur_pos[0]) - last_park[0]), abs(int(cur_pos[1]) - last_park[1]))
+                    > FOCUS_RECOVERY_PARK_DRIFT_PX
+                ):
+                    return False
+            if last_own_tick is not None:
+                touched = mouse_input.human_input_since_tick(last_own_tick, grace_ms=400)
+                if touched is not False:
+                    return False
+            else:
+                idle_s = mouse_input.last_input_idle_seconds()
+                if idle_s is None or idle_s < FOCUS_RECOVERY_IDLE_FALLBACK_SECONDS:
+                    return False
+            return True
+        except Exception:
+            return False
+
+    def _try_recover_wechat_host_focus(
+        self,
+        plan: ClickPlan,
+        hwnd: int,
+        fg_info: dict[str, object],
+        *,
+        layout: str,
+    ) -> bool:
+        """Attempt 6-gate safe refocus ONLY for unattended WeChatAppEx sibling focus steal."""
+        # Gate 1 & Gate 3: strict WeChatAppEx Chrome_WidgetWin_0 non-topmost whitelist
+        if not _is_recoverable_wechat_host_blur(fg_info):
+            return False
+        if self._refocus_fn is None or not plan.points:
+            return False
+        # Gate 4: anti-loop circuit breaker (max 1/game and max 1 per 10 minutes)
+        game_key = (str(plan.turn_key[0]), str(plan.turn_key[1]))
+        now_t = self._clock_fn()
+        with self._gate:
+            if game_key in self._focus_recovered_games:
+                return False
+            if (
+                self._last_focus_recovery_at > 0.0
+                and now_t - self._last_focus_recovery_at < FOCUS_RECOVERY_COOLDOWN_SECONDS
+            ):
+                return False
+        # Gate 2: unattended physical-input proof (never fight human mouse/keyboard)
+        if not self._is_unattended_for_recovery():
+            return False
+        # Gate 5: safe focus handback + topmost WindowFromPoint hit verification
+        try:
+            ok = bool(self._refocus_fn(hwnd))
+        except Exception:
+            return False
+        if not ok or self._foreground_fn() != hwnd:
+            return False
+        hit_fn = self._point_hits_game_fn
+        if not callable(hit_fn):
+            return False
+        try:
+            for pt in plan.points:
+                if not bool(hit_fn(pt, hwnd)):
+                    return False
+        except Exception:
+            return False
+        # Gate 6: drop stale frames, roll back unattempted plan, require fresh visual verification
+        with self._gate:
+            if len(self._focus_recovered_games) >= 128:
+                self._focus_recovered_games.clear()
+            self._focus_recovered_games.add(game_key)
+            self._last_focus_recovery_at = now_t
+            self._transient_blur_since = 0.0
+            self._transient_blur_info = {}
+            self._next = None
+        self._engine.defer_plan_for_refocus(plan, settle_seconds=FOCUS_RECOVERY_SETTLE_SECONDS)
+        self._emit_event(
+            "autoplay_focus_recovered",
+            kind=plan.kind,
+            layout=layout,
+            session_id=plan.turn_key[0],
+            game_id=plan.turn_key[1],
+            state_version=plan.turn_key[2],
+            **_fg_event_fields(fg_info),
+        )
+        return True
 
     @Slot()
     def _poll(self) -> None:
@@ -417,7 +698,40 @@ class AutoPlaySession(QObject):
                 self._engine.pause("hotkey_stop")
                 with self._gate:
                     self._awaiting_initial_foreground = False
+                    self._transient_blur_since = 0.0
+                    self._transient_blur_info = {}
                     self._next = None
+        if self._state.get("enabled"):
+            with self._gate:
+                blur_since = self._transient_blur_since
+                blur_info = dict(self._transient_blur_info)
+                target_hwnd = self._last_game_hwnd
+            if blur_since > 0.0 and target_hwnd > 0:
+                fg = self._foreground_fn()
+                if fg == target_hwnd:
+                    with self._gate:
+                        self._transient_blur_since = 0.0
+                        self._transient_blur_info = {}
+                    self._emit_event(
+                        "autoplay_focus_grace",
+                        reason="recovered",
+                        **_fg_event_fields(blur_info),
+                    )
+                    self._engine.set_waiting_foreground(False)
+                elif self._own_window_fn(fg):
+                    with self._gate:
+                        self._transient_blur_since = 0.0
+                        self._transient_blur_info = {}
+                elif self._clock_fn() - blur_since >= TRANSIENT_BLUR_GRACE_SECONDS:
+                    fg_info = self._safe_describe_foreground(fg, target_hwnd)
+                    with self._gate:
+                        self._transient_blur_since = 0.0
+                        self._transient_blur_info = {}
+                        self._last_pause_fg_info = fg_info
+                    self._engine.pause(
+                        "window_not_foreground",
+                        detail=str(fg_info.get("summary") or ""),
+                    )
         self._engine.tick()
         self._publish()
 
@@ -428,6 +742,12 @@ class AutoPlaySession(QObject):
             self._last_logged_pause_count = pauses
             with self._gate:
                 self._awaiting_initial_foreground = False
+                self._transient_blur_since = 0.0
+                self._transient_blur_info = {}
+                fg_info = dict(self._last_pause_fg_info)
+                self._last_pause_fg_info = {}
+                pause_tk = self._last_pause_turn_key
+                self._last_pause_turn_key = None
                 view = self._active_view
                 watch_frame = self._last_rematch_watch_frame
                 self._last_rematch_watch_frame = None
@@ -436,6 +756,13 @@ class AutoPlaySession(QObject):
             session_id = view.session_id if view is not None else ""
             game_id = view.game_id if view is not None else ""
             state_version = int(view.state_version) if view is not None else 0
+            if pause_tk is not None:
+                if not session_id and pause_tk[0]:
+                    session_id = str(pause_tk[0])
+                if not game_id and pause_tk[1]:
+                    game_id = str(pause_tk[1])
+                if state_version <= 0 and int(pause_tk[2]) > 0:
+                    state_version = int(pause_tk[2])
             if not game_id:
                 sid, gid, _ph, _hl = self._vm.autoplay_game_state()
                 session_id = session_id or sid
@@ -465,13 +792,18 @@ class AutoPlaySession(QObject):
                     state_version=a_sv if a_gid else state_version,
                     size=a_size,
                 )
-            self._emit_event(
-                "autoplay_paused",
-                reason=pause_reason,
-                session_id=session_id,
-                game_id=game_id,
-                state_version=state_version,
-            )
+            pause_event_fields: dict[str, object] = {
+                "reason": pause_reason,
+                "session_id": session_id,
+                "game_id": game_id,
+                "state_version": state_version,
+            }
+            if pause_reason in {"window_not_foreground", "guard_closed"} and fg_info:
+                pause_event_fields.update(_fg_event_fields(fg_info))
+            pause_detail = str(current.get("last_pause_detail") or "").strip()
+            if pause_detail and "pause_detail" not in pause_event_fields:
+                pause_event_fields["pause_detail"] = pause_detail[:160]
+            self._emit_event("autoplay_paused", **pause_event_fields)
         if current != self._state:
             self._state = current
             self.changed.emit()
@@ -492,6 +824,14 @@ class AutoPlaySession(QObject):
             if not active:
                 with self._gate:
                     self._awaiting_initial_foreground = False
+                    self._transient_blur_since = 0.0
+                    self._transient_blur_info = {}
+                    self._last_pause_fg_info = {}
+                    self._last_pause_turn_key = None
+                    self._last_park_pos = None
+                    self._last_own_input_tick = None
+                    self._focus_recovered_games.clear()
+                    self._last_focus_recovery_at = 0.0
                     self._last_game_hwnd = 0
                     self._next = None
                     self._last_rematch_watch_frame = None
@@ -596,7 +936,7 @@ class AutoPlaySession(QObject):
                 result.key != turn
                 or not vm.matches_hand_view(view)
                 or result.status != "ready"
-                or result.provider != "danks_v3"
+                or result.provider not in DANKS_PROVIDERS
                 or not result.candidates
             ):
                 raise ValueError("stale or ineligible advice")
@@ -706,27 +1046,73 @@ class AutoPlaySession(QObject):
                     now_mono = monotonic()
                     if now_mono - self._last_ref_miss_at >= 5.0:
                         self._last_ref_miss_at = now_mono
-                        self._emit_event("autoplay_window_ref_miss", width=size[0], height=size[1])
+                        reason_fn = getattr(self._window_ref, "last_error", None)
+                        reason = ""
+                        if callable(reason_fn):
+                            try:
+                                reason = str(reason_fn() or "")
+                            except Exception:
+                                reason = ""
+                        fields: dict[str, object] = {"width": size[0], "height": size[1]}
+                        if reason:
+                            fields["reason"] = reason
+                        self._emit_event("autoplay_window_ref_miss", **fields)
                     continue
 
                 with self._gate:
                     self._last_game_hwnd = int(hwnd)
                     awaiting_fg = self._awaiting_initial_foreground
+                    blur_since = self._transient_blur_since
+                    blur_info = dict(self._transient_blur_info)
                 need_autoplay_action = (
                     need_play or need_no_double or need_settlement or need_rematch_watch
                 )
                 if need_autoplay_action:
                     fg = self._foreground_fn()
                     if fg == hwnd:
-                        if awaiting_fg:
+                        if awaiting_fg or blur_since > 0.0:
                             with self._gate:
                                 self._awaiting_initial_foreground = False
+                                self._transient_blur_since = 0.0
+                                self._transient_blur_info = {}
+                            if blur_since > 0.0:
+                                self._emit_event(
+                                    "autoplay_focus_grace",
+                                    reason="recovered",
+                                    **_fg_event_fields(blur_info),
+                                )
                         self._engine.set_waiting_foreground(False)
                     elif self._own_window_fn(fg):
+                        if blur_since > 0.0:
+                            with self._gate:
+                                self._transient_blur_since = 0.0
+                                self._transient_blur_info = {}
                         self._engine.set_waiting_foreground(True)
                         if not need_seat_confirm:
                             continue
                         need_play = need_no_double = need_settlement = need_rematch_watch = False
+                    elif blur_since > 0.0:
+                        fg_info = self._safe_describe_foreground(fg, hwnd)
+                        if (
+                            _is_transient_foreground_blur(fg, fg_info)
+                            and self._clock_fn() - blur_since < TRANSIENT_BLUR_GRACE_SECONDS
+                        ):
+                            self._engine.set_waiting_foreground(True)
+                            if not need_seat_confirm:
+                                continue
+                            need_play = need_no_double = need_settlement = need_rematch_watch = False
+                        else:
+                            with self._gate:
+                                self._transient_blur_since = 0.0
+                                self._transient_blur_info = {}
+                                self._last_pause_fg_info = fg_info
+                            self._engine.pause(
+                                "window_not_foreground",
+                                detail=str(fg_info.get("summary") or ""),
+                            )
+                            if not need_seat_confirm:
+                                continue
+                            need_play = need_no_double = need_settlement = need_rematch_watch = False
                     else:
                         if awaiting_fg:
                             with self._gate:
@@ -760,10 +1146,9 @@ class AutoPlaySession(QObject):
                             ly = int(cur_pos[1]) - int(window.rect[1])
                             if 0 <= lx < size[0] and 0 <= ly < size[1]:
                                 local_cursor = (lx, ly)
-                    detect_fn = getattr(
-                        self._settlement_detector,
-                        "detect_for_autoplay",
-                        self._settlement_detector.detect,
+                    detect_fn = (
+                        getattr(self._settlement_detector, "detect_for_autoplay", None)
+                        or self._settlement_detector.detect
                     )
                     try:
                         settlement_scene = detect_fn(rgb, cursor_pos=local_cursor)
@@ -1056,9 +1441,50 @@ class AutoPlaySession(QObject):
         fg = self._foreground_fn()
         if fg != hwnd:
             if self._own_window_fn(fg):
+                with self._gate:
+                    self._transient_blur_since = 0.0
+                    self._transient_blur_info = {}
                 self._engine.defer_plan_for_own_window(plan)
                 return
-            self._engine.complete_plan(plan, ok=False, error="window_not_foreground", attempted=False)
+            fg_info = self._safe_describe_foreground(fg, hwnd)
+            if self._try_recover_wechat_host_focus(plan, hwnd, fg_info, layout=layout):
+                return
+            if _is_transient_foreground_blur(fg, fg_info):
+                now_t = self._clock_fn()
+                first_defer = False
+                with self._gate:
+                    if self._transient_blur_since <= 0.0:
+                        self._transient_blur_since = now_t
+                        self._transient_blur_info = fg_info
+                        first_defer = True
+                    elapsed = now_t - self._transient_blur_since
+                if elapsed < TRANSIENT_BLUR_GRACE_SECONDS:
+                    if first_defer:
+                        self._emit_event(
+                            "autoplay_focus_grace",
+                            reason="defer_transient",
+                            kind=plan.kind,
+                            layout=layout,
+                            session_id=plan.turn_key[0],
+                            game_id=plan.turn_key[1],
+                            state_version=plan.turn_key[2],
+                            **_fg_event_fields(fg_info),
+                        )
+                    self._engine.defer_plan_for_own_window(plan)
+                    return
+            with self._gate:
+                self._transient_blur_since = 0.0
+                self._transient_blur_info = {}
+                self._last_pause_fg_info = fg_info
+                self._last_pause_turn_key = plan.turn_key
+            summary = str(fg_info.get("summary") or "")
+            self._engine.complete_plan(
+                plan,
+                ok=False,
+                error="window_not_foreground",
+                attempted=False,
+                detail=summary,
+            )
             self._emit_event(
                 "autoplay_action",
                 kind=plan.kind,
@@ -1068,8 +1494,12 @@ class AutoPlaySession(QObject):
                 state_version=plan.turn_key[2],
                 ok=False,
                 error="window_not_foreground",
+                **_fg_event_fields(fg_info),
             )
             return
+        with self._gate:
+            self._transient_blur_since = 0.0
+            self._transient_blur_info = {}
         latest_ref = self._window_ref(hwnd, generation, size)
         if latest_ref != window:
             self._engine.complete_plan(plan, ok=False, error="window_changed", attempted=False)
@@ -1085,8 +1515,17 @@ class AutoPlaySession(QObject):
             )
             return
 
+        guard_fg_info: list[dict[str, object]] = []
+
         def guard() -> bool:
-            return self._engine.guard_plan(plan) and self._foreground_fn() == hwnd
+            if not self._engine.guard_plan(plan):
+                return False
+            cur_fg = self._foreground_fn()
+            if cur_fg != hwnd:
+                if not guard_fg_info:
+                    guard_fg_info.append(self._safe_describe_foreground(cur_fg, hwnd))
+                return False
+            return True
 
         rx, ry, rr, rb = window.rect
         rw, rh = max(1, rr - rx), max(1, rb - ry)
@@ -1100,7 +1539,16 @@ class AutoPlaySession(QObject):
             self._click_fn(plan.points, **click_kwargs)
         except Exception as exc:
             code = getattr(exc, "code", "") or "click_error"
-            self._engine.complete_plan(plan, ok=False, error=code, attempted=True)
+            extra_fg_fields: dict[str, object] = {}
+            detail_msg = ""
+            if guard_fg_info:
+                fg_info = guard_fg_info[0]
+                detail_msg = str(fg_info.get("summary") or "")
+                extra_fg_fields = _fg_event_fields(fg_info)
+                with self._gate:
+                    self._last_pause_fg_info = fg_info
+                    self._last_pause_turn_key = plan.turn_key
+            self._engine.complete_plan(plan, ok=False, error=code, attempted=True, detail=detail_msg)
             self._emit_event(
                 "autoplay_action",
                 kind=plan.kind,
@@ -1110,13 +1558,23 @@ class AutoPlaySession(QObject):
                 state_version=plan.turn_key[2],
                 ok=False,
                 error=code,
+                **extra_fg_fields,
             )
         else:
-            if plan.kind in ("play", "pass"):
-                with self._gate:
+            with self._gate:
+                self._last_park_pos = park_pos if self._click_supports_park_pos else None
+                if plan.kind in ("play", "pass"):
                     self._last_ack_watch_frame = None
                     self._next = None
             self._engine.complete_plan(plan, ok=True)
+            if callable(self._input_tick_fn):
+                try:
+                    own_tick = self._input_tick_fn()
+                except Exception:
+                    own_tick = None
+                if own_tick is not None:
+                    with self._gate:
+                        self._last_own_input_tick = int(own_tick)
             self._emit_event(
                 "autoplay_action",
                 kind=plan.kind,

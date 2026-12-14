@@ -35,6 +35,7 @@ DOUBLE_BUTTON_FALLBACK_SECONDS = 1.5
 ACK_TIMEOUT_SECONDS = 2.5
 SETTLEMENT_WAIT_TIMEOUT_SECONDS = 25.0
 REMATCH_NEW_GAME_TIMEOUT_SECONDS = 30.0
+TEAM_REMATCH_NEW_GAME_TIMEOUT_SECONDS = 65.0
 FRAME_MAX_AGE_SECONDS = 1.5
 
 ContinueMode = Literal["single", "count", "continuous"]
@@ -42,6 +43,7 @@ _CONTINUE_MODES = {"single", "count", "continuous"}
 _TERMINAL_PHASES = {"ended", "settled"}
 _EXIT_SCENE_REASONS = {"blocking_dialog", "replay", "lobby"}
 _DISMISSIBLE_POPUP_REASONS = {"settlement_ad_popup", "settlement_promo_popup"}
+_VERIFIED_SETTLEMENT_REASONS = frozenset({"verified_again", "verified_team_settlement"})
 
 _PAUSE_MESSAGES = {
     "user_stop": "已手动关闭自动出牌",
@@ -108,6 +110,7 @@ class ClickPlan:
     double_decision: str = ""
     double_reason: str = ""
     opening_strength: float | None = None
+    is_team_rematch: bool = False
 
 
 def _center_in_screen(window_rect: Box, local_box: Box) -> tuple[int, int]:
@@ -190,6 +193,7 @@ class AutoPlayEngine:
         self._settlement_since = 0.0
         self._awaiting_rematch_from: tuple[str, str] | None = None
         self._awaiting_rematch_since = 0.0
+        self._awaiting_rematch_is_team = False
         self._submitted: deque[tuple[str, str, int]] = deque(maxlen=256)
 
         # Counters.
@@ -205,6 +209,7 @@ class AutoPlayEngine:
         self._rematches = 0
         self._pauses = 0
         self._last_pause_reason = ""
+        self._last_pause_detail = ""
 
     def _mode_suffix(self) -> str:
         if self._continue_mode == "count" and self._game_limit > 0:
@@ -221,7 +226,12 @@ class AutoPlayEngine:
 
     def _settlement_wait_message(self) -> str:
         suffix = self._mode_suffix()
-        return f"本局已结束{suffix} · 等待「换桌」按钮"
+        return f"本局已结束{suffix} · 等待「换桌 / 换对手」按钮"
+
+    def _awaiting_new_game_message(self) -> str:
+        if self._awaiting_rematch_is_team:
+            return "已点击「换对手」，等待队友准备与新局发牌"
+        return "已点击「换桌」，等待下一局发牌"
 
     def set_double_mode(self, mode: str) -> None:
         with self._lock:
@@ -286,6 +296,8 @@ class AutoPlayEngine:
                 self._settlement_since = 0.0
                 self._awaiting_rematch_from = None
                 self._awaiting_rematch_since = 0.0
+                self._awaiting_rematch_is_team = False
+                self._last_pause_detail = ""
                 self._reset_turn_state()
                 if self._enabled:
                     self._enabled = False
@@ -315,6 +327,7 @@ class AutoPlayEngine:
             self._enabled = True
             self._stop_after_game = False
             self._last_pause_reason = ""
+            self._last_pause_detail = ""
             self._games_completed = 0
             self._completed_games.clear()
             self._arm_settled_key = (
@@ -323,6 +336,7 @@ class AutoPlayEngine:
             self._settlement_since = 0.0
             self._awaiting_rematch_from = None
             self._awaiting_rematch_since = 0.0
+            self._awaiting_rematch_is_team = False
             self._reset_turn_state()
             now = self._clock()
             self._frame_floor = now
@@ -421,7 +435,7 @@ class AutoPlayEngine:
                         self._message = f"{prefix}准备执行：{self._turn.label or self._turn.action}"
                 elif self._awaiting_rematch_from is not None:
                     self._phase = "awaiting_new_game"
-                    self._message = "已点击「换桌」，等待下一局发牌"
+                    self._message = self._awaiting_new_game_message()
                 elif (
                     self._continue_mode != "single"
                     and self._game_key is not None
@@ -446,6 +460,34 @@ class AutoPlayEngine:
             self._reset_turn_state()
             if self._enabled and self._running:
                 self.set_waiting_foreground(True)
+
+    def defer_plan_for_refocus(
+        self, plan: ClickPlan, *, settle_seconds: float = 0.15
+    ) -> None:
+        """Roll back an unattempted plan after verified focus handback and require fresh frames."""
+        with self._lock:
+            if self._in_flight != plan:
+                return
+            self._in_flight = None
+            self._rollback_unattempted_plan(plan)
+            preserved_select_attempts = self._select_attempts
+            self._reset_turn_state()
+            self._select_attempts = preserved_select_attempts
+            if self._enabled and self._running:
+                now = self._clock()
+                self._frame_floor = now + max(0.0, float(settle_seconds))
+                if self._turn is not None:
+                    self._phase = "waiting_frame"
+                    self._message = f"已恢复游戏前台 · 复核：{self._turn.label or self._turn.action}"
+                elif self._awaiting_rematch_from is not None:
+                    self._phase = "awaiting_new_game"
+                    self._message = self._awaiting_new_game_message()
+                elif self._game_phase in _TERMINAL_PHASES and self._continue_mode != "single":
+                    self._phase = "waiting_settlement"
+                    self._message = "已恢复游戏前台 · 重新确认结算按钮"
+                else:
+                    self._phase = "armed"
+                    self._message = self._armed_message()
 
     def _rollback_unattempted_plan(self, plan: ClickPlan) -> None:
         if plan.kind == "select":
@@ -489,12 +531,23 @@ class AutoPlayEngine:
         self._settlement_since = 0.0
         self._awaiting_rematch_from = None
         self._awaiting_rematch_since = 0.0
+        self._awaiting_rematch_is_team = False
         self._reset_turn_state()
         self._last_pause_reason = str(reason or "")
+        clean_detail = str(detail or "").strip()[:160]
+        self._last_pause_detail = clean_detail
         if reason != "user_stop":
             self._pauses += 1
         self._phase = "off" if reason == "user_stop" else "paused"
-        self._message = detail or _PAUSE_MESSAGES.get(reason, "自动出牌已暂停")
+        if clean_detail:
+            if reason == "window_not_foreground" and not clean_detail.startswith("大掼蛋"):
+                self._message = f"大掼蛋窗口未在前台（{clean_detail}），请切回前台后重新开启"
+            elif reason == "guard_closed" and not clean_detail.startswith("回合"):
+                self._message = f"回合或窗口状态已变更（{clean_detail}），已暂停"
+            else:
+                self._message = clean_detail
+        else:
+            self._message = _PAUSE_MESSAGES.get(reason, "自动出牌已暂停")
 
     def _reset_turn_state(self) -> None:
         self._stability.reset()
@@ -562,6 +615,7 @@ class AutoPlayEngine:
                 if self._awaiting_rematch_from is not None and new_key != self._awaiting_rematch_from:
                     self._awaiting_rematch_from = None
                     self._awaiting_rematch_since = 0.0
+                    self._awaiting_rematch_is_team = False
                     self._frame_floor = self._clock()
                     if self._enabled and self._turn is None:
                         self._phase = "armed"
@@ -817,8 +871,18 @@ class AutoPlayEngine:
                     self._pause("ack_timeout")
                     return
             if self._awaiting_rematch_from is not None:
-                if now - self._awaiting_rematch_since >= REMATCH_NEW_GAME_TIMEOUT_SECONDS:
-                    self._pause("rematch_timeout")
+                timeout_s = (
+                    TEAM_REMATCH_NEW_GAME_TIMEOUT_SECONDS
+                    if self._awaiting_rematch_is_team
+                    else REMATCH_NEW_GAME_TIMEOUT_SECONDS
+                )
+                if now - self._awaiting_rematch_since >= timeout_s:
+                    timeout_detail = (
+                        "已点击「换对手」但超时未收到新局发牌（可能队友未准备），已暂停"
+                        if self._awaiting_rematch_is_team
+                        else ""
+                    )
+                    self._pause("rematch_timeout", detail=timeout_detail)
                     return
             if (
                 self._settlement_since > 0.0
@@ -1071,7 +1135,7 @@ class AutoPlayEngine:
         )
         if (
             scene.kind != "settlement"
-            or scene.reason != "verified_again"
+            or scene.reason not in _VERIFIED_SETTLEMENT_REASONS
             or target_box is None
         ):
             self._last_rematch_box = None
@@ -1079,7 +1143,12 @@ class AutoPlayEngine:
             return None
         prev = self._last_rematch_box
         self._last_rematch_box = target_box
-        btn_label = "换桌" if scene.switch_button is not None else "再来一局"
+        is_team = scene.reason == "verified_team_settlement"
+        btn_label = (
+            ("换对手" if is_team else "换桌")
+            if scene.switch_button is not None
+            else "再来一局"
+        )
         now = self._clock()
         if not _boxes_close(prev, target_box):
             self._last_rematch_since = now
@@ -1095,7 +1164,7 @@ class AutoPlayEngine:
         point = _center_in_screen(obs.window_rect, target_box)
         turn_key = (*self._game_key, -2)
         req_key = (*self._game_key, -2, "rematch")
-        plan = ClickPlan("rematch", (point,), turn_key, req_key, btn_label)
+        plan = ClickPlan("rematch", (point,), turn_key, req_key, btn_label, is_team_rematch=is_team)
         self._in_flight = plan
         self._rematched_games.append(self._game_key)
         self._phase = "submitting"
@@ -1132,12 +1201,17 @@ class AutoPlayEngine:
             and self._game_key not in self._post_popup_rematched_games
             and now - self._awaiting_rematch_since >= REMATCH_STALE_RETRY_SECONDS
             and scene.kind == "settlement"
-            and scene.reason == "verified_again"
+            and scene.reason in _VERIFIED_SETTLEMENT_REASONS
             and target_box is not None
         ):
             prev = self._last_rematch_box
             self._last_rematch_box = target_box
-            btn_label = "换桌" if scene.switch_button is not None else "再来一局"
+            is_team = scene.reason == "verified_team_settlement"
+            btn_label = (
+                ("换对手" if is_team else "换桌")
+                if scene.switch_button is not None
+                else "再来一局"
+            )
             if not _boxes_close(prev, target_box):
                 self._last_rematch_since = now
                 self._phase = "confirming_settlement"
@@ -1152,7 +1226,7 @@ class AutoPlayEngine:
             point = _center_in_screen(obs.window_rect, target_box)
             turn_key = (*self._game_key, -2)
             req_key = (*self._game_key, -2, "rematch_retry")
-            plan = ClickPlan("rematch", (point,), turn_key, req_key, btn_label)
+            plan = ClickPlan("rematch", (point,), turn_key, req_key, btn_label, is_team_rematch=is_team)
             self._in_flight = plan
             self._post_popup_rematched_games.append(self._game_key)
             self._phase = "submitting"
@@ -1162,7 +1236,7 @@ class AutoPlayEngine:
         self._last_rematch_since = 0.0
         if self._phase == "confirming_settlement" and self._awaiting_rematch_from is not None:
             self._phase = "awaiting_new_game"
-            self._message = "已点击「换桌」，等待下一局发牌"
+            self._message = self._awaiting_new_game_message()
         return None
 
     def _step_pass(self, turn: TurnContext, obs: AutoPlayObservation) -> ClickPlan | None:
@@ -1255,7 +1329,13 @@ class AutoPlayEngine:
         return plan
 
     def complete_plan(
-        self, plan: ClickPlan, *, ok: bool, error: str = "", attempted: bool = True
+        self,
+        plan: ClickPlan,
+        *,
+        ok: bool,
+        error: str = "",
+        attempted: bool = True,
+        detail: str = "",
     ) -> None:
         """Report outcome of executing ClickPlan back to the state machine."""
         with self._lock:
@@ -1267,7 +1347,7 @@ class AutoPlayEngine:
                     self._rollback_unattempted_plan(plan)
                 else:
                     self._in_flight_popup_prev = None
-                self._pause(error or "click_error")
+                self._pause(error or "click_error", detail=detail)
                 return
             now = self._clock()
             if plan.kind == "select":
@@ -1296,6 +1376,7 @@ class AutoPlayEngine:
                         pass
                     self._awaiting_rematch_from = None
                     self._awaiting_rematch_since = 0.0
+                    self._awaiting_rematch_is_team = False
                     self._settlement_since = now
                     if self._enabled:
                         self._phase = "waiting_settlement"
@@ -1355,13 +1436,17 @@ class AutoPlayEngine:
                 self._last_rematch_since = 0.0
                 self._settlement_since = 0.0
                 self._awaiting_rematch_from = plan.turn_key[:2]
+                self._awaiting_rematch_is_team = bool(plan.is_team_rematch)
                 if not is_retry or self._awaiting_rematch_since <= 0.0:
                     self._awaiting_rematch_since = now
                 self._frame_floor = now + POST_SELECT_SETTLE_SECONDS
                 if self._enabled:
                     self._phase = "awaiting_new_game"
                     action_word = "已补点" if is_retry else "已点击"
-                    self._message = f"{action_word}「{plan.label or '换桌'}」，等待下一局发牌"
+                    if self._awaiting_rematch_is_team:
+                        self._message = f"{action_word}「{plan.label or '换对手'}」，等待队友准备与新局发牌"
+                    else:
+                        self._message = f"{action_word}「{plan.label or '换桌'}」，等待下一局发牌"
             else:
                 self._awaiting_turn = plan.turn_key
                 self._awaiting_kind = plan.kind
@@ -1409,6 +1494,7 @@ class AutoPlayEngine:
                 "rematches": self._rematches,
                 "pauses": self._pauses,
                 "last_pause_reason": self._last_pause_reason,
+                "last_pause_detail": self._last_pause_detail,
                 "games_completed": self._games_completed,
                 "auto_no_double": self._auto_no_double,
                 "double_mode": self._double_mode,

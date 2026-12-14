@@ -281,6 +281,108 @@ def test_real_lobby_animation_game_and_blocking_panels(index, number, reason):
     assert result.reason == reason and result.button is None
 
 
+def _paste_template(canvas: np.ndarray, key: str, *, dx: int = 0, dy: int = 0) -> None:
+    from guance.infrastructure.vision.rematch import _templates
+
+    patch = _templates()[key]
+    x, y, r, b = patch.box
+    px = patch.pixels
+    if px.ndim == 2:
+        px = np.repeat(px[:, :, None], 3, axis=2)
+    else:
+        px = cv2.resize(px, (r - x, b - y), interpolation=cv2.INTER_LINEAR)
+    canvas[y + dy:b + dy, x + dx:r + dx] = px
+
+
+def test_wechat_expanded_left_sidebar_1440x659_recovers_game_canvas():
+    """Expanded WeChat left sidebar (wider than 16:9 + 1px DWM border + 34px titlebar) recovers canvas."""
+    from guance.infrastructure.vision.rematch import _content_box
+
+    base = public_window(playing=True)[44:]
+    game = cv2.resize(base, (1109, 624), interpolation=cv2.INTER_AREA)
+    frame = np.full((659, 1440, 3), 240, np.uint8)
+    frame[0, :] = (133, 133, 133)  # 1px Windows DWM top border
+    frame[1:35, :] = (255, 255, 255)  # 34px white WeChat titlebar
+    frame[35:659, 0:331] = (232, 236, 242)  # WeChat expanded left "福利" sidebar
+    frame[35:659, 331:1440] = game
+
+    assert _content_box(frame) == (331, 35, 1440, 659)
+    scene = DETECTOR.detect_for_autoplay(frame)
+    assert scene == Scene("playing", room_name=MIDDLE.name, base_score=4000, reason="venue_visible")
+
+    # Also verify real local incident JPEGs when present on this machine.
+    inc_dir = Path("local_data/diagnostics/autoplay_incidents")
+    for fname in (
+        "20261212-161808-settlement_wait_stalled-game-0001-v-2-001.jpg",
+        "20261212-162751-settlement_wait_stalled-game-0002-v-2-002.jpg",
+    ):
+        p = inc_dir / fname
+        if p.is_file():
+            real_rgb = cv2.cvtColor(cv2.imread(str(p)), cv2.COLOR_BGR2RGB)
+            res = DETECTOR.detect_for_autoplay(real_rgb)
+            assert res.kind == "settlement"
+            assert res.reason == "verified_again"
+            assert res.switch_button is not None
+
+
+def test_team_settlement_detects_switch_opponent_and_rejects_non_blue_cta():
+    """Duo team settlement ('换对手' blue pill + '再来一局' orange pill) returns verified_team_settlement."""
+    # Real settlement surface is bright lit blue-white (non-dimmed, so _blocked() stays False).
+    canvas = np.full((648, 1152, 3), (170, 200, 232), np.uint8)
+    _paste_template(canvas, "review", dx=31, dy=10)
+    _paste_template(canvas, "replay_link", dx=26, dy=10)
+    _paste_template(canvas, "again_face", dx=23, dy=-1)
+    from guance.infrastructure.vision.rematch import _templates
+
+    for ch in ("再", "来", "一", "局"):
+        p = _templates()[ch]
+        x, y, r, b = p.box
+        roi = canvas[y - 1:b - 1, x + 23:r + 23].astype(np.float32)
+        cur_g = cv2.cvtColor(roi.astype(np.uint8), cv2.COLOR_RGB2GRAY).astype(np.float32)
+        scale = (p.pixels.astype(np.float32) + 1.0) / np.maximum(cur_g + 1.0, 20.0)
+        canvas[y - 1:b - 1, x + 23:r + 23] = np.clip(roi * scale[:, :, None], 0, 255).astype(np.uint8)
+
+    # Paint sky-blue left pill ('换对手') + dark-navy strokes + shifted '换' glyph at dx=-40, dy=1.
+    canvas[536:586, 285:519] = (126, 174, 244)
+    # Add dark-navy glyph ink inside [319:481, 538:583] representing '对' and '手'
+    canvas[546:574, 392:418] = (24, 52, 102)
+    canvas[546:574, 434:460] = (24, 52, 102)
+    # Recolor the '换' glyph cleanly onto the sky-blue pill
+    huan_box = _templates()["换"].box
+    hx1, hy1, hx2, hy2 = huan_box[0] - 40, huan_box[1] + 1, huan_box[2] - 40, huan_box[3] + 1
+    huan_g = _templates()["换"].pixels
+    huan_rgb = np.full((hy2 - hy1, hx2 - hx1, 3), (126, 174, 244), np.uint8)
+    dark_mask = huan_g < 140
+    huan_rgb[dark_mask] = (24, 52, 102)
+    canvas[hy1:hy2, hx1:hx2] = huan_rgb
+
+    scene = DETECTOR.detect_for_autoplay(canvas)
+    assert scene.kind == "settlement"
+    assert scene.reason == "verified_team_settlement"
+    assert scene.switch_button is not None
+    assert scene.button is not None
+    assert scene.switch_button[2] < scene.button[0]
+
+    # Fail-closed safety: turning the left pill orange/gold MUST NOT match verified_team_settlement!
+    orange_canvas = canvas.copy()
+    orange_canvas[536:586, 285:519] = (238, 148, 36)
+    orange_canvas[hy1:hy2, hx1:hx2][dark_mask] = (92, 48, 12)
+    rejected = DETECTOR.detect_for_autoplay(orange_canvas)
+    assert rejected.reason != "verified_team_settlement"
+
+
+def test_team_waiting_ready_screen_returns_playing_not_exit_scene():
+    """Shifted teammate indicator + ticket/cap terms ('已准备，等待队友准备') stays safely in playing."""
+    canvas = np.full((648, 1152, 3), (26, 152, 128), np.uint8)
+    _paste_template(canvas, "teammate", dx=4, dy=-8)
+    _paste_template(canvas, "ticket_label", dx=0, dy=0)
+    _paste_template(canvas, "cap_label", dx=0, dy=0)
+
+    scene = DETECTOR.detect_for_autoplay(canvas)
+    assert scene.kind == "playing"
+    assert scene.reason == "team_waiting_ready"
+
+
 @pytest.mark.skipif(os.environ.get("GUANCE_REMATCH_SWEEP") != "1",
                     reason="explicit 4 Hz chronological replay of private OBS files")
 @pytest.mark.parametrize("index", range(6))

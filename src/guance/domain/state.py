@@ -19,6 +19,7 @@ from guance.public_state_contract import (
 )
 from guance.domain.card_counter import count_visible_cards
 from guance.domain.cards import card_parts, validate_deck
+from guance.domain.table_economics import compute_table_economics
 from guance.domain.win_stats import classify_room_tag
 from guance.domain.events import (
     UNCONFIRMED_SEAT, ActionEvent, DealEvent, InformationalEvent,
@@ -121,6 +122,7 @@ class GameState:
         self._reported_seat_snapshot: tuple[int, ...] | None = None
         self._reported_values: tuple[float, ...] | None = None
         self._reported_flag: int | None = None
+        self._double_timeline: list[dict[str, object]] = []
         # Pure numeric room/telemetry metadata; never model inputs or opponent hands.
         self._room_ticket: int | None = None
         self._room_base_score: int | None = None
@@ -159,6 +161,7 @@ class GameState:
         other._exchange_card_locations = self._exchange_card_locations.copy()
         other._hosted_actions_by_seat = self._hosted_actions_by_seat.copy()
         other._bombs_by_seat = self._bombs_by_seat.copy()
+        other._double_timeline = [dict(item) for item in self._double_timeline]
         other._settlement_metrics = (
             dict(self._settlement_metrics) if self._settlement_metrics is not None else None
         )
@@ -355,6 +358,16 @@ class GameState:
         self._reported_seat_snapshot = event.reported_seat_snapshot
         self._reported_values = event.reported_values
         self._reported_flag = event.reported_flag
+        if event.reported_seat_snapshot is not None and len(self._double_timeline) < 16:
+            step_entry: dict[str, object] = {
+                "seat_snapshot": list(event.reported_seat_snapshot),
+            }
+            if event.reported_actor_seat is not None and event.reported_actor_seat in range(4):
+                step_entry["seat"] = int(event.reported_actor_seat)
+                step_entry["mult"] = int(event.reported_seat_snapshot[event.reported_actor_seat])
+            if event.reported_values is not None:
+                step_entry["reported_values"] = list(event.reported_values)
+            self._double_timeline.append(step_entry)
 
     def apply_action(self, event: ActionEvent) -> None:
         candidate = self.clone()
@@ -953,6 +966,46 @@ class GameState:
                 ),
                 "reported_flag": self._reported_flag,
             },
+            "table_economics": compute_table_economics(
+                my_seat=self.my_seat,
+                seat_double_multipliers=(
+                    self._settlement_metrics.get("seat_double_multipliers")
+                    if self._settlement_metrics is not None else None
+                ),
+                live_seat_snapshot=self._reported_seat_snapshot,
+                room_ticket=self._room_ticket,
+                room_base_score=(
+                    self._room_base_score
+                    if self._room_base_score is not None
+                    else (self._settlement_metrics.get("base_score") if self._settlement_metrics is not None else None)
+                ),
+                room_cap=self._room_cap,
+                seat_bean_deltas=(
+                    self._settlement_metrics.get("seat_bean_deltas")
+                    if self._settlement_metrics is not None else None
+                ),
+                seat_settlement_flags=(
+                    self._settlement_metrics.get("seat_settlement_flags")
+                    if self._settlement_metrics is not None else None
+                ),
+                grade_multiplier=(
+                    self._settlement_metrics.get("grade_multiplier")
+                    if self._settlement_metrics is not None else None
+                ),
+                table_multiplier=(
+                    self._settlement_metrics.get("table_multiplier")
+                    if self._settlement_metrics is not None else None
+                ),
+                double_factor=(
+                    self._settlement_metrics.get("double_factor")
+                    if self._settlement_metrics is not None else None
+                ),
+                server_duration_s=(
+                    self._settlement_metrics.get("server_duration_s")
+                    if self._settlement_metrics is not None else None
+                ),
+                double_timeline=self._double_timeline,
+            ).to_dict(),
         }
 
     def observation(self, session_id: str, captured_at: float) -> GameObservation | None:

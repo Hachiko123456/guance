@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import shutil
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -24,6 +25,7 @@ from guance.contracts import (
     CanonicalAdviceResult, EngineUpdate, ModelLifecycleState, ModelStatusSnapshot,
     PublicRecommendationRequestV2, SourceFrame,
 )
+from guance.domain.cards import CardCodecError, card_label
 from guance.domain.session import AggregateParser, SessionEngine
 from guance.domain.win_stats import MatchRecord
 from guance.diagnostics import DiagnosticLog
@@ -45,7 +47,7 @@ from guance.application.stats_telemetry_coordinator import (
 from guance.application.trusted_replay import project_trusted_replay_facts
 from guance.application.runtime.service import RuntimeOptions
 from guance.ports.capture import RuntimePaths
-from guance.ports.model import ActiveSelectionDTO, ModelBackendError, ModelCatalogPort, ModelClientFactory
+from guance.ports.model import ActiveSelectionDTO, DANKS_PROVIDERS, ModelBackendError, ModelCatalogPort, ModelClientFactory
 
 # Test/embedding compatibility hook; production supplies factories from bootstrap.
 TrainingDataRecorder = None
@@ -97,6 +99,8 @@ class GuanceController:
                  confirmed_decision_projector: Callable[..., Any] | None = None,
                  catalog: ModelCatalogPort | None = None,
                  win_stats_store: Any | None = None,
+                 data_transfer_service: Any | None = None,
+                 replay_recorder: Any | None = None,
                  initial_packaged_model: Path | None = None,
                  recover_paused_on_next_deal: bool = False,
                  session_id: str = "desktop",
@@ -125,6 +129,16 @@ class GuanceController:
         self._catalog = catalog
         self._strategy_metadata_provider = strategy_metadata_provider
         self._win_stats = win_stats_store if win_stats_store is not None else _InMemoryWinStats()
+        self._data_transfer = data_transfer_service
+        self._replay_recorder = replay_recorder
+        self._data_transfer_lock = threading.Lock()
+        self._data_transfer_busy = False
+        self._data_transfer_feedback = ""
+        self._data_transfer_tone = "neutral"
+        if self._data_transfer is not None:
+            setter = getattr(self._data_transfer, "set_active_capture_dir_provider", None)
+            if callable(setter):
+                setter(self._active_capture_session_dir)
         self._stats_coordinator = StatsTelemetryCoordinator(
             store=self._win_stats,
             viewmodel=self.viewmodel,
@@ -237,6 +251,7 @@ class GuanceController:
         self._attach_signals()
         self._refresh_catalog_ui()
         self._publish_win_stats()
+        self._publish_data_transfer()
         self.viewmodel.set_debug_capture_enabled(
             bool(self.preferences.get("debug_capture_enabled", False))
         )
@@ -475,12 +490,13 @@ class GuanceController:
         autoplay_double: int = 0,
         episode_id: str = "",
         capture_rel_path: str = "",
+        replay_rel_path: str = "",
         strategy_snapshot: str = "",
     ) -> MatchRecord | None:
         coord = getattr(self, "_stats_coordinator", None)
         if coord is None:
             return None
-        return coord.record_from_table(
+        recorded = coord.record_from_table(
             table,
             started_at=started_at,
             model_id=model_id,
@@ -495,14 +511,26 @@ class GuanceController:
             deferred_turns=deferred_turns,
             episode_id=episode_id,
             capture_rel_path=capture_rel_path,
+            replay_rel_path=replay_rel_path,
             strategy_snapshot=strategy_snapshot,
         )
+        if recorded is not None and self._data_transfer is not None:
+            self._publish_data_transfer()
+        return recorded
 
     def record_autoplay_event(self, event: str, payload: Mapping[str, Any] | None = None) -> None:
         """Record privacy-safe auto-play lifecycle/action/pause diagnostics and turn telemetry."""
         coord = getattr(self, "_stats_coordinator", None)
         if coord is not None:
             coord.record_autoplay_event(event, payload)
+        rec = getattr(self, "_replay_recorder", None)
+        if rec is not None and not getattr(self.viewmodel, "demoMode", False):
+            obs_fn = getattr(rec, "observe_autoplay_event", None)
+            if callable(obs_fn):
+                try:
+                    obs_fn(event, payload)
+                except Exception:
+                    pass
 
     def _record_turn_telemetry(
         self,
@@ -516,7 +544,11 @@ class GuanceController:
         advice_status: str = "ready",
         defer_code: str = "",
         top1_kind: str = "",
+        top1_cards: str = "",
+        top1_labels: str = "",
         top1_score: float | None = None,
+        top1_top2_gap: float | None = None,
+        candidates_json: str = "",
         elapsed_ms: float | None = None,
     ) -> None:
         coord = getattr(self, "_stats_coordinator", None)
@@ -532,7 +564,11 @@ class GuanceController:
             advice_status=advice_status,
             defer_code=defer_code,
             top1_kind=top1_kind,
+            top1_cards=top1_cards,
+            top1_labels=top1_labels,
             top1_score=top1_score,
+            top1_top2_gap=top1_top2_gap,
+            candidates_json=candidates_json,
             elapsed_ms=elapsed_ms,
         )
 
@@ -546,12 +582,200 @@ class GuanceController:
 
     def clear_all_win_stats(self) -> None:
         self._stats_coordinator.clear_all()
+        if self._data_transfer is not None:
+            self._publish_data_transfer()
 
     def export_win_stats_csv(self) -> Path | None:
         return self._stats_coordinator.export_csv()
 
     def set_win_stats_room_filter(self, room_tag: str) -> None:
         self._stats_coordinator.set_room_filter(room_tag)
+
+    def set_win_stats_device_filter(self, device_key: str) -> None:
+        self._stats_coordinator.set_device_filter(device_key)
+
+    def _active_capture_session_dir(self) -> Path | None:
+        recorder = self._debug_recorder
+        if recorder is not None and getattr(recorder, "enabled", False):
+            return getattr(recorder, "session_dir", None)
+        return None
+
+    def _publish_data_transfer(
+        self,
+        *,
+        busy: bool | None = None,
+        feedback: str | None = None,
+        feedback_tone: str | None = None,
+    ) -> None:
+        apply_fn = getattr(self.viewmodel, "apply_data_transfer", None)
+        if not callable(apply_fn):
+            return
+        if feedback is not None:
+            self._data_transfer_feedback = feedback
+        if feedback_tone is not None:
+            self._data_transfer_tone = feedback_tone
+        if busy is not None:
+            self._data_transfer_busy = busy
+        svc = self._data_transfer
+        if svc is None:
+            apply_fn({
+                "available": False,
+                "busy": False,
+                "feedback": self._data_transfer_feedback,
+                "feedback_tone": self._data_transfer_tone,
+            })
+            return
+        try:
+            summary = dict(svc.status_summary())
+        except Exception:
+            summary = {}
+        summary.update({
+            "available": True,
+            "busy": self._data_transfer_busy,
+            "feedback": self._data_transfer_feedback,
+            "feedback_tone": self._data_transfer_tone,
+        })
+        apply_fn(summary)
+
+    def rename_device(self, new_name: str) -> None:
+        svc = self._data_transfer
+        if svc is None:
+            return
+        try:
+            ident = svc.rename_device(new_name)
+        except Exception as exc:
+            self.log.write("device_rename_failed", level="ERROR", message=type(exc).__name__)
+            self._publish_data_transfer(feedback="设备名称保存失败", feedback_tone="danger")
+            return
+        rec = getattr(self, "_replay_recorder", None)
+        if rec is not None:
+            set_id = getattr(rec, "set_device_identity", None)
+            if callable(set_id):
+                try:
+                    set_id(ident.device_id, ident.device_name)
+                except Exception:
+                    pass
+        self._publish_data_transfer(
+            feedback=f"设备名称已更新为：{ident.device_name}（{ident.short_id}）",
+            feedback_tone="success",
+        )
+        self._publish_win_stats()
+
+    def export_data_bundle(
+        self,
+        incremental: bool = True,
+        include_incidents: bool = False,
+        include_hand_cases: bool = False,
+    ) -> None:
+        svc = self._data_transfer
+        if svc is None:
+            self._publish_data_transfer(feedback="当前存储模式不支持数据包导出", feedback_tone="warning")
+            return
+        with self._data_transfer_lock:
+            if self._data_transfer_busy:
+                return
+            self._data_transfer_busy = True
+        mode_text = "增量" if incremental else "全量"
+        self._publish_data_transfer(busy=True, feedback=f"正在打包{mode_text}数据包，请稍候…", feedback_tone="info")
+
+        def _worker() -> None:
+            try:
+                try:
+                    res = svc.export_bundle(
+                        incremental=bool(incremental),
+                        include_incidents=bool(include_incidents),
+                        include_hand_cases=bool(include_hand_cases),
+                    )
+                except TypeError:
+                    res = svc.export_bundle(incremental=bool(incremental))
+                msg = str(res.get("message") or f"{mode_text}导出完成")
+                tone = "neutral" if res.get("empty") else "success"
+                self.log.write(
+                    "data_bundle_exported",
+                    mode=str(res.get("mode", "")),
+                    empty=bool(res.get("empty", False)),
+                    archive_name=str(res.get("archive_name", "")),
+                )
+                self.viewmodel.append_log({
+                    "level": "INFO",
+                    "code": "DATA_BUNDLE_EXPORTED",
+                    "message": msg,
+                })
+                with self._data_transfer_lock:
+                    self._data_transfer_busy = False
+                self._publish_data_transfer(busy=False, feedback=msg, feedback_tone=tone)
+            except Exception as exc:
+                self.log.write("data_bundle_export_failed", level="ERROR", message=str(exc)[:200])
+                with self._data_transfer_lock:
+                    self._data_transfer_busy = False
+                self._publish_data_transfer(
+                    busy=False,
+                    feedback=f"导出失败：{exc}",
+                    feedback_tone="danger",
+                )
+
+        threading.Thread(target=_worker, name="guance-data-export", daemon=True).start()
+
+    def import_data_bundles(self, paths: list[str]) -> None:
+        svc = self._data_transfer
+        if svc is None:
+            self._publish_data_transfer(feedback="当前存储模式不支持数据包导入", feedback_tone="warning")
+            return
+        clean_paths = [str(p).strip() for p in (paths or []) if str(p).strip()]
+        if not clean_paths:
+            return
+        with self._data_transfer_lock:
+            if self._data_transfer_busy:
+                return
+            self._data_transfer_busy = True
+        self._publish_data_transfer(
+            busy=True,
+            feedback=f"正在校验并合并 {len(clean_paths)} 个数据包…",
+            feedback_tone="info",
+        )
+
+        def _worker() -> None:
+            try:
+                res = svc.import_bundles(clean_paths)
+                msg = str(res.get("message") or "导入完成")
+                ok = bool(res.get("ok", False))
+                totals = res.get("totals") or {}
+                self.log.write(
+                    "data_bundles_imported",
+                    ok=ok,
+                    bundles_ok=int(totals.get("bundles_ok", 0) or 0),
+                    bundles_failed=int(totals.get("bundles_failed", 0) or 0),
+                    matches_added=int(totals.get("matches_added", 0) or 0),
+                    matches_updated=int(totals.get("matches_updated", 0) or 0),
+                    matches_skipped=int(totals.get("matches_skipped", 0) or 0),
+                )
+                self.viewmodel.append_log({
+                    "level": "INFO" if ok else "WARNING",
+                    "code": "DATA_BUNDLES_IMPORTED",
+                    "message": msg,
+                })
+                with self._data_transfer_lock:
+                    self._data_transfer_busy = False
+                self._publish_data_transfer(
+                    busy=False,
+                    feedback=msg,
+                    feedback_tone="success" if ok else "danger",
+                )
+                self._publish_win_stats()
+            except Exception as exc:
+                self.log.write("data_bundles_import_failed", level="ERROR", message=str(exc)[:200])
+                with self._data_transfer_lock:
+                    self._data_transfer_busy = False
+                self._publish_data_transfer(
+                    busy=False,
+                    feedback=f"导入失败：{exc}",
+                    feedback_tone="danger",
+                )
+
+        threading.Thread(target=_worker, name="guance-data-import", daemon=True).start()
+
+    def open_exports_directory(self) -> None:
+        self.open_export_directory()
 
     def _attach_signals(self) -> None:
         self.viewmodel.startRequested.connect(self.start)
@@ -596,6 +820,18 @@ class GuanceController:
             self.viewmodel.winStatsExportRequested.connect(self.export_win_stats_csv)
         if hasattr(self.viewmodel, "winStatsRoomFilterRequested"):
             self.viewmodel.winStatsRoomFilterRequested.connect(self.set_win_stats_room_filter)
+        if hasattr(self.viewmodel, "winStatsDeviceFilterRequested"):
+            self.viewmodel.winStatsDeviceFilterRequested.connect(self.set_win_stats_device_filter)
+        if hasattr(self.viewmodel, "dataExportOptionsRequested"):
+            self.viewmodel.dataExportOptionsRequested.connect(self.export_data_bundle)
+        elif hasattr(self.viewmodel, "dataExportRequested"):
+            self.viewmodel.dataExportRequested.connect(self.export_data_bundle)
+        if hasattr(self.viewmodel, "dataImportRequested"):
+            self.viewmodel.dataImportRequested.connect(self.import_data_bundles)
+        if hasattr(self.viewmodel, "deviceNameChangeRequested"):
+            self.viewmodel.deviceNameChangeRequested.connect(self.rename_device)
+        if hasattr(self.viewmodel, "openExportsDirRequested"):
+            self.viewmodel.openExportsDirRequested.connect(self.open_exports_directory)
 
     def refresh_catalog(self) -> None:
         with self._lock:
@@ -1009,28 +1245,57 @@ class GuanceController:
             paths, on_frame=self._on_frame, on_status=self._on_runtime_status,
             options=options, diagnostics=diagnostics)
 
+    @staticmethod
+    def _allocate_ephemeral_loopback_port(fallback: int = 18080) -> int:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            probe.bind(("127.0.0.1", 0))
+            return int(probe.getsockname()[1])
+        except OSError:
+            return fallback
+        finally:
+            probe.close()
+
     def _ensure_certificate_material(self) -> None:
-        """Start the helper briefly so mitmproxy creates its per-install CA.
+        """Start the helper briefly so the capture runtime creates its per-install CA.
 
         This never changes Windows proxy settings. Trust is installed only later
         by RuntimeService after the user has explicitly consented.
         """
+        conf = self.paths["cert_dir"]
+        cert = conf / "mitmproxy-ca-cert.cer"
+        ca_key = conf / "mitmproxy-ca.pem"
+        if cert.is_file() and cert.stat().st_size > 128 and ca_key.is_file() and ca_key.stat().st_size > 128:
+            return
         options = self._mode_options()
         helper = options.helper_path
         if helper is None or not helper.is_file():
             raise RuntimeError("采集组件未安装")
-        conf = self.paths["cert_dir"]
         conf.mkdir(parents=True, exist_ok=True)
+        port = self._allocate_ephemeral_loopback_port()
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-        process = subprocess.Popen([str(helper), "--mode", "regular", "--listen-host", "127.0.0.1",
-                                    "--listen-port", "18080", "--set", f"confdir={conf}",
-                                    "--quiet"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                   creationflags=flags)
+        process = subprocess.Popen(
+            [
+                str(helper),
+                "--mode", "regular",
+                "--listen-host", "127.0.0.1",
+                "--listen-port", str(port),
+                "--set", f"confdir={conf}",
+                "--quiet",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=flags,
+        )
         try:
             deadline = time.monotonic() + 8
             while time.monotonic() < deadline:
-                cert = conf / "mitmproxy-ca-cert.cer"
-                if cert.is_file():
+                if (
+                    cert.is_file()
+                    and cert.stat().st_size > 128
+                    and ca_key.is_file()
+                    and ca_key.stat().st_size > 128
+                ):
                     return
                 if process.poll() is not None:
                     raise RuntimeError("采集组件无法生成本机证书")
@@ -1039,8 +1304,10 @@ class GuanceController:
         finally:
             if process.poll() is None:
                 process.terminate()
-                try: process.wait(timeout=2)
-                except subprocess.TimeoutExpired: process.kill()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
 
     @staticmethod
     def _certificate_summary(state: str, message: str = "") -> str:
@@ -1099,6 +1366,12 @@ class GuanceController:
                 "certificate_fingerprint": str(certificate.get("fingerprint", "")),
             }
             if not result.get("ok"):
+                self.log.write(
+                    "certificate_prepare_rejected",
+                    level="ERROR",
+                    state=certificate_state,
+                    message=str(result.get("message", "证书初始化失败"))[:200],
+                )
                 self._status({"phase":"error","busy":False,
                               "error_message":result.get("message","证书初始化失败"),
                               "detail":self._certificate_summary(certificate_state, certificate_message),
@@ -1172,6 +1445,12 @@ class GuanceController:
             else:
                 self._close_debug_recorder()
                 self._close_training_recorder()
+                self.log.write(
+                    "runtime_start_rejected",
+                    level="ERROR",
+                    error_code=str(result.get("error_code", "")),
+                    message=str(result.get("message", "采集启动失败"))[:200],
+                )
                 self._status({"phase":"error","running":False,"connected":False,"busy":False,"error_message":result.get("message","采集启动失败"),"detail":"当前无法安全启动采集。"})
         except Exception as exc:
             self._rematch_capture(False)
@@ -1868,6 +2147,15 @@ class GuanceController:
                 self.viewmodel.clear_advice("局面已切换，等待新局推荐。")
             elif self._autoplay_currently_enabled():
                 self._current_game_autoplay_used = True
+            if isinstance(table, dict):
+                rec = getattr(self, "_replay_recorder", None)
+                if rec is not None and not getattr(self.viewmodel, "demoMode", False):
+                    obs_table_fn = getattr(rec, "observe_table", None)
+                    if callable(obs_table_fn):
+                        try:
+                            obs_table_fn(table, started_at=getattr(self, "_current_game_started_at", ""))
+                        except Exception:
+                            pass
             if not is_information:
                 with self._lock:
                     self._clear_recommendation_state_locked()
@@ -1896,6 +2184,28 @@ class GuanceController:
                     )
                     sid_for_stats = str(table.get("session_id", "") or "")
                     gid_for_stats = str(table.get("game_id", game_id) or game_id)
+                    ep_id_for_stats = self._episode_id_for_game(sid_for_stats, gid_for_stats)
+                    cap_rel_for_stats = self._capture_rel_path_for_game(gid_for_stats)
+                    replay_rel_for_stats = ""
+                    rec = getattr(self, "_replay_recorder", None)
+                    if rec is not None:
+                        fin_fn = getattr(rec, "finalize_game", None)
+                        if callable(fin_fn):
+                            try:
+                                replay_rel_for_stats = str(
+                                    fin_fn(
+                                        table,
+                                        started_at=getattr(self, "_current_game_started_at", ""),
+                                        model_id=model_id,
+                                        model_version=model_version,
+                                        model_sha256=model_sha256,
+                                        capture_rel_path=cap_rel_for_stats,
+                                        episode_id=ep_id_for_stats,
+                                    )
+                                    or ""
+                                )
+                            except Exception:
+                                replay_rel_for_stats = ""
                     recorded = self._record_win_stats_from_table(
                         table,
                         started_at=getattr(self, "_current_game_started_at", ""),
@@ -1909,8 +2219,9 @@ class GuanceController:
                         autoplay_double=d_double,
                         autoplay_pauses=d_pauses,
                         deferred_turns=self._current_game_deferred_turns,
-                        episode_id=self._episode_id_for_game(sid_for_stats, gid_for_stats),
-                        capture_rel_path=self._capture_rel_path_for_game(gid_for_stats),
+                        episode_id=ep_id_for_stats,
+                        capture_rel_path=cap_rel_for_stats,
+                        replay_rel_path=replay_rel_for_stats,
                         strategy_snapshot=self._current_strategy_snapshot_for_stats(),
                     )
                     if recorded is not None:
@@ -1929,6 +2240,8 @@ class GuanceController:
                     elif state_phase == "settled":
                         # Refresh UI snapshot after settled backfill (beans, room, final ranks, plays).
                         self._publish_win_stats()
+                        if self._data_transfer is not None:
+                            self._publish_data_transfer()
                 self.viewmodel.clear_advice("本局已结束，等待下一局。")
                 ui_phase = state_phase
                 detail = "本局已结算，等待下一局。" if state_phase == "settled" else "本局已结束，等待结算或下一局。"
@@ -2003,7 +2316,7 @@ class GuanceController:
         if not isinstance(model, ModelService) or model.status.get("model_status") != "ready":
             return False
         metadata = dict(model.status.metadata)
-        return metadata.get("provider") == "danks_v3"
+        return metadata.get("provider") in DANKS_PROVIDERS
 
     def _submit_public_advice(self, observation) -> None:
         """Public-view submission with verified facts when trusted replay confirms.
@@ -2036,7 +2349,7 @@ class GuanceController:
                 self._advice_pending[key] = int(getattr(observation, "state_version", 0))
                 self._record_advice_deferred(observation)
             return
-        if isinstance(self._model, ModelService) and self._model.selected_provider == "danks_v3":
+        if isinstance(self._model, ModelService) and self._model.selected_provider in DANKS_PROVIDERS:
             self._advice_pending[key] = None
             self.viewmodel.clear_advice("DanKS 正在加载，已记录当前回合。")
             return
@@ -2235,7 +2548,7 @@ class GuanceController:
         with self._lock:
             key = (wire.get("session_id"), wire.get("game_id"), wire.get("state_version"))
             if self._active_advice_key is None or key != self._active_advice_key or self.session.paused:
-                if isinstance(result, CanonicalAdviceResult) and result.provider == "danks_v3":
+                if isinstance(result, CanonicalAdviceResult) and result.provider in DANKS_PROVIDERS:
                     self._discarded_hand_advice(result, "stale_result")
                 return
             if self._table_game_key is not None and key[1] != self._table_game_key[1]:
@@ -2246,7 +2559,7 @@ class GuanceController:
                 wire = self._model_ui_payload(wire, generation)
                 if wire is None:
                     return
-            if wire.get("provider") == "danks_v3" and wire.get("status") != "ready":
+            if wire.get("provider") in DANKS_PROVIDERS and wire.get("status") != "ready":
                 messages = {
                     "MODEL_TIMEOUT": "本回合推理超时，等待下一回合。",
                     "MODEL_WORKER_EXITED": "DanKS 进程已退出，下个本人回合会重新启动模型。",
@@ -2270,7 +2583,7 @@ class GuanceController:
                 self._status(data)
             else:
                 self._model_ui(data, generation)
-        if wire.get("provider") == "danks_v3":
+        if wire.get("provider") in DANKS_PROVIDERS:
             self.log.write("advice_result", game_id=key[1], state_version=key[2],
                            result_status=wire.get("status", ""), error_code=wire.get("error_code", ""))
         turn_view = (
@@ -2290,19 +2603,106 @@ class GuanceController:
             elapsed_ms = None if raw_elapsed is None else float(raw_elapsed)
         except (TypeError, ValueError):
             elapsed_ms = None
+        cleaned_candidates: list[dict[str, Any]] = []
+        cand_scores: list[float | None] = []
+        if isinstance(candidates, list):
+            for c_idx, c_item in enumerate(candidates[:5], start=1):
+                if not isinstance(c_item, Mapping):
+                    continue
+                c_codes: list[int] = []
+                c_labels: list[str] = []
+                raw_cards = c_item.get("cards")
+                if isinstance(raw_cards, (list, tuple)):
+                    for c_val in raw_cards:
+                        if isinstance(c_val, int) and not isinstance(c_val, bool):
+                            try:
+                                c_labels.append(card_label(c_val))
+                                c_codes.append(c_val)
+                            except CardCodecError:
+                                continue
+                c_score: float | None = None
+                try:
+                    raw_cs = c_item.get("score")
+                    if raw_cs is not None and not isinstance(raw_cs, bool):
+                        fv = float(raw_cs)
+                        if fv == fv and abs(fv) != float("inf"):
+                            c_score = round(fv, 6)
+                except (TypeError, ValueError):
+                    c_score = None
+                cand_scores.append(c_score)
+                entry_c: dict[str, Any] = {
+                    "rank": int(c_item.get("rank", c_idx) or c_idx),
+                    "kind": str(c_item.get("kind", "") or "")[:48],
+                    "cards": c_codes,
+                    "labels": c_labels,
+                }
+                if c_score is not None:
+                    entry_c["score"] = c_score
+                cleaned_candidates.append(entry_c)
+        top1_cards_csv = ",".join(str(c) for c in cleaned_candidates[0]["cards"])[:200] if cleaned_candidates else ""
+        top1_labels_csv = " ".join(cleaned_candidates[0]["labels"])[:240] if cleaned_candidates else ""
+        top1_top2_gap: float | None = (
+            round(float(cand_scores[0]) - float(cand_scores[1]), 6)
+            if len(cand_scores) >= 2 and cand_scores[0] is not None and cand_scores[1] is not None
+            else None
+        )
+        candidates_json = (
+            json.dumps(cleaned_candidates, ensure_ascii=False, separators=(",", ":"))[:4096]
+            if cleaned_candidates
+            else ""
+        )
+        sid_t = str(key[0] or "")
+        gid_t = str(key[1] or "")
+        sv_t = int(key[2] or 0) if key[2] is not None else 0
+        trick_t = int(getattr(turn_view, "trick", 0) or 0) if turn_view is not None else 0
+        free_lead_t = bool(getattr(turn_view, "free_lead", False)) if turn_view is not None else False
+        hand_size_t = len(getattr(turn_view, "hand", ()) or ()) if turn_view is not None else 0
+        status_t = str(wire.get("status", "ready") or "ready")
+        defer_t = str(wire.get("error_code", "") or "")
+        top1_kind_t = str(top1.get("kind", "") or "")
         self._record_turn_telemetry(
-            session_id=str(key[0] or ""),
-            game_id=str(key[1] or ""),
-            state_version=int(key[2] or 0) if key[2] is not None else 0,
-            trick=int(getattr(turn_view, "trick", 0) or 0) if turn_view is not None else 0,
-            is_free_lead=bool(getattr(turn_view, "free_lead", False)) if turn_view is not None else False,
-            hand_size=len(getattr(turn_view, "hand", ()) or ()) if turn_view is not None else 0,
-            advice_status=str(wire.get("status", "ready") or "ready"),
-            defer_code=str(wire.get("error_code", "") or ""),
-            top1_kind=str(top1.get("kind", "") or ""),
+            session_id=sid_t,
+            game_id=gid_t,
+            state_version=sv_t,
+            trick=trick_t,
+            is_free_lead=free_lead_t,
+            hand_size=hand_size_t,
+            advice_status=status_t,
+            defer_code=defer_t,
+            top1_kind=top1_kind_t,
+            top1_cards=top1_cards_csv,
+            top1_labels=top1_labels_csv,
             top1_score=top1_score,
+            top1_top2_gap=top1_top2_gap,
+            candidates_json=candidates_json,
             elapsed_ms=elapsed_ms,
         )
+        rec = getattr(self, "_replay_recorder", None)
+        if rec is not None and not getattr(self.viewmodel, "demoMode", False):
+            obs_adv_fn = getattr(rec, "observe_advice", None)
+            if callable(obs_adv_fn):
+                try:
+                    m_id, m_ver, m_sha = self._current_model_identity_for_stats()
+                    obs_adv_fn(
+                        session_id=sid_t,
+                        game_id=gid_t,
+                        state_version=sv_t,
+                        trick=trick_t,
+                        is_free_lead=free_lead_t,
+                        hand_size=hand_size_t,
+                        model_id=m_id,
+                        model_version=m_ver,
+                        model_sha256=m_sha,
+                        advice_status=status_t,
+                        defer_code=defer_t,
+                        elapsed_ms=elapsed_ms,
+                        candidates=cleaned_candidates,
+                        top1_kind=top1_kind_t,
+                        top1_score=top1_score,
+                        top1_top2_gap=top1_top2_gap,
+                    )
+                except Exception:
+                    pass
         self._publish_win_stats()
 
     @staticmethod
@@ -2380,6 +2780,16 @@ class GuanceController:
             if generation is not None and getattr(self.viewmodel, "_phase", "") == "error":
                 ready.update({"phase": "waiting", "detail": "模型已就绪，等待当前局面。"})
             publish(ready)
+            if isinstance(metadata, Mapping) and metadata and not getattr(self.viewmodel, "demoMode", False):
+                coord = getattr(self, "_stats_coordinator", None)
+                upsert_fn = getattr(coord, "upsert_model_metadata", None)
+                if callable(upsert_fn):
+                    meta_copy = dict(metadata)
+                    if not str(meta_copy.get("model_id") or "").strip():
+                        m_id, _, _ = self._current_model_identity_for_stats()
+                        if m_id and m_id != "unknown":
+                            meta_copy["model_id"] = m_id
+                    upsert_fn(meta_copy)
             with self._lock:
                 if self._advice_pending:
                     self._flush_deferred_advice()

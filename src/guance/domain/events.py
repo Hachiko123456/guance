@@ -171,6 +171,7 @@ class InformationalEvent:
     reported_seat_snapshot: tuple[int, ...] | None = None
     reported_values: tuple[float, ...] | None = None
     reported_flag: int | None = None
+    reported_actor_seat: int | None = None
     # Pure numeric room fee/stake terms from 3000/3010 (ticket, base_score, cap).
     room_ticket: int | None = None
     room_base_score: int | None = None

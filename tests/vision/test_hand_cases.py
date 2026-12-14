@@ -711,3 +711,130 @@ def test_reopening_old_signed_case_rechecks_frames_slots_and_metadata(store, tmp
     assert m["latest"]["display"]["evidence_error"] == "invalid_slots"
     assert not m["published"] and all(SECRET.encode() not in part for part in members.values())
     assert all(22 not in r.get("target_slots", []) and 19 not in r.get("selected_slots", []) for r in rows)
+
+
+@pytest.mark.parametrize(
+    "model_version",
+    [
+        "danks_v4_schema_v2-v46-r2-iter02",
+        "danks_v4_schema_v2-v46-r2-iter03",
+    ],
+)
+def test_danks_v46_r2_model_versions_preserved_without_redaction(store, tmp_path, model_version):
+    raw = source()
+    v4_meta = {
+        "provider": "danks_v4",
+        "model_version": model_version,
+        "score_kind": "danks_v4_policy_logit",
+        "action_version": "danks_v4.action.v1",
+        "strategy": "danks-v4-full-action-set",
+        "backend": "onnx",
+        "runtime": "onnx",
+    }
+    raw["result"].update(
+        provider="danks_v4",
+        model_version=model_version,
+        score_kind="danks_v4_policy_logit",
+        metadata=dict(v4_meta),
+    )
+    for cand in raw["result"]["candidates"]:
+        cand.update(
+            score_kind="danks_v4_policy_logit",
+            metadata={"model_version": model_version},
+        )
+    store.observe(event("model_ready"), source=raw)
+    m, rows, saved, _ = inspect(store.export(store.mark(), tmp_path / f"{model_version}.zip"))
+    assert not m["inputs"]["result"].get("description_redacted")
+    assert saved["result"]["provider"] == "danks_v4"
+    assert saved["result"]["model_version"] == model_version
+    assert saved["result"]["metadata"]["model_version"] == model_version
+    assert all(c["metadata"]["model_version"] == model_version for c in saved["result"]["candidates"])
+    assert rows[0]["candidates"] == saved["result"]["candidates"]
+    validate_advice_for_view(
+        CanonicalPublicGameView.from_dict(saved["view"]),
+        decode_canonical_advice(saved["result"]),
+        declared_facts=DeclaredFacts.from_dict(saved["declared_facts"]),
+    )
+
+
+def test_unlisted_danks_v4_model_version_remains_redacted(store, tmp_path):
+    raw = source()
+    unlisted = "danks_v4_schema_v2-unlisted-secret"
+    raw["result"].update(
+        provider="danks_v4",
+        model_version=unlisted,
+        score_kind="danks_v4_policy_logit",
+        metadata={"provider": "danks_v4", "model_version": unlisted},
+    )
+    raw["result"]["candidates"][0]["metadata"] = {"model_version": unlisted}
+    store.observe(event("model_ready"), source=raw)
+    m, _, saved, members = inspect(store.export(store.mark(), tmp_path / "unlisted-v4.zip"))
+    assert m["inputs"]["result"]["description_redacted"] is True
+    assert saved["result"]["model_version"] == "unrecorded"
+    assert "model_version" not in saved["result"]["metadata"]
+    assert "model_version" not in saved["result"]["candidates"][0]["metadata"]
+    assert all(unlisted.encode() not in data for data in members.values())
+
+
+@pytest.mark.parametrize(
+    "model_version",
+    [
+        "danks_v5_schema_v3",
+        "danks_v5_schema_v3-v50-r4-iter03-a100",
+        "danks_v5_schema_v3-v51-dual-u0080",
+    ],
+)
+def test_danks_v5_model_versions_preserved_without_redaction(store, tmp_path, model_version):
+    raw = source()
+    v5_meta = {
+        "provider": "danks_v5",
+        "model_version": model_version,
+        "score_kind": "danks_v5_policy_logit",
+        "action_version": "danks_v5.action.v1",
+        "strategy": "danks-v5-full-action-set",
+        "backend": "onnx",
+        "runtime": "onnx",
+    }
+    raw["result"].update(
+        provider="danks_v5",
+        model_version=model_version,
+        score_kind="danks_v5_policy_logit",
+        metadata=dict(v5_meta),
+    )
+    for cand in raw["result"]["candidates"]:
+        cand.update(
+            score_kind="danks_v5_policy_logit",
+            metadata={"model_version": model_version},
+        )
+    store.observe(event("model_ready"), source=raw)
+    m, rows, saved, _ = inspect(store.export(store.mark(), tmp_path / f"{model_version}.zip"))
+    assert not m["inputs"]["result"].get("description_redacted")
+    assert saved["result"]["provider"] == "danks_v5"
+    assert saved["result"]["model_version"] == model_version
+    assert saved["result"]["metadata"]["model_version"] == model_version
+    assert all(c["metadata"]["model_version"] == model_version for c in saved["result"]["candidates"])
+    assert rows[0]["candidates"] == saved["result"]["candidates"]
+    validate_advice_for_view(
+        CanonicalPublicGameView.from_dict(saved["view"]),
+        decode_canonical_advice(saved["result"]),
+        declared_facts=DeclaredFacts.from_dict(saved["declared_facts"]),
+    )
+
+
+def test_unlisted_danks_v5_model_version_remains_redacted(store, tmp_path):
+    raw = source()
+    unlisted = "danks_v5_schema_v3-unlisted-secret"
+    raw["result"].update(
+        provider="danks_v5",
+        model_version=unlisted,
+        score_kind="danks_v5_policy_logit",
+        metadata={"provider": "danks_v5", "model_version": unlisted},
+    )
+    raw["result"]["candidates"][0]["metadata"] = {"model_version": unlisted}
+    store.observe(event("model_ready"), source=raw)
+    m, _, saved, members = inspect(store.export(store.mark(), tmp_path / "unlisted-v5.zip"))
+    assert m["inputs"]["result"]["description_redacted"] is True
+    assert saved["result"]["model_version"] == "unrecorded"
+    assert "model_version" not in saved["result"]["metadata"]
+    assert "model_version" not in saved["result"]["candidates"][0]["metadata"]
+    assert all(unlisted.encode() not in data for data in members.values())

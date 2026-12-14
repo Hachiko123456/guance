@@ -28,6 +28,7 @@ from guance.ports.capture import (
     RuntimePaths,
     StatusHandler,
     UpstreamProxy,
+    is_go_capture_helper,
 )
 
 
@@ -390,7 +391,7 @@ class RuntimeService:
                         return self._start_failure(
                             "HELPER_NOT_FOUND", "capture helper was not found"
                         )
-                    if not config.addon_path.is_file():
+                    if not is_go_capture_helper(config.helper_path) and not config.addon_path.is_file():
                         return self._start_failure("ADDON_NOT_FOUND", "capture addon was not found")
                 if self.options.scoped_proxy:
                     original = self._proxy.pac_snapshot()
@@ -608,8 +609,10 @@ class RuntimeService:
     def _prepare_scoped_proxy(
         self, config: CaptureConfig, original: ProxySnapshot,
     ) -> tuple[CaptureConfig, ProxySnapshot]:
-        if original.auto_config_url or (original.auto_detect and self._proxy.wpad_available()):
-            raise ProxyRoutingError("系统已启用其他代理脚本。为保留原网络配置，采集未启动。")
+        if original.auto_config_url:
+            raise ProxyRoutingError("系统已启用其他代理脚本（使用设置脚本）。为保留原网络配置，采集未启动。")
+        if original.auto_detect and self._proxy.wpad_available():
+            raise ProxyRoutingError("系统「自动检测设置」发现了网络代理脚本（WPAD）。请关闭 Windows 代理中的「自动检测设置」后重试。")
         routing = build_scoped_routing(original, config.allowed_hosts, config.listen_host, config.listen_port)
         mode = CaptureMode.UPSTREAM_HTTP if routing.upstream else CaptureMode.DIRECT
         config = replace(config, mode=mode, upstream=routing.upstream)

@@ -29,7 +29,84 @@ _WIDTH, _HEIGHT = 1152, 648
 _RESOURCE = "rematch_templates.json"
 _AGAIN_INTERIOR: Box = (650, 538, 811, 583)
 _SWITCH_INTERIOR: Box = (343, 538, 505, 583)
+_TEAM_SWITCH_INTERIOR: Box = (319, 538, 481, 583)
 _INSUFFICIENT = Scene("other", reason="insufficient_visual")
+
+
+def _team_autoplay_settlement(
+    gray: np.ndarray,
+    rgb: np.ndarray,
+    source: Box,
+    *,
+    cursor_box: Box | None = None,
+) -> Scene | None:
+    """Detect duo team-play settlement layout ('换对手' left blue pill + '再来一局' right orange pill)."""
+    review = (
+        _find_char_shift(gray, "review", 0.80, dx=40, dy=18) is not None
+        or _find_char_shift(gray, "review", 0.80, dx=40, dy=18, small_print=True) is not None
+    )
+    replay = (
+        _find_char_shift(gray, "replay_link", 0.80, dx=40, dy=18) is not None
+        or _find_char_shift(gray, "replay_link", 0.80, dx=40, dy=18, small_print=True) is not None
+    )
+    if not (review and replay):
+        return None
+    ag_shift = _coherent_button_shift(gray, ("再", "来", "一", "局"), cursor_box=cursor_box)
+    if ag_shift is None:
+        return None
+    if not _appearance(rgb, "again_face", cursor_box=cursor_box, shift=ag_shift):
+        return None
+    huan_shift = _find_char_shift(gray, "换", 0.83, dx=52, dy=8)
+    if huan_shift is None:
+        return None
+    dx_huan, dy_huan = huan_shift
+    if not (-52 <= dx_huan <= -20 and abs(dy_huan - ag_shift[1]) <= 6):
+        return None
+    pill_dx = dx_huan + 40
+    pill_dy = dy_huan
+    sx0, sy0, sr0, sb0 = _TEAM_SWITCH_INTERIOR
+    sx, sy, sr, sb = sx0 + pill_dx, sy0 + pill_dy, sr0 + pill_dx, sb0 + pill_dy
+    ax, ay, ar, ab = _AGAIN_INTERIOR
+    dx_ag, dy_ag = ag_shift
+    x, y, r, b = ax + dx_ag, ay + dy_ag, ar + dx_ag, ab + dy_ag
+    if sx < 0 or sy < 0 or sr > _WIDTH or sb > _HEIGHT or sr >= x - 20:
+        return None
+    pill = rgb[sy:sb, sx:sr].astype(np.int16)
+    keep = np.ones((sb - sy, sr - sx), dtype=bool)
+    if cursor_box is not None:
+        ix1, iy1 = max(sx, cursor_box[0]), max(sy, cursor_box[1])
+        ix2, iy2 = min(sr, cursor_box[2]), min(sb, cursor_box[3])
+        if ix2 > ix1 and iy2 > iy1:
+            keep[iy1 - sy:iy2 - sy, ix1 - sx:ix2 - sx] = False
+            if keep.mean() < 0.65:
+                keep[:] = True
+    pr, pg, pb = pill[:, :, 0][keep], pill[:, :, 1][keep], pill[:, :, 2][keep]
+    blue_ratio = float(((pb > 170) & (pg > 110) & (pb - pr > 40)).mean())
+    ink_ratio = float(((pr < 85) & (pg < 120) & (pb > 70)).mean())
+    orange_ratio = float(((pr > 180) & (pr - pb > 60)).mean())
+    if not (blue_ratio >= 0.55 and 0.06 <= ink_ratio <= 0.38 and orange_ratio < 0.02):
+        return None
+    if _replay_caption(rgb):
+        return Scene("other", reason="replay")
+    left, top, right, bottom = source
+    button = (
+        left + round(x * (right - left) / _WIDTH),
+        top + round(y * (bottom - top) / _HEIGHT),
+        left + round(r * (right - left) / _WIDTH),
+        top + round(b * (bottom - top) / _HEIGHT),
+    )
+    switch_button = (
+        left + round(sx * (right - left) / _WIDTH),
+        top + round(sy * (bottom - top) / _HEIGHT),
+        left + round(sr * (right - left) / _WIDTH),
+        top + round(sb * (bottom - top) / _HEIGHT),
+    )
+    return Scene(
+        "settlement",
+        button=button,
+        reason="verified_team_settlement",
+        switch_button=switch_button,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +123,44 @@ def _templates() -> dict[str, _Patch]:
         pixels = np.frombuffer(zlib.decompress(base64.b64decode(entry["data"])), np.uint8)
         result[key] = _Patch(tuple(entry["box"]), pixels.reshape(entry["shape"]))
     return result
+
+
+def _detect_titlebar_height(
+    rgb: np.ndarray, left: int, first: int, right: int, bottom: int
+) -> int:
+    """Detect WeChat light or dark window titlebar height on the right (game) half."""
+    width = right - left
+    avail_h = bottom - first
+    max_bar = min(int(avail_h * 0.16), 96)
+    if max_bar < 8 or width < 120:
+        return 0
+    x0 = left + width // 2
+    x1 = max(x0 + 16, right - 40)
+    if x1 > right:
+        x1 = right
+    strip = rgb[first:first + max_bar, x0:x1]
+    if strip.size == 0:
+        return 0
+    white_row = (strip.min(axis=2) > 211).mean(axis=1) > 0.72
+    dark_row = ((strip.max(axis=2) < 62) & (np.ptp(strip, axis=2) < 18)).mean(axis=1) > 0.75
+    start = -1
+    mask = None
+    # Windows DWM draws a 1-2px neutral window border above the titlebar at y=0.
+    for row_idx in range(min(3, len(white_row))):
+        if bool(white_row[row_idx]):
+            start = row_idx
+            mask = white_row
+            break
+        if bool(dark_row[row_idx]):
+            start = row_idx
+            mask = dark_row
+            break
+    if start < 0 or mask is None:
+        return 0
+    bar_h = start
+    while bar_h < len(mask) and bool(mask[bar_h]):
+        bar_h += 1
+    return bar_h if (bar_h - start) >= 12 else 0
 
 
 def _content_box(rgb: np.ndarray) -> Box | None:
@@ -68,9 +183,23 @@ def _content_box(rgb: np.ndarray) -> Box | None:
     width = right - left
     height = round(width * _HEIGHT / _WIDTH)
     top = bottom - height
-    if width < 480 or not -2 <= top - first <= height * 0.19:
+    if width < 480:
         return None
-    return left, max(first, top), right, bottom
+    if -2 <= top - first <= height * 0.19:
+        return left, max(first, top), right, bottom
+    # Expanded WeChat left sidebar (e.g. "福利" side panel) widens the outer window
+    # beyond 16:9 while keeping the 16:9 game canvas anchored bottom-right below the titlebar.
+    if top < first - 2:
+        avail_h = bottom - first
+        if avail_h < 240:
+            return None
+        bar_h = _detect_titlebar_height(rgb, left, first, right, bottom)
+        gh = avail_h - bar_h
+        gw = round(gh * _WIDTH / _HEIGHT)
+        sidebar_w = width - gw
+        if gw >= 480 and 20 < sidebar_w <= int(gw * 0.55) and 0 <= bar_h <= gh * 0.19:
+            return right - gw, first + bar_h, right, bottom
+    return None
 
 
 def _region(image: np.ndarray, box: Box) -> np.ndarray:
@@ -553,6 +682,82 @@ def _shifted_autoplay_settlement(
     return Scene("settlement", button=button, reason="verified_again", switch_button=switch_button)
 
 
+def _team_autoplay_settlement(
+    gray: np.ndarray,
+    rgb: np.ndarray,
+    source: Box,
+    *,
+    cursor_box: Box | None = None,
+) -> Scene | None:
+    """Detect duo team-play settlement layout ('换对手' left blue pill + '再来一局' right orange pill)."""
+    review = (
+        _find_char_shift(gray, "review", 0.80, dx=40, dy=18) is not None
+        or _find_char_shift(gray, "review", 0.80, dx=40, dy=18, small_print=True) is not None
+    )
+    replay = (
+        _find_char_shift(gray, "replay_link", 0.80, dx=40, dy=18) is not None
+        or _find_char_shift(gray, "replay_link", 0.80, dx=40, dy=18, small_print=True) is not None
+    )
+    if not (review and replay):
+        return None
+    ag_shift = _coherent_button_shift(gray, ("再", "来", "一", "局"), cursor_box=cursor_box)
+    if ag_shift is None:
+        return None
+    if not _appearance(rgb, "again_face", cursor_box=cursor_box, shift=ag_shift):
+        return None
+    huan_shift = _find_char_shift(gray, "换", 0.83, dx=52, dy=8)
+    if huan_shift is None:
+        return None
+    dx_huan, dy_huan = huan_shift
+    if not (-52 <= dx_huan <= -20 and abs(dy_huan - ag_shift[1]) <= 6):
+        return None
+    pill_dx = dx_huan + 40
+    pill_dy = dy_huan
+    sx0, sy0, sr0, sb0 = _TEAM_SWITCH_INTERIOR
+    sx, sy, sr, sb = sx0 + pill_dx, sy0 + pill_dy, sr0 + pill_dx, sb0 + pill_dy
+    ax, ay, ar, ab = _AGAIN_INTERIOR
+    dx_ag, dy_ag = ag_shift
+    x, y, r, b = ax + dx_ag, ay + dy_ag, ar + dx_ag, ab + dy_ag
+    if sx < 0 or sy < 0 or sr > _WIDTH or sb > _HEIGHT or sr >= x - 20:
+        return None
+    pill = rgb[sy:sb, sx:sr].astype(np.int16)
+    keep = np.ones((sb - sy, sr - sx), dtype=bool)
+    if cursor_box is not None:
+        ix1, iy1 = max(sx, cursor_box[0]), max(sy, cursor_box[1])
+        ix2, iy2 = min(sr, cursor_box[2]), min(sb, cursor_box[3])
+        if ix2 > ix1 and iy2 > iy1:
+            keep[iy1 - sy:iy2 - sy, ix1 - sx:ix2 - sx] = False
+            if keep.mean() < 0.65:
+                keep[:] = True
+    pr, pg, pb = pill[:, :, 0][keep], pill[:, :, 1][keep], pill[:, :, 2][keep]
+    blue_ratio = float(((pb > 170) & (pg > 110) & (pb - pr > 40)).mean())
+    ink_ratio = float(((pr < 85) & (pg < 120) & (pb > 70)).mean())
+    orange_ratio = float(((pr > 180) & (pr - pb > 60)).mean())
+    if not (blue_ratio >= 0.55 and 0.06 <= ink_ratio <= 0.38 and orange_ratio < 0.02):
+        return None
+    if _replay_caption(rgb):
+        return Scene("other", reason="replay")
+    left, top, right, bottom = source
+    button = (
+        left + round(x * (right - left) / _WIDTH),
+        top + round(y * (bottom - top) / _HEIGHT),
+        left + round(r * (right - left) / _WIDTH),
+        top + round(b * (bottom - top) / _HEIGHT),
+    )
+    switch_button = (
+        left + round(sx * (right - left) / _WIDTH),
+        top + round(sy * (bottom - top) / _HEIGHT),
+        left + round(sr * (right - left) / _WIDTH),
+        top + round(sb * (bottom - top) / _HEIGHT),
+    )
+    return Scene(
+        "settlement",
+        button=button,
+        reason="verified_team_settlement",
+        switch_button=switch_button,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _ModalCloseSpec:
     """Declarative specification for an authorized dismissible post-settlement modal."""
@@ -933,6 +1138,13 @@ class RematchDetector:
             if _matches(gray, "teammate", 0.72):
                 return Scene("playing", room_name=name, base_score=score,
                              reason="venue_visible" if name else "table_visible")
+            if _find_char_shift(gray, "teammate", 0.76, dx=10, dy=14) is not None:
+                wait_reason = (
+                    "team_waiting_ready"
+                    if (_matches(gray, "ticket_label", 0.80) and _matches(gray, "cap_label", 0.80))
+                    else ("venue_visible" if name else "table_visible")
+                )
+                return Scene("playing", room_name=name, base_score=score, reason=wait_reason)
         if _matches(gray, "share_replay") and _matches(gray, "go_match"):
             return Scene("other", reason="replay")
         cursor_box = _cursor_canvas_box(box, cursor_pos) if allow_ad_popup_close else None
@@ -950,6 +1162,9 @@ class RematchDetector:
                 shifted = _shifted_autoplay_settlement(gray, image, box, cursor_box=cursor_box)
                 if shifted is not None:
                     return shifted
+                team = _team_autoplay_settlement(gray, image, box, cursor_box=cursor_box)
+                if team is not None:
+                    return team
             return result
         if allow_ad_popup_close:
             popup = _settlement_ad_popup_close(gray, image, box)
@@ -961,6 +1176,9 @@ class RematchDetector:
             shifted = _shifted_autoplay_settlement(gray, image, box, cursor_box=cursor_box)
             if shifted is not None:
                 return shifted
+            team = _team_autoplay_settlement(gray, image, box, cursor_box=cursor_box)
+            if team is not None:
+                return team
         if _matches(gray, "classic_tile") and _matches(gray, "quick_start"):
             return Scene("other", reason="lobby")
         return _INSUFFICIENT

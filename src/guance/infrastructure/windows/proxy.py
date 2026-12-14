@@ -116,7 +116,10 @@ class WindowsProxyBackend:
             _global_free(address)
             return True
         error = ctypes.get_last_error()
-        if error == 12180:  # ERROR_WINHTTP_AUTODETECTION_FAILED
+        # WinHTTP codes indicating no reachable WPAD script on this network:
+        # 12180 AUTODETECTION_FAILED, 12007 NAME_NOT_RESOLVED, 12002 TIMEOUT,
+        # 12167 UNABLE_TO_DOWNLOAD_SCRIPT, 12178 AUTO_PROXY_SERVICE_ERROR.
+        if error in {12180, 12007, 12002, 12167, 12178}:
             return False
         raise ctypes.WinError(error)
 
@@ -262,14 +265,22 @@ class _WinInetPac:
 
     def snapshot(self) -> ProxySnapshot:
         flags, server, bypass, url = self._read()
-        if flags & self._PAC and not url:
+        pac_enabled = bool(flags & self._PAC)
+        if pac_enabled and not url:
             raise OSError("Active automatic proxy has no URL")
-        return ProxySnapshot(bool(flags & self._MANUAL), server, url, bool(flags & self._WPAD), bypass)
+        active_pac_url = url if pac_enabled else ""
+        return ProxySnapshot(
+            bool(flags & self._MANUAL),
+            server,
+            active_pac_url,
+            bool(flags & self._WPAD),
+            bypass,
+        )
 
     def set_url(self, url: str) -> None:
         flags, _, _, _ = self._read()
         values, options = self._options(self._FLAGS, self._PAC_URL)
-        values[0].value.number = (flags | self._PAC) if url else (flags & ~self._PAC)
+        values[0].value.number = (flags | self._PAC) if url else ((flags & ~self._PAC) or 1)
         text = ctypes.create_unicode_buffer(url)
         values[1].value.string = ctypes.cast(text, ctypes.c_void_p).value
         if not self._set(None, self._PER_CONNECTION, ctypes.byref(options), options.size):

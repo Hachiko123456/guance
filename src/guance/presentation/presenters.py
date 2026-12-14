@@ -148,7 +148,7 @@ def localize_error(value: Any, error_code: Any = "") -> str:
     if "certificate" in haystack or "capture ca" in haystack or "trusted" in haystack:
         return "本机证书尚未受信任。请点击“开始使用”，在授权框中勾选同意后继续；未授权不会修改网络。"
     if "helper" in haystack and "not found" in haystack:
-        return "未找到采集组件。请修复安装并确认 mitmdump.exe 已存在后重试。"
+        return "未找到采集组件。请修复安装并确认采集助手（guance-capture.exe / mitmdump.exe）已存在后重试。"
     if "addon" in haystack and "not found" in haystack:
         return "未找到采集规则文件。请修复安装后重试。"
     if "listener" in haystack or "port" in haystack:

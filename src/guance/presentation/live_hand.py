@@ -23,6 +23,7 @@ from guance.contracts import (
     validate_advice_for_view,
 )
 from guance.infrastructure.vision.recognition import FrameJob, FrameResult, LatestHandWorker
+from guance.ports.model import DANKS_PROVIDERS
 
 
 _MAX_FRAME_AGE = 1.5  # six missed 250 ms sampling intervals
@@ -189,7 +190,7 @@ class LiveHandPresenter(QObject):
                 declared_facts = DeclaredFacts.from_dict(declared_facts)
             if (not isinstance(view, CanonicalPublicGameView)
                     or not isinstance(result, CanonicalAdviceResult)
-                    or result.provider != "danks_v3" or result.key != view.key):
+                    or result.provider not in DANKS_PROVIDERS or result.key != view.key):
                 self.clear_context("invalid_context")
                 return
             identity = (*view.key, result.request_id)

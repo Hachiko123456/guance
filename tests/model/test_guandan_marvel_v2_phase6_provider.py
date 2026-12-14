@@ -257,8 +257,8 @@ class Block(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, Block())
 from guance.infrastructure.model.registry import default_registry
 registry = default_registry()
-# Phase 4 DanKS V3 integration added the danks_v3 provider family.
-assert set(registry._providers) == {'fabledan', 'guandan', 'builtin.guandan', 'guandan_marvel_v2', 'danks_v3'}
+# Phase 4+ DanKS V3/V4/V5 integrations added the danks_v3, danks_v4, and danks_v5 provider families.
+assert set(registry._providers) == {'fabledan', 'guandan', 'builtin.guandan', 'guandan_marvel_v2', 'danks_v3', 'danks_v4', 'danks_v5'}
 assert not any(name in sys.modules for name in ('torch', 'guandan_marvel', 'nanopokerlib'))
 assert 'guance.infrastructure.model.marvel_v2.runtime' not in sys.modules
 assert 'guance.infrastructure.model.marvel_v2.deployment_bundle' not in sys.modules

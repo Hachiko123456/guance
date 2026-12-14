@@ -19,6 +19,10 @@ Item {
     readonly property var byRoomList: (winStatsData && winStatsData.by_room) ? winStatsData.by_room : []
     readonly property string activeRoomFilter: (winStatsData && winStatsData.active_room_filter) ? String(winStatsData.active_room_filter) : ""
     readonly property string activeRoomLabel: (winStatsData && winStatsData.active_room_label) ? String(winStatsData.active_room_label) : "全部场次"
+    readonly property var deviceOptions: (winStatsData && winStatsData.device_options) ? winStatsData.device_options : []
+    readonly property string activeDeviceFilter: (winStatsData && winStatsData.active_device_filter) ? String(winStatsData.active_device_filter) : "local"
+    readonly property string activeDeviceLabel: (winStatsData && winStatsData.active_device_label) ? String(winStatsData.active_device_label) : "仅本机"
+    readonly property int importedTotalGames: Number((winStatsData && winStatsData.imported_total_games) ? winStatsData.imported_total_games : 0)
     readonly property var comboDistribution: winStatsData.combo_distribution || []
     readonly property var telemetryData: winStatsData.telemetry || ({})
     readonly property var topPauses: telemetryData.top_pauses || []
@@ -29,6 +33,12 @@ Item {
     function selectRoomFilter(roomKey) {
         if (viewModel && typeof viewModel.request_win_stats_room_filter === "function") {
             viewModel.request_win_stats_room_filter(String(roomKey || ""))
+        }
+    }
+
+    function selectDeviceFilter(deviceKey) {
+        if (viewModel && typeof viewModel.request_win_stats_device_filter === "function") {
+            viewModel.request_win_stats_device_filter(String(deviceKey || "local"))
         }
     }
 
@@ -143,6 +153,52 @@ Item {
                         font.pixelSize: 12
                         textFormat: Text.PlainText
                         elide: Text.ElideRight
+                    }
+
+                    // DEVICE / SOURCE FILTER PILL BAR (defaults to local; shown when imported data exists)
+                    Flow {
+                        id: deviceFilterFlow
+                        objectName: "winStatsDeviceFilterRow"
+                        visible: statsPage.deviceOptions.length > 1 || statsPage.importedTotalGames > 0 || statsPage.activeDeviceFilter !== "local"
+                        Layout.fillWidth: true
+                        spacing: 6
+                        Text {
+                            text: "来源："
+                            color: Theme.faint
+                            font.family: Theme.family
+                            font.pixelSize: 11
+                            font.bold: true
+                            height: 24
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                        Repeater {
+                            model: statsPage.deviceOptions
+                            Rectangle {
+                                required property var modelData
+                                objectName: "winStatsDeviceFilterPill_" + (modelData.key || "local")
+                                readonly property bool isActive: !!modelData.active
+                                implicitHeight: 24
+                                implicitWidth: devPillTxt.implicitWidth + 16
+                                radius: Theme.radiusPill
+                                color: isActive ? Theme.accentSoft : (devPillHover.hovered ? Theme.surfaceHover : Theme.inset)
+                                border.width: 1
+                                border.color: isActive ? Theme.accent : Theme.lineSubtle
+                                Text {
+                                    id: devPillTxt
+                                    anchors.centerIn: parent
+                                    text: (modelData.label || "仅本机") + " (" + Number(modelData.games || 0) + ")"
+                                    color: parent.isActive ? Theme.accent : Theme.muted
+                                    font.family: Theme.family
+                                    font.pixelSize: 11
+                                    font.weight: parent.isActive ? Font.DemiBold : Font.Normal
+                                    textFormat: Text.PlainText
+                                }
+                                HoverHandler { id: devPillHover; cursorShape: Qt.PointingHandCursor }
+                                TapHandler {
+                                    onTapped: statsPage.selectDeviceFilter(modelData.key || "local")
+                                }
+                            }
+                        }
                     }
 
                     // ROOM FILTER PILL BAR
@@ -764,6 +820,28 @@ Item {
                                         font.family: Theme.family
                                         font.pixelSize: 10
                                         font.bold: true
+                                    }
+                                }
+                                Rectangle {
+                                    visible: !!modelData.is_imported
+                                    objectName: "matchImportedDeviceBadge"
+                                    implicitHeight: 17
+                                    implicitWidth: Math.min(82, impDevTxt.implicitWidth + 10)
+                                    radius: Theme.radiusSm
+                                    color: Theme.panelElevated
+                                    border.color: Qt.rgba(Theme.info.r, Theme.info.g, Theme.info.b, 0.45)
+                                    Text {
+                                        id: impDevTxt
+                                        anchors.centerIn: parent
+                                        width: parent.width - 8
+                                        horizontalAlignment: Text.AlignHCenter
+                                        text: modelData.device_name || "导入"
+                                        color: Theme.info
+                                        font.family: Theme.family
+                                        font.pixelSize: 9
+                                        font.weight: Font.DemiBold
+                                        elide: Text.ElideRight
+                                        textFormat: Text.PlainText
                                     }
                                 }
                                 Rectangle {

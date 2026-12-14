@@ -9,6 +9,10 @@ from pathlib import Path
 import sqlite3
 from typing import Any
 
+from guance.domain.table_economics import (
+    compute_table_economics,
+    extract_table_economics_from_table,
+)
 from guance.domain.win_stats import (
     MatchRecord,
     classify_room_tag,
@@ -148,6 +152,38 @@ def _room_where_clause(room_filter: str, *, alias: str = "") -> tuple[str, tuple
     return (f" AND {col} = ?", (norm,))
 
 
+def normalize_device_filter(device_filter: str | None) -> str:
+    """Normalize device scope: default 'local', or 'all', or a specific device_id."""
+    raw = str(device_filter or "").strip()
+    lowered = raw.lower()
+    if not lowered or lowered == "local":
+        return "local"
+    if lowered == "all":
+        return "all"
+    if lowered.startswith("device:"):
+        raw = raw[7:].strip()
+    return raw[:64] or "local"
+
+
+def _device_where_clause(device_filter: str, *, alias: str = "") -> tuple[str, tuple[Any, ...]]:
+    norm = normalize_device_filter(device_filter)
+    imp_col = f"{alias}.imported_from" if alias else "imported_from"
+    dev_col = f"{alias}.device_id" if alias else "device_id"
+    if norm == "all":
+        return ("", ())
+    if norm == "local":
+        return (f" AND TRIM({imp_col}) = ''", ())
+    return (f" AND {dev_col} = ?", (norm,))
+
+
+def _combined_where_clause(
+    room_filter: str, device_filter: str, *, alias: str = ""
+) -> tuple[str, tuple[Any, ...]]:
+    d_where, d_params = _device_where_clause(device_filter, alias=alias)
+    r_where, r_params = _room_where_clause(room_filter, alias=alias)
+    return (f"{d_where}{r_where}", (*d_params, *r_params))
+
+
 class SqliteWinStatsStore:
     """Thread-safe SQLite store for match win-rate history and turn telemetry.
 
@@ -163,15 +199,77 @@ class SqliteWinStatsStore:
         db_path: Path | str,
         *,
         legacy_json_path: Path | str | None = None,
+        device_id: str = "",
+        device_name: str = "",
     ) -> None:
         self._db = GuanceDatabase(db_path)
         self._session_ids_in_run: list[MatchRecord] = []
+        self._device_id = str(device_id or "").strip()[:64]
+        self._device_name = str(device_name or "").strip()[:48]
         if legacy_json_path is not None:
             self._migrate_legacy_json(Path(legacy_json_path))
+        if self._device_id:
+            self.bind_local_device(self._device_id, self._device_name)
 
     @property
     def path(self) -> Path:
         return self._db.path
+
+    @property
+    def database(self) -> GuanceDatabase:
+        return self._db
+
+    @property
+    def device_id(self) -> str:
+        return self._device_id
+
+    @property
+    def device_name(self) -> str:
+        return self._device_name
+
+    def bind_local_device(self, device_id: str, device_name: str = "") -> None:
+        """Bind local machine identity and backfill untagged local rows idempotently."""
+        dev_id = str(device_id or "").strip()[:64]
+        dev_name = str(device_name or "").strip()[:48]
+        if not dev_id:
+            return
+        self._device_id = dev_id
+        self._device_name = dev_name
+        if self._db.closed:
+            return
+        with self._db.lock:
+            if self._db.closed:
+                return
+            self._db.conn.execute(
+                "UPDATE sessions SET device_id = ?, device_name = ? WHERE TRIM(device_id) = ''",
+                (dev_id, dev_name),
+            )
+            self._db.conn.execute(
+                """
+                UPDATE matches
+                SET device_id = ?, device_name = ?
+                WHERE TRIM(imported_from) = '' AND TRIM(device_id) = ''
+                """,
+                (dev_id, dev_name),
+            )
+            if dev_name:
+                self._db.conn.execute(
+                    """
+                    UPDATE matches
+                    SET device_name = ?
+                    WHERE TRIM(imported_from) = '' AND device_id = ? AND device_name != ?
+                    """,
+                    (dev_name, dev_id, dev_name),
+                )
+                self._db.conn.execute(
+                    "UPDATE sessions SET device_name = ? WHERE device_id = ? AND device_name != ?",
+                    (dev_name, dev_id, dev_name),
+                )
+            self._db.conn.execute(
+                "UPDATE turn_telemetry SET device_id = ? WHERE TRIM(device_id) = ''",
+                (dev_id,),
+            )
+            self._db.conn.commit()
 
     def close(self) -> None:
         self._db.close()
@@ -193,10 +291,18 @@ class SqliteWinStatsStore:
             self._db.conn.execute(
                 """
                 INSERT OR IGNORE INTO sessions
-                    (session_id, started_at, app_version, screen_info, note)
-                VALUES (?, ?, ?, ?, ?)
+                    (session_id, started_at, app_version, screen_info, note, device_id, device_name)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (sid, _utc_now(), str(app_version or ""), str(screen_info or ""), str(note or "")),
+                (
+                    sid,
+                    _utc_now(),
+                    str(app_version or ""),
+                    str(screen_info or ""),
+                    str(note or ""),
+                    self._device_id,
+                    self._device_name,
+                ),
             )
             self._db.conn.commit()
 
@@ -236,8 +342,8 @@ class SqliteWinStatsStore:
                     INSERT OR IGNORE INTO matches (
                         session_id, game_id, ended_at, model_id, model_version,
                         level, won, grade_delta, tier, my_rank, partner_rank,
-                        play_mode, autoplay_used
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        play_mode, autoplay_used, device_id, device_name, imported_from
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')
                     """,
                     (
                         rec.session_id,
@@ -253,6 +359,8 @@ class SqliteWinStatsStore:
                         int(rec.partner_rank),
                         "autoplay" if rec.autoplay_used else "assisted",
                         1 if rec.autoplay_used else 0,
+                        self._device_id,
+                        self._device_name,
                     ),
                 )
                 if cur.rowcount > 0:
@@ -283,6 +391,11 @@ class SqliteWinStatsStore:
         my_bean_delta: int | None = None,
         net_bean_delta: int | None = None,
         my_double_mult: int = 1,
+        partner_double_mult: int = 1,
+        opp_left_double_mult: int = 1,
+        opp_right_double_mult: int = 1,
+        my_effective_mult: float | None = None,
+        max_risk_beans: int | None = None,
         table_double_mults: str = "",
         table_bean_deltas: str = "",
         table_settle_flags: str = "",
@@ -309,6 +422,7 @@ class SqliteWinStatsStore:
         total_tricks: int = 0,
         episode_id: str = "",
         capture_rel_path: str = "",
+        replay_rel_path: str = "",
         strategy_snapshot: str = "",
     ) -> bool:
         """Persist one completed match if (session_id, game_id) has not been recorded.
@@ -341,6 +455,29 @@ class SqliteWinStatsStore:
         t_dbl_mults = str(table_double_mults or "").strip()[:32]
         t_beans = str(table_bean_deltas or "").strip()[:96]
         t_flags = str(table_settle_flags or "").strip()[:32]
+        derived_econ = compute_table_economics(
+            my_seat=int(my_seat),
+            seat_double_multipliers=t_dbl_mults,
+            room_ticket=r_ticket,
+            room_base_score=r_base,
+            room_cap=r_cap,
+            room_tag=r_tag,
+        )
+        p_dbl_mult = max(1, int(partner_double_mult or 1), derived_econ.partner_double_mult)
+        ol_dbl_mult = max(1, int(opp_left_double_mult or 1), derived_econ.opp_left_double_mult)
+        or_dbl_mult = max(1, int(opp_right_double_mult or 1), derived_econ.opp_right_double_mult)
+        if m_dbl_mult <= 1 and derived_econ.my_double_mult > 1:
+            m_dbl_mult = derived_econ.my_double_mult
+        eff_mult = (
+            round(float(my_effective_mult), 4)
+            if my_effective_mult is not None
+            else derived_econ.my_effective_mult
+        )
+        risk_max = (
+            max(0, int(max_risk_beans))
+            if max_risk_beans is not None
+            else derived_econ.max_risk_beans
+        )
         g_mult = None if grade_multiplier is None else int(grade_multiplier)
         t_mult = None if table_multiplier is None else round(float(table_multiplier), 4)
         d_fact = None if double_factor is None else round(float(double_factor), 4)
@@ -365,6 +502,7 @@ class SqliteWinStatsStore:
         t_tricks = max(0, int(total_tricks))
         ep_id = str(episode_id or "").strip()[:128]
         cap_rel = str(capture_rel_path or "").strip()[:240]
+        rep_rel = str(replay_rel_path or "").strip().replace("\\", "/")[:240]
         strat = str(strategy_snapshot or "").strip()[:512]
         with self._db.lock:
             if self._db.closed:
@@ -377,6 +515,8 @@ class SqliteWinStatsStore:
                     won, grade_delta, tier, my_seat, my_rank, partner_rank,
                     first_seat, first_seat_rel, finish_ranks,
                     my_bean_delta, net_bean_delta, my_double_mult,
+                    partner_double_mult, opp_left_double_mult, opp_right_double_mult,
+                    my_effective_mult, max_risk_beans,
                     table_double_mults, table_bean_deltas, table_settle_flags,
                     grade_multiplier, table_multiplier, double_factor, server_duration_s,
                     play_mode, autoplay_used, autoplay_plays, autoplay_passes,
@@ -384,13 +524,15 @@ class SqliteWinStatsStore:
                     double_reason, opening_strength, autoplay_pauses, deferred_turns,
                     my_hosted_actions, partner_hosted_actions, opp_hosted_actions,
                     my_team_bombs, opp_team_bombs, total_actions, total_tricks,
-                    episode_id, capture_rel_path, strategy_snapshot
+                    episode_id, capture_rel_path, replay_rel_path, strategy_snapshot,
+                    device_id, device_name, imported_from
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ''
                 )
                 """,
                 (
@@ -418,6 +560,11 @@ class SqliteWinStatsStore:
                     m_bean,
                     n_bean,
                     m_dbl_mult,
+                    p_dbl_mult,
+                    ol_dbl_mult,
+                    or_dbl_mult,
+                    eff_mult,
+                    risk_max,
                     t_dbl_mults,
                     t_beans,
                     t_flags,
@@ -446,7 +593,10 @@ class SqliteWinStatsStore:
                     t_tricks,
                     ep_id,
                     cap_rel,
+                    rep_rel,
                     strat,
+                    self._device_id,
+                    self._device_name,
                 ),
             )
             if cur.rowcount <= 0:
@@ -468,6 +618,11 @@ class SqliteWinStatsStore:
                         my_bean_delta = COALESCE(my_bean_delta, ?),
                         net_bean_delta = COALESCE(net_bean_delta, ?),
                         my_double_mult = CASE WHEN my_double_mult <= 1 AND ? > 1 THEN ? ELSE my_double_mult END,
+                        partner_double_mult = CASE WHEN partner_double_mult <= 1 AND ? > 1 THEN ? ELSE partner_double_mult END,
+                        opp_left_double_mult = CASE WHEN opp_left_double_mult <= 1 AND ? > 1 THEN ? ELSE opp_left_double_mult END,
+                        opp_right_double_mult = CASE WHEN opp_right_double_mult <= 1 AND ? > 1 THEN ? ELSE opp_right_double_mult END,
+                        my_effective_mult = COALESCE(my_effective_mult, ?),
+                        max_risk_beans = COALESCE(max_risk_beans, ?),
                         table_double_mults = CASE WHEN table_double_mults = '' AND ? != '' THEN ? ELSE table_double_mults END,
                         table_bean_deltas = CASE WHEN table_bean_deltas = '' AND ? != '' THEN ? ELSE table_bean_deltas END,
                         table_settle_flags = CASE WHEN table_settle_flags = '' AND ? != '' THEN ? ELSE table_settle_flags END,
@@ -494,6 +649,7 @@ class SqliteWinStatsStore:
                         total_tricks = MAX(total_tricks, ?),
                         episode_id = CASE WHEN episode_id = '' AND ? != '' THEN ? ELSE episode_id END,
                         capture_rel_path = CASE WHEN capture_rel_path = '' AND ? != '' THEN ? ELSE capture_rel_path END,
+                        replay_rel_path = CASE WHEN replay_rel_path = '' AND ? != '' THEN ? ELSE replay_rel_path END,
                         strategy_snapshot = CASE WHEN strategy_snapshot = '' AND ? != '' THEN ? ELSE strategy_snapshot END
                     WHERE session_id = ? AND game_id = ?
                     """,
@@ -511,6 +667,11 @@ class SqliteWinStatsStore:
                         m_bean,
                         n_bean,
                         m_dbl_mult, m_dbl_mult,
+                        p_dbl_mult, p_dbl_mult,
+                        ol_dbl_mult, ol_dbl_mult,
+                        or_dbl_mult, or_dbl_mult,
+                        eff_mult,
+                        risk_max,
                         t_dbl_mults, t_dbl_mults,
                         t_beans, t_beans,
                         t_flags, t_flags,
@@ -537,6 +698,7 @@ class SqliteWinStatsStore:
                         t_tricks,
                         ep_id, ep_id,
                         cap_rel, cap_rel,
+                        rep_rel, rep_rel,
                         strat, strat,
                         item.session_id, item.game_id,
                     ),
@@ -586,6 +748,7 @@ class SqliteWinStatsStore:
         deferred_turns: int = 0,
         episode_id: str = "",
         capture_rel_path: str = "",
+        replay_rel_path: str = "",
         strategy_snapshot: str = "",
     ) -> MatchRecord | None:
         """Evaluate a terminal table snapshot and insert it at most once."""
@@ -612,23 +775,13 @@ class SqliteWinStatsStore:
         if outcome is None:
             return None
 
-        # Extract pure numeric room/settlement/structure fields from table snapshot.
-        t_ticket = table.get("room_ticket") if room_ticket is None else room_ticket
-        t_base = table.get("room_base_score") if room_base_score is None else room_base_score
-        t_cap = table.get("room_cap") if room_cap is None else room_cap
-        s_metrics = table.get("settlement_metrics")
-        if not isinstance(s_metrics, dict):
-            s_metrics = {}
-        if t_base is None and isinstance(s_metrics.get("base_score"), int):
-            t_base = s_metrics["base_score"]
-        t_room_tag = (
-            str(room_tag or "").strip()
-            or str(table.get("room_tag", "") or "").strip()
-            or classify_room_tag(
-                t_ticket if type(t_ticket) is int else None,
-                t_base if type(t_base) is int else None,
-                t_cap if type(t_cap) is int else None,
-            )
+        # Single domain SSOT extraction for room fees, relative doubling, and settlement risk.
+        econ = extract_table_economics_from_table(
+            table,
+            room_tag=room_tag,
+            room_ticket=room_ticket,
+            room_base_score=room_base_score,
+            room_cap=room_cap,
         )
         try:
             first_seat = int(table.get("first_seat", -1))
@@ -642,47 +795,6 @@ class SqliteWinStatsStore:
             if sorted(ranks) == [1, 2, 3, 4]
             else ""
         )
-
-        my_bean_delta: int | None = None
-        net_bean_delta: int | None = None
-        my_double_mult = 1
-        table_double_mults = ""
-        table_bean_deltas = ""
-        table_settle_flags = ""
-        grade_mult: int | None = None
-        table_mult: float | None = None
-        double_fac: float | None = None
-        server_dur: int | None = None
-
-        raw_mults = s_metrics.get("seat_double_multipliers")
-        if isinstance(raw_mults, (list, tuple)) and len(raw_mults) == 4:
-            table_double_mults = _int_tuple_csv(raw_mults)
-            if 0 <= my_seat < 4:
-                try:
-                    my_double_mult = max(1, int(raw_mults[my_seat]))
-                except (TypeError, ValueError):
-                    my_double_mult = 1
-        raw_beans = s_metrics.get("seat_bean_deltas")
-        if isinstance(raw_beans, (list, tuple)) and len(raw_beans) == 4:
-            table_bean_deltas = _int_tuple_csv(raw_beans)
-            if 0 <= my_seat < 4:
-                try:
-                    my_bean_delta = int(raw_beans[my_seat])
-                except (TypeError, ValueError):
-                    my_bean_delta = None
-        if my_bean_delta is not None and type(t_ticket) is int:
-            net_bean_delta = my_bean_delta - t_ticket
-        raw_flags = s_metrics.get("seat_settlement_flags")
-        if isinstance(raw_flags, (list, tuple)) and len(raw_flags) == 4:
-            table_settle_flags = _int_tuple_csv(raw_flags)
-        if type(s_metrics.get("grade_multiplier")) is int:
-            grade_mult = int(s_metrics["grade_multiplier"])
-        if isinstance(s_metrics.get("table_multiplier"), (int, float)):
-            table_mult = float(s_metrics["table_multiplier"])
-        if isinstance(s_metrics.get("double_factor"), (int, float)):
-            double_fac = float(s_metrics["double_factor"])
-        if type(s_metrics.get("server_duration_s")) is int:
-            server_dur = int(s_metrics["server_duration_s"])
 
         partner_seat = (my_seat + 2) % 4 if my_seat in range(4) else -1
         opp_seats = ((my_seat + 1) % 4, (my_seat + 3) % 4) if my_seat in range(4) else ()
@@ -731,23 +843,28 @@ class SqliteWinStatsStore:
             started_at=started_at,
             my_seat=my_seat,
             model_sha256=model_sha256,
-            room_tag=t_room_tag,
-            room_ticket=t_ticket if type(t_ticket) is int else None,
-            room_base_score=t_base if type(t_base) is int else None,
-            room_cap=t_cap if type(t_cap) is int else None,
+            room_tag=econ.room_tag,
+            room_ticket=econ.room_ticket,
+            room_base_score=econ.room_base_score,
+            room_cap=econ.room_cap,
             first_seat=first_seat,
             first_seat_rel=first_seat_rel,
             finish_ranks=finish_ranks_csv,
-            my_bean_delta=my_bean_delta,
-            net_bean_delta=net_bean_delta,
-            my_double_mult=my_double_mult,
-            table_double_mults=table_double_mults,
-            table_bean_deltas=table_bean_deltas,
-            table_settle_flags=table_settle_flags,
-            grade_multiplier=grade_mult,
-            table_multiplier=table_mult,
-            double_factor=double_fac,
-            server_duration_s=server_dur,
+            my_bean_delta=econ.my_bean_delta,
+            net_bean_delta=econ.net_bean_delta,
+            my_double_mult=econ.my_double_mult,
+            partner_double_mult=econ.partner_double_mult,
+            opp_left_double_mult=econ.opp_left_double_mult,
+            opp_right_double_mult=econ.opp_right_double_mult,
+            my_effective_mult=econ.my_effective_mult,
+            max_risk_beans=econ.max_risk_beans,
+            table_double_mults=econ.table_double_mults_csv,
+            table_bean_deltas=econ.table_bean_deltas_csv,
+            table_settle_flags=econ.table_settle_flags_csv,
+            grade_multiplier=econ.grade_multiplier,
+            table_multiplier=econ.table_multiplier,
+            double_factor=econ.double_factor,
+            server_duration_s=econ.server_duration_s,
             autoplay_plays=autoplay_plays,
             autoplay_passes=autoplay_passes,
             autoplay_no_double=autoplay_no_double,
@@ -767,6 +884,7 @@ class SqliteWinStatsStore:
             total_tricks=total_tricks,
             episode_id=episode_id,
             capture_rel_path=capture_rel_path,
+            replay_rel_path=replay_rel_path,
             strategy_snapshot=strategy_snapshot,
         )
         return item if ok else None
@@ -784,10 +902,15 @@ class SqliteWinStatsStore:
         advice_status: str = "ready",
         defer_code: str = "",
         top1_kind: str = "",
+        top1_cards: str = "",
+        top1_labels: str = "",
         top1_score: float | None = None,
+        top1_top2_gap: float | None = None,
+        candidates_json: str = "",
         elapsed_ms: float | None = None,
         autoplay_action: str = "",
         autoplay_pause_reason: str = "",
+        pause_detail: str = "",
     ) -> bool:
         """Record privacy-safe turn-level inference/execution metrics."""
         sid = str(session_id or "").strip()
@@ -799,22 +922,34 @@ class SqliteWinStatsStore:
                 return False
             try:
                 act_val = str(autoplay_action or "")
+                t1_cards = str(top1_cards or "").strip()[:200]
+                t1_labels = str(top1_labels or "").strip()[:240]
+                t1_gap = None if top1_top2_gap is None else round(float(top1_top2_gap), 6)
+                cand_json = str(candidates_json or "").strip()[:4096]
+                p_detail = str(pause_detail or "").strip()[:160]
                 self._db.conn.execute(
                     """
                     INSERT INTO turn_telemetry (
                         session_id, game_id, state_version, recorded_at, trick,
                         is_free_lead, hand_size, model_id, advice_status,
-                        defer_code, top1_kind, top1_score, elapsed_ms,
-                        autoplay_action, autoplay_pause_reason
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        defer_code, top1_kind, top1_cards, top1_labels,
+                        top1_score, top1_top2_gap, candidates_json, elapsed_ms,
+                        autoplay_action, autoplay_pause_reason, pause_detail, device_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(session_id, game_id, state_version) DO UPDATE SET
                         advice_status = excluded.advice_status,
                         defer_code = CASE WHEN excluded.defer_code != '' THEN excluded.defer_code ELSE turn_telemetry.defer_code END,
                         top1_kind = CASE WHEN excluded.top1_kind != '' THEN excluded.top1_kind ELSE turn_telemetry.top1_kind END,
+                        top1_cards = CASE WHEN excluded.top1_cards != '' THEN excluded.top1_cards ELSE turn_telemetry.top1_cards END,
+                        top1_labels = CASE WHEN excluded.top1_labels != '' THEN excluded.top1_labels ELSE turn_telemetry.top1_labels END,
                         top1_score = COALESCE(excluded.top1_score, turn_telemetry.top1_score),
+                        top1_top2_gap = COALESCE(excluded.top1_top2_gap, turn_telemetry.top1_top2_gap),
+                        candidates_json = CASE WHEN excluded.candidates_json != '' THEN excluded.candidates_json ELSE turn_telemetry.candidates_json END,
                         elapsed_ms = COALESCE(excluded.elapsed_ms, turn_telemetry.elapsed_ms),
                         autoplay_action = CASE WHEN excluded.autoplay_action != '' THEN excluded.autoplay_action ELSE turn_telemetry.autoplay_action END,
-                        autoplay_pause_reason = CASE WHEN excluded.autoplay_pause_reason != '' THEN excluded.autoplay_pause_reason ELSE turn_telemetry.autoplay_pause_reason END
+                        autoplay_pause_reason = CASE WHEN excluded.autoplay_pause_reason != '' THEN excluded.autoplay_pause_reason ELSE turn_telemetry.autoplay_pause_reason END,
+                        pause_detail = CASE WHEN excluded.pause_detail != '' THEN excluded.pause_detail ELSE turn_telemetry.pause_detail END,
+                        device_id = CASE WHEN TRIM(turn_telemetry.device_id) = '' THEN excluded.device_id ELSE turn_telemetry.device_id END
                     """,
                     (
                         sid,
@@ -828,10 +963,16 @@ class SqliteWinStatsStore:
                         str(advice_status or "ready"),
                         str(defer_code or ""),
                         str(top1_kind or ""),
+                        t1_cards,
+                        t1_labels,
                         None if top1_score is None else float(top1_score),
+                        t1_gap,
+                        cand_json,
                         None if elapsed_ms is None else float(elapsed_ms),
                         act_val,
                         str(autoplay_pause_reason or ""),
+                        p_detail,
+                        self._device_id,
                     ),
                 )
                 # Final-play post-ACK can arrive right after `ended` persisted the match row.
@@ -853,6 +994,116 @@ class SqliteWinStatsStore:
                 return True
             except sqlite3.Error:
                 return False
+
+    def set_match_replay_rel_path(
+        self, session_id: str, game_id: str, replay_rel_path: str
+    ) -> bool:
+        """Monotonically attach a replay relative path to an existing match row."""
+        sid = str(session_id or "").strip()
+        gid = str(game_id or "").strip()
+        rel = str(replay_rel_path or "").strip().replace("\\", "/")[:240]
+        if not sid or not gid or not rel or self._db.closed:
+            return False
+        with self._db.lock:
+            if self._db.closed:
+                return False
+            cur = self._db.conn.execute(
+                """
+                UPDATE matches
+                SET replay_rel_path = ?
+                WHERE session_id = ? AND game_id = ? AND TRIM(replay_rel_path) = ''
+                """,
+                (rel, sid, gid),
+            )
+            if cur.rowcount > 0:
+                self._db.conn.commit()
+                return True
+            return False
+
+    def upsert_model_metadata(
+        self,
+        *,
+        model_id: str,
+        provider: str = "",
+        backend: str = "",
+        runtime: str = "",
+        model_version: str = "",
+        training_version: str = "",
+        encoding_version: str = "",
+        algorithm: str = "",
+        architecture: str = "",
+        artifact_sha256: str = "",
+        artifact_bytes: int | None = None,
+        classification: str = "",
+        updated_at: str = "",
+    ) -> bool:
+        """Idempotently store privacy-safe model metadata (never weights or local paths)."""
+        mid = str(model_id or "").strip()[:128]
+        if not mid or self._db.closed:
+            return False
+        with self._db.lock:
+            if self._db.closed:
+                return False
+            try:
+                self._db.conn.execute(
+                    """
+                    INSERT INTO model_metadata (
+                        model_id, provider, backend, runtime, model_version,
+                        training_version, encoding_version, algorithm, architecture,
+                        artifact_sha256, artifact_bytes, classification, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(model_id) DO UPDATE SET
+                        provider = CASE WHEN excluded.provider != '' THEN excluded.provider ELSE model_metadata.provider END,
+                        backend = CASE WHEN excluded.backend != '' THEN excluded.backend ELSE model_metadata.backend END,
+                        runtime = CASE WHEN excluded.runtime != '' THEN excluded.runtime ELSE model_metadata.runtime END,
+                        model_version = CASE WHEN excluded.model_version != '' THEN excluded.model_version ELSE model_metadata.model_version END,
+                        training_version = CASE WHEN excluded.training_version != '' THEN excluded.training_version ELSE model_metadata.training_version END,
+                        encoding_version = CASE WHEN excluded.encoding_version != '' THEN excluded.encoding_version ELSE model_metadata.encoding_version END,
+                        algorithm = CASE WHEN excluded.algorithm != '' THEN excluded.algorithm ELSE model_metadata.algorithm END,
+                        architecture = CASE WHEN excluded.architecture != '' THEN excluded.architecture ELSE model_metadata.architecture END,
+                        artifact_sha256 = CASE WHEN excluded.artifact_sha256 != '' THEN excluded.artifact_sha256 ELSE model_metadata.artifact_sha256 END,
+                        artifact_bytes = COALESCE(excluded.artifact_bytes, model_metadata.artifact_bytes),
+                        classification = CASE WHEN excluded.classification != '' THEN excluded.classification ELSE model_metadata.classification END,
+                        updated_at = CASE WHEN excluded.updated_at != '' THEN excluded.updated_at ELSE model_metadata.updated_at END
+                    """,
+                    (
+                        mid,
+                        str(provider or "").strip()[:64],
+                        str(backend or "").strip()[:64],
+                        str(runtime or "").strip()[:64],
+                        str(model_version or "").strip()[:128],
+                        str(training_version or "").strip()[:128],
+                        str(encoding_version or "").strip()[:128],
+                        str(algorithm or "").strip()[:128],
+                        str(architecture or "").strip()[:128],
+                        str(artifact_sha256 or "").strip().lower()[:64],
+                        None if artifact_bytes is None else max(0, int(artifact_bytes)),
+                        str(classification or "").strip()[:64],
+                        str(updated_at or "").strip() or _utc_now(),
+                    ),
+                )
+                self._db.conn.commit()
+                return True
+            except sqlite3.Error:
+                return False
+
+    def list_model_metadata(self) -> list[dict[str, Any]]:
+        """Return all persisted model metadata records ordered by model_id."""
+        if self._db.closed:
+            return []
+        with self._db.lock:
+            if self._db.closed:
+                return []
+            rows = self._db.conn.execute(
+                """
+                SELECT model_id, provider, backend, runtime, model_version,
+                       training_version, encoding_version, algorithm, architecture,
+                       artifact_sha256, artifact_bytes, classification, updated_at
+                FROM model_metadata
+                ORDER BY model_id ASC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     def reset_session(self) -> None:
         """Reset only the current-run session counters while keeping DB rows intact."""
@@ -916,20 +1167,20 @@ class SqliteWinStatsStore:
             cur.close()
 
     def _recent_matches_locked(
-        self, limit: int = 12, *, room_filter: str = ""
+        self, limit: int = 12, *, room_filter: str = "", device_filter: str = "local"
     ) -> list[dict[str, Any]]:
         if self._db.closed:
             return []
-        room_where, room_params = _room_where_clause(room_filter)
+        extra_where, extra_params = _combined_where_clause(room_filter, device_filter)
         rows = self._db.conn.execute(
             f"""
             SELECT game_id, level, won, grade_delta, tier, model_id, autoplay_used, ended_at
             FROM matches
-            WHERE archived = 0{room_where}
+            WHERE archived = 0{extra_where}
             ORDER BY id DESC
             LIMIT ?
             """,
-            (*room_params, max(1, int(limit))),
+            (*extra_params, max(1, int(limit))),
         ).fetchall()
         recent: list[dict[str, Any]] = []
         for row in rows:
@@ -950,20 +1201,20 @@ class SqliteWinStatsStore:
         return recent
 
     def _trend_locked(
-        self, limit: int = 24, *, room_filter: str = ""
+        self, limit: int = 24, *, room_filter: str = "", device_filter: str = "local"
     ) -> list[dict[str, Any]]:
         if self._db.closed:
             return []
-        room_where, room_params = _room_where_clause(room_filter)
+        extra_where, extra_params = _combined_where_clause(room_filter, device_filter)
         rows = self._db.conn.execute(
             f"""
             SELECT id, game_id, level, won, grade_delta, tier
             FROM matches
-            WHERE archived = 0{room_where}
+            WHERE archived = 0{extra_where}
             ORDER BY id DESC
             LIMIT ?
             """,
-            (*room_params, max(1, int(limit))),
+            (*extra_params, max(1, int(limit))),
         ).fetchall()
         cumulative = 0
         points: list[dict[str, Any]] = []
@@ -985,11 +1236,11 @@ class SqliteWinStatsStore:
         return points
 
     def _recent_matches_detail_locked(
-        self, limit: int = 20, *, room_filter: str = ""
+        self, limit: int = 20, *, room_filter: str = "", device_filter: str = "local"
     ) -> list[dict[str, Any]]:
         if self._db.closed:
             return []
-        room_where, room_params = _room_where_clause(room_filter)
+        extra_where, extra_params = _combined_where_clause(room_filter, device_filter)
         rows = self._db.conn.execute(
             f"""
             SELECT game_id, started_at, ended_at, model_id, level, won, grade_delta,
@@ -1001,13 +1252,13 @@ class SqliteWinStatsStore:
                    my_bean_delta, net_bean_delta, my_double_mult, table_double_mults,
                    first_seat_rel, my_hosted_actions, partner_hosted_actions, opp_hosted_actions,
                    my_team_bombs, opp_team_bombs, server_duration_s,
-                   capture_rel_path, episode_id
+                   capture_rel_path, episode_id, device_id, device_name, imported_from
             FROM matches
-            WHERE archived = 0{room_where}
+            WHERE archived = 0{extra_where}
             ORDER BY id DESC
             LIMIT ?
             """,
-            (*room_params, max(1, int(limit))),
+            (*extra_params, max(1, int(limit))),
         ).fetchall()
         details: list[dict[str, Any]] = []
         for row in rows:
@@ -1090,10 +1341,15 @@ class SqliteWinStatsStore:
                 "duration_text": _format_duration_seconds(duration_s),
                 "ended_at": ended_text,
                 "time_text": _format_local_short_time(ended_text),
+                "device_id": str(row["device_id"] or ""),
+                "device_name": str(row["device_name"] or ""),
+                "is_imported": bool(str(row["imported_from"] or "").strip()),
             })
         return details
 
-    def _double_stats_locked(self, *, room_filter: str = "") -> dict[str, Any]:
+    def _double_stats_locked(
+        self, *, room_filter: str = "", device_filter: str = "local"
+    ) -> dict[str, Any]:
         empty = summarize_counts(games=0, wins=0, grade_sum=0)
         if self._db.closed:
             return {
@@ -1102,11 +1358,11 @@ class SqliteWinStatsStore:
                 "dry_run_would_double": dict(empty),
                 "summary_text": "",
             }
-        room_where, room_params = _room_where_clause(room_filter)
+        extra_where, extra_params = _combined_where_clause(room_filter, device_filter)
         groups = {
-            "doubled": (f"{room_where} AND (autoplay_double > 0 OR double_decision = 'double_2x')", room_params),
-            "non_doubled": (f"{room_where} AND autoplay_double = 0 AND double_decision != 'double_2x'", room_params),
-            "dry_run_would_double": (f"{room_where} AND double_decision = 'dry_run_would_double'", room_params),
+            "doubled": (f"{extra_where} AND (autoplay_double > 0 OR double_decision = 'double_2x')", extra_params),
+            "non_doubled": (f"{extra_where} AND autoplay_double = 0 AND double_decision != 'double_2x'", extra_params),
+            "dry_run_would_double": (f"{extra_where} AND double_decision = 'dry_run_would_double'", extra_params),
         }
         out: dict[str, Any] = {}
         for key, (extra, params) in groups.items():
@@ -1133,15 +1389,17 @@ class SqliteWinStatsStore:
         out["summary_text"] = " ｜ ".join(parts)
         return out
 
-    def _mode_comparison_locked(self, *, room_filter: str = "") -> dict[str, Any]:
+    def _mode_comparison_locked(
+        self, *, room_filter: str = "", device_filter: str = "local"
+    ) -> dict[str, Any]:
         empty = summarize_counts(games=0, wins=0, grade_sum=0)
         if self._db.closed:
             return {"autoplay": empty, "assisted": empty}
-        room_where, room_params = _room_where_clause(room_filter)
+        extra_where, extra_params = _combined_where_clause(room_filter, device_filter)
         result = {"autoplay": dict(empty), "assisted": dict(empty)}
         for mode_key, flag in (("autoplay", 1), ("assisted", 0)):
-            extra = f"{room_where} AND autoplay_used = ?"
-            params = (*room_params, flag)
+            extra = f"{extra_where} AND autoplay_used = ?"
+            params = (*extra_params, flag)
             row = self._db.conn.execute(
                 f"SELECT {_SUMMARY_AGG_COLUMNS} FROM matches WHERE archived = 0{extra}",
                 params,
@@ -1151,7 +1409,9 @@ class SqliteWinStatsStore:
             result[mode_key] = self._summary_from_row(row, streak=streak)
         return result
 
-    def _beans_summary_locked(self, *, room_filter: str = "") -> dict[str, Any]:
+    def _beans_summary_locked(
+        self, *, room_filter: str = "", device_filter: str = "local"
+    ) -> dict[str, Any]:
         empty = {
             "tracked_games": 0,
             "beans_gross": 0,
@@ -1172,7 +1432,7 @@ class SqliteWinStatsStore:
         }
         if self._db.closed:
             return empty
-        room_where, room_params = _room_where_clause(room_filter)
+        extra_where, extra_params = _combined_where_clause(room_filter, device_filter)
         row = self._db.conn.execute(
             f"""
             SELECT
@@ -1190,9 +1450,9 @@ class SqliteWinStatsStore:
                 COALESCE(SUM(CASE WHEN partner_hosted_actions > 0 THEN 1 ELSE 0 END), 0) AS partner_hosted_games,
                 COALESCE(SUM(CASE WHEN opp_hosted_actions > 0 THEN 1 ELSE 0 END), 0) AS opp_hosted_games
             FROM matches
-            WHERE archived = 0{room_where}
+            WHERE archived = 0{extra_where}
             """,
-            room_params,
+            extra_params,
         ).fetchone()
         if row is None:
             return empty
@@ -1233,9 +1493,12 @@ class SqliteWinStatsStore:
             "summary_text": " ｜ ".join(parts),
         }
 
-    def _by_room_locked(self, *, active_filter: str = "") -> list[dict[str, Any]]:
+    def _by_room_locked(
+        self, *, active_filter: str = "", device_filter: str = "local"
+    ) -> list[dict[str, Any]]:
         if self._db.closed:
             return []
+        dev_where, dev_params = _device_where_clause(device_filter)
         rows = self._db.conn.execute(
             f"""
             SELECT
@@ -1252,15 +1515,16 @@ class SqliteWinStatsStore:
                 COALESCE(SUM(CASE WHEN table_double_mults LIKE '%4%' THEN 1 ELSE 0 END), 0) AS table_4x_games,
                 COALESCE(SUM(CASE WHEN (my_hosted_actions + partner_hosted_actions + opp_hosted_actions) > 0 THEN 1 ELSE 0 END), 0) AS hosted_games
             FROM matches
-            WHERE archived = 0
+            WHERE archived = 0{dev_where}
             GROUP BY norm_room
-            """
+            """,
+            dev_params,
         ).fetchall()
         items: list[dict[str, Any]] = []
         for row in rows:
             raw_room = str(row["norm_room"] or "").strip()
             filter_key = raw_room if raw_room else "unknown"
-            extra, params = _room_where_clause(filter_key)
+            extra, params = _combined_where_clause(filter_key, device_filter)
             streak = self._streak_locked(extra, params) if int(row["games"] or 0) > 0 else 0
             summary = self._summary_from_row(row, streak=streak)
             tracked = int(row["beans_tracked"] or 0)
@@ -1286,9 +1550,12 @@ class SqliteWinStatsStore:
         items.sort(key=lambda it: room_sort_key("" if it["room_tag"] == "unknown" else it["room_tag"]))
         return items
 
-    def _by_model_room_locked(self, *, active_model: str = "") -> list[dict[str, Any]]:
+    def _by_model_room_locked(
+        self, *, active_model: str = "", device_filter: str = "local"
+    ) -> list[dict[str, Any]]:
         if self._db.closed:
             return []
+        dev_where, dev_params = _device_where_clause(device_filter)
         rows = self._db.conn.execute(
             f"""
             SELECT
@@ -1300,10 +1567,11 @@ class SqliteWinStatsStore:
                                   WHEN my_bean_delta IS NOT NULL THEN my_bean_delta - COALESCE(room_ticket, 0)
                                   ELSE 0 END), 0) AS beans_net
             FROM matches
-            WHERE archived = 0
+            WHERE archived = 0{dev_where}
             GROUP BY norm_model_id, norm_room
             ORDER BY games DESC, norm_model_id ASC, norm_room ASC
-            """
+            """,
+            dev_params,
         ).fetchall()
         out: list[dict[str, Any]] = []
         for row in rows:
@@ -1326,23 +1594,41 @@ class SqliteWinStatsStore:
             })
         return out
 
+    def _telemetry_device_clause(self, device_filter: str, *, alias: str = "") -> tuple[str, tuple[Any, ...]]:
+        norm = normalize_device_filter(device_filter)
+        col = f"{alias}.device_id" if alias else "device_id"
+        if norm == "all":
+            return ("", ())
+        if norm == "local":
+            if self._device_id:
+                return (f" AND (TRIM({col}) = '' OR {col} = ?)", (self._device_id,))
+            return (
+                " AND NOT EXISTS (SELECT 1 FROM matches _m "
+                f"WHERE _m.session_id = {alias + '.' if alias else ''}session_id "
+                f"AND _m.game_id = {alias + '.' if alias else ''}game_id "
+                "AND TRIM(_m.imported_from) != '')",
+                (),
+            )
+        return (f" AND {col} = ?", (norm,))
+
     def _combo_distribution_locked(
-        self, current_model_id: str, *, room_filter: str = ""
+        self, current_model_id: str, *, room_filter: str = "", device_filter: str = "local"
     ) -> list[dict[str, Any]]:
         if self._db.closed:
             return []
         norm_room = normalize_room_filter(room_filter)
         if not norm_room:
-            where = "WHERE TRIM(top1_kind) != ''"
-            params: tuple[Any, ...] = ()
+            t_dev_where, t_dev_params = self._telemetry_device_clause(device_filter)
+            where = f"WHERE TRIM(top1_kind) != ''{t_dev_where}"
+            params: tuple[Any, ...] = t_dev_params
             if current_model_id:
                 check = self._db.conn.execute(
-                    "SELECT COUNT(*) AS cnt FROM turn_telemetry WHERE model_id = ? AND TRIM(top1_kind) != ''",
-                    (current_model_id,),
+                    f"SELECT COUNT(*) AS cnt FROM turn_telemetry WHERE model_id = ? AND TRIM(top1_kind) != ''{t_dev_where}",
+                    (current_model_id, *t_dev_params),
                 ).fetchone()
                 if check is not None and int(check["cnt"] or 0) > 0:
-                    where = "WHERE model_id = ? AND TRIM(top1_kind) != ''"
-                    params = (current_model_id,)
+                    where = f"WHERE model_id = ? AND TRIM(top1_kind) != ''{t_dev_where}"
+                    params = (current_model_id, *t_dev_params)
             rows = self._db.conn.execute(
                 f"""
                 SELECT LOWER(TRIM(top1_kind)) AS kind, COUNT(*) AS cnt
@@ -1355,7 +1641,7 @@ class SqliteWinStatsStore:
                 params,
             ).fetchall()
         else:
-            room_where, room_params = _room_where_clause(norm_room, alias="m")
+            extra_where, extra_params = _combined_where_clause(norm_room, device_filter, alias="m")
             extra_m = ""
             m_params: tuple[Any, ...] = ()
             if current_model_id:
@@ -1364,9 +1650,9 @@ class SqliteWinStatsStore:
                     SELECT COUNT(*) AS cnt
                     FROM turn_telemetry t
                     JOIN matches m ON t.session_id = m.session_id AND t.game_id = m.game_id
-                    WHERE m.archived = 0{room_where} AND t.model_id = ? AND TRIM(t.top1_kind) != ''
+                    WHERE m.archived = 0{extra_where} AND t.model_id = ? AND TRIM(t.top1_kind) != ''
                     """,
-                    (*room_params, current_model_id),
+                    (*extra_params, current_model_id),
                 ).fetchone()
                 if chk is not None and int(chk["cnt"] or 0) > 0:
                     extra_m = " AND t.model_id = ?"
@@ -1376,12 +1662,12 @@ class SqliteWinStatsStore:
                 SELECT LOWER(TRIM(t.top1_kind)) AS kind, COUNT(*) AS cnt
                 FROM turn_telemetry t
                 JOIN matches m ON t.session_id = m.session_id AND t.game_id = m.game_id
-                WHERE m.archived = 0{room_where}{extra_m} AND TRIM(t.top1_kind) != ''
+                WHERE m.archived = 0{extra_where}{extra_m} AND TRIM(t.top1_kind) != ''
                 GROUP BY LOWER(TRIM(t.top1_kind))
                 ORDER BY cnt DESC, kind ASC
                 LIMIT 6
                 """,
-                (*room_params, *m_params),
+                (*extra_params, *m_params),
             ).fetchall()
         total = sum(int(row["cnt"] or 0) for row in rows)
         if total <= 0:
@@ -1398,7 +1684,7 @@ class SqliteWinStatsStore:
         ]
 
     def _telemetry_summary_locked(
-        self, current_model_id: str, *, room_filter: str = ""
+        self, current_model_id: str, *, room_filter: str = "", device_filter: str = "local"
     ) -> dict[str, Any]:
         if self._db.closed:
             return {
@@ -1407,11 +1693,13 @@ class SqliteWinStatsStore:
             }
         norm_room = normalize_room_filter(room_filter)
         if not norm_room:
-            params: tuple[Any, ...] = ()
-            where = ""
+            t_dev_where, t_dev_params = self._telemetry_device_clause(device_filter)
+            base_where = f"WHERE 1=1{t_dev_where}"
+            params: tuple[Any, ...] = t_dev_params
+            where = base_where
             if current_model_id:
-                where = "WHERE model_id = ?"
-                params = (current_model_id,)
+                where = f"{base_where} AND model_id = ?"
+                params = (*t_dev_params, current_model_id)
             agg = self._db.conn.execute(
                 f"""
                 SELECT
@@ -1424,22 +1712,23 @@ class SqliteWinStatsStore:
             ).fetchone()
             decisions = int(agg["decisions"] or 0) if agg is not None else 0
             if decisions == 0 and current_model_id:
-                where = ""
-                params = ()
+                where = base_where
+                params = t_dev_params
                 agg = self._db.conn.execute(
-                    """
+                    f"""
                     SELECT
                         COUNT(*) AS decisions,
                         COALESCE(SUM(CASE WHEN advice_status = 'deferred' THEN 1 ELSE 0 END), 0) AS deferred,
                         COALESCE(SUM(CASE WHEN elapsed_ms IS NOT NULL AND elapsed_ms >= 0.0 THEN 1 ELSE 0 END), 0) AS latency_count
-                    FROM turn_telemetry
-                    """
+                    FROM turn_telemetry {where}
+                    """,
+                    params,
                 ).fetchone()
                 decisions = int(agg["decisions"] or 0) if agg is not None else 0
             deferred = int(agg["deferred"] or 0) if agg is not None else 0
             latency_count = int(agg["latency_count"] or 0) if agg is not None else 0
 
-            pause_where = f"{where} AND " if where else "WHERE "
+            pause_where = f"{where} AND "
             pause_rows = self._db.conn.execute(
                 f"""
                 SELECT TRIM(autoplay_pause_reason) AS reason, COUNT(*) AS cnt
@@ -1465,14 +1754,14 @@ class SqliteWinStatsStore:
                 ).fetchall()
                 latencies = sorted(float(row["elapsed_ms"]) for row in lat_rows)
         else:
-            room_where, room_params = _room_where_clause(norm_room, alias="m")
+            extra_where, extra_params = _combined_where_clause(norm_room, device_filter, alias="m")
             base_from = (
                 "FROM turn_telemetry t "
                 "JOIN matches m ON t.session_id = m.session_id AND t.game_id = m.game_id "
-                f"WHERE m.archived = 0{room_where}"
+                f"WHERE m.archived = 0{extra_where}"
             )
             extra = " AND t.model_id = ?" if current_model_id else ""
-            params = (*room_params, current_model_id) if current_model_id else room_params
+            params = (*extra_params, current_model_id) if current_model_id else extra_params
             agg = self._db.conn.execute(
                 f"""
                 SELECT
@@ -1486,7 +1775,7 @@ class SqliteWinStatsStore:
             decisions = int(agg["decisions"] or 0) if agg is not None else 0
             if decisions == 0 and current_model_id:
                 extra = ""
-                params = room_params
+                params = extra_params
                 agg = self._db.conn.execute(
                     f"""
                     SELECT
@@ -1546,7 +1835,9 @@ class SqliteWinStatsStore:
             "top_pauses": top_pauses,
         }
 
-    def export_csv(self, destination: Path | str, *, room_filter: str = "") -> Path:
+    def export_csv(
+        self, destination: Path | str, *, room_filter: str = "", device_filter: str = "local"
+    ) -> Path:
         """Export active (non-archived) match history to UTF-8 BOM CSV for spreadsheet analysis."""
         target = Path(destination)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -1556,6 +1847,8 @@ class SqliteWinStatsStore:
             "level", "won", "grade_delta", "tier", "my_seat", "my_rank", "partner_rank",
             "first_seat", "first_seat_rel", "finish_ranks",
             "my_bean_delta", "net_bean_delta", "my_double_mult",
+            "partner_double_mult", "opp_left_double_mult", "opp_right_double_mult",
+            "my_effective_mult", "max_risk_beans",
             "table_double_mults", "table_bean_deltas", "table_settle_flags",
             "grade_multiplier", "table_multiplier", "double_factor", "server_duration_s",
             "play_mode", "autoplay_plays", "autoplay_passes",
@@ -1564,19 +1857,20 @@ class SqliteWinStatsStore:
             "autoplay_pauses", "deferred_turns",
             "my_hosted_actions", "partner_hosted_actions", "opp_hosted_actions",
             "my_team_bombs", "opp_team_bombs", "total_actions", "total_tricks",
-            "episode_id", "capture_rel_path", "strategy_snapshot",
+            "episode_id", "capture_rel_path", "replay_rel_path", "strategy_snapshot",
+            "device_id", "device_name", "imported_from",
         ]
-        room_where, room_params = _room_where_clause(room_filter)
+        extra_where, extra_params = _combined_where_clause(room_filter, device_filter)
         cols_sql = ", ".join(headers)
         with self._db.lock:
             rows = [] if self._db.closed else self._db.conn.execute(
                 f"""
                 SELECT {cols_sql}
                 FROM matches
-                WHERE archived = 0{room_where}
+                WHERE archived = 0{extra_where}
                 ORDER BY id ASC
                 """,
-                room_params,
+                extra_params,
             ).fetchall()
         with target.open("w", encoding="utf-8-sig", newline="") as stream:
             writer = csv.writer(stream)
@@ -1585,12 +1879,84 @@ class SqliteWinStatsStore:
                 writer.writerow([row[col] for col in headers])
         return target
 
+    def _device_options_locked(
+        self, *, active_device: str
+    ) -> tuple[list[dict[str, Any]], int, str]:
+        if self._db.closed:
+            return (
+                [{"key": "local", "label": "仅本机", "games": 0, "active": True}],
+                0,
+                "仅本机",
+            )
+        counts_row = self._db.conn.execute(
+            """
+            SELECT
+                COUNT(*) AS all_games,
+                COALESCE(SUM(CASE WHEN TRIM(imported_from) = '' THEN 1 ELSE 0 END), 0) AS local_games,
+                COALESCE(SUM(CASE WHEN TRIM(imported_from) != '' THEN 1 ELSE 0 END), 0) AS imported_games
+            FROM matches
+            WHERE archived = 0
+            """
+        ).fetchone()
+        all_games = int(counts_row["all_games"] or 0) if counts_row else 0
+        local_games = int(counts_row["local_games"] or 0) if counts_row else 0
+        imported_games = int(counts_row["imported_games"] or 0) if counts_row else 0
+
+        options: list[dict[str, Any]] = [
+            {
+                "key": "local",
+                "label": "仅本机",
+                "games": local_games,
+                "active": active_device == "local",
+            }
+        ]
+        active_label = "仅本机"
+        if imported_games > 0 or active_device != "local":
+            options.append({
+                "key": "all",
+                "label": "全部设备",
+                "games": all_games,
+                "active": active_device == "all",
+            })
+            if active_device == "all":
+                active_label = "全部设备"
+            remote_rows = self._db.conn.execute(
+                """
+                SELECT
+                    TRIM(device_id) AS dev_id,
+                    MAX(CASE WHEN TRIM(device_name) != '' THEN TRIM(device_name) ELSE '' END) AS dev_name,
+                    COUNT(*) AS games
+                FROM matches
+                WHERE archived = 0 AND TRIM(imported_from) != '' AND TRIM(device_id) != ''
+                GROUP BY TRIM(device_id)
+                ORDER BY games DESC, dev_id ASC
+                """
+            ).fetchall()
+            for r in remote_rows:
+                did = str(r["dev_id"] or "")
+                dname = str(r["dev_name"] or "") or f"设备-{did[:6]}"
+                options.append({
+                    "key": did,
+                    "label": dname,
+                    "games": int(r["games"] or 0),
+                    "active": active_device == did,
+                })
+                if active_device == did:
+                    active_label = dname
+        return options, imported_games, active_label
+
     def snapshot(
-        self, *, current_model_id: str = "", room_filter: str = ""
+        self,
+        *,
+        current_model_id: str = "",
+        room_filter: str = "",
+        device_filter: str = "local",
     ) -> dict[str, Any]:
         active_model = current_model_id.strip() if isinstance(current_model_id, str) else ""
         norm_filter = normalize_room_filter(room_filter)
-        room_where, room_params = _room_where_clause(norm_filter)
+        norm_device = normalize_device_filter(device_filter)
+        extra_where, extra_params = _combined_where_clause(norm_filter, norm_device)
+        dev_where, dev_params = _device_where_clause(norm_device)
         with self._db.lock:
             session_summary = summarize_records(self._session_ids_in_run)
             if self._db.closed:
@@ -1601,6 +1967,9 @@ class SqliteWinStatsStore:
                 by_room: list[dict[str, Any]] = []
                 by_model_room: list[dict[str, Any]] = []
                 room_options: list[dict[str, Any]] = []
+                device_options = [{"key": "local", "label": "仅本机", "games": 0, "active": True}]
+                imported_total_games = 0
+                active_device_label = "仅本机"
                 recent: list[dict[str, Any]] = []
                 trend: list[dict[str, Any]] = []
                 recent_matches: list[dict[str, Any]] = []
@@ -1612,13 +1981,19 @@ class SqliteWinStatsStore:
                 beans_summary = self._beans_summary_locked()
                 combo_distribution: list[dict[str, Any]] = []
             else:
+                device_options, imported_total_games, active_device_label = (
+                    self._device_options_locked(active_device=norm_device)
+                )
                 all_games_row = self._db.conn.execute(
-                    "SELECT COUNT(*) AS cnt FROM matches WHERE archived = 0"
+                    f"SELECT COUNT(*) AS cnt FROM matches WHERE archived = 0{dev_where}",
+                    dev_params,
                 ).fetchone()
                 unfiltered_total_games = int(all_games_row["cnt"] or 0) if all_games_row else 0
 
-                by_room = self._by_room_locked(active_filter=norm_filter)
-                by_model_room = self._by_model_room_locked(active_model=active_model)
+                by_room = self._by_room_locked(active_filter=norm_filter, device_filter=norm_device)
+                by_model_room = self._by_model_room_locked(
+                    active_model=active_model, device_filter=norm_device
+                )
                 room_options = [
                     {
                         "key": "",
@@ -1639,11 +2014,11 @@ class SqliteWinStatsStore:
                 ]
 
                 total_row = self._db.conn.execute(
-                    f"SELECT {_SUMMARY_AGG_COLUMNS} FROM matches WHERE archived = 0{room_where}",
-                    room_params,
+                    f"SELECT {_SUMMARY_AGG_COLUMNS} FROM matches WHERE archived = 0{extra_where}",
+                    extra_params,
                 ).fetchone()
                 total_games = int(total_row["games"] or 0) if total_row is not None else 0
-                total_streak = self._streak_locked(room_where, room_params) if total_games > 0 else 0
+                total_streak = self._streak_locked(extra_where, extra_params) if total_games > 0 else 0
                 total_summary = self._summary_from_row(total_row, streak=total_streak)
 
                 model_rows = self._db.conn.execute(
@@ -1652,19 +2027,19 @@ class SqliteWinStatsStore:
                         CASE WHEN model_id = '' THEN 'unknown' ELSE model_id END AS norm_model_id,
                         {_SUMMARY_AGG_COLUMNS}
                     FROM matches
-                    WHERE archived = 0{room_where}
+                    WHERE archived = 0{extra_where}
                     GROUP BY norm_model_id
                     ORDER BY games DESC, norm_model_id ASC
                     """,
-                    room_params,
+                    extra_params,
                 ).fetchall()
                 by_model = []
                 current_model_summary = summarize_counts(games=0, wins=0, grade_sum=0)
                 for row in model_rows:
                     mid = str(row["norm_model_id"])
                     m_streak = self._streak_locked(
-                        f"{room_where} AND (CASE WHEN model_id = '' THEN 'unknown' ELSE model_id END) = ?",
-                        (*room_params, mid),
+                        f"{extra_where} AND (CASE WHEN model_id = '' THEN 'unknown' ELSE model_id END) = ?",
+                        (*extra_params, mid),
                     )
                     summary = self._summary_from_row(row, streak=m_streak)
                     is_current = bool(active_model and mid == active_model)
@@ -1677,9 +2052,9 @@ class SqliteWinStatsStore:
                         current_model_summary = dict(summary)
 
                 filter_model_level = bool(active_model and current_model_summary["games"] > 0)
-                level_extra = f"{room_where} AND model_id = ?" if filter_model_level else room_where
+                level_extra = f"{extra_where} AND model_id = ?" if filter_model_level else extra_where
                 level_params: tuple[Any, ...] = (
-                    (*room_params, active_model) if filter_model_level else room_params
+                    (*extra_params, active_model) if filter_model_level else extra_params
                 )
                 level_rows = self._db.conn.execute(
                     f"""
@@ -1703,13 +2078,23 @@ class SqliteWinStatsStore:
                         **self._summary_from_row(row, streak=l_streak),
                     })
 
-                recent = self._recent_matches_locked(12, room_filter=norm_filter)
-                trend = self._trend_locked(24, room_filter=norm_filter)
-                recent_matches = self._recent_matches_detail_locked(20, room_filter=norm_filter)
-                mode_comparison = self._mode_comparison_locked(room_filter=norm_filter)
-                double_stats = self._double_stats_locked(room_filter=norm_filter)
-                beans_summary = self._beans_summary_locked(room_filter=norm_filter)
-                combo_distribution = self._combo_distribution_locked(active_model, room_filter=norm_filter)
+                recent = self._recent_matches_locked(12, room_filter=norm_filter, device_filter=norm_device)
+                trend = self._trend_locked(24, room_filter=norm_filter, device_filter=norm_device)
+                recent_matches = self._recent_matches_detail_locked(
+                    20, room_filter=norm_filter, device_filter=norm_device
+                )
+                mode_comparison = self._mode_comparison_locked(
+                    room_filter=norm_filter, device_filter=norm_device
+                )
+                double_stats = self._double_stats_locked(
+                    room_filter=norm_filter, device_filter=norm_device
+                )
+                beans_summary = self._beans_summary_locked(
+                    room_filter=norm_filter, device_filter=norm_device
+                )
+                combo_distribution = self._combo_distribution_locked(
+                    active_model, room_filter=norm_filter, device_filter=norm_device
+                )
 
             last_result = f"上局：{recent[0]['label']}" if recent else ""
             quick_summary = format_quick_summary(session_summary, total_summary)
@@ -1720,6 +2105,10 @@ class SqliteWinStatsStore:
                 "current_model_id": active_model,
                 "active_room_filter": norm_filter,
                 "active_room_label": "全部场次" if not norm_filter else room_display_label("" if norm_filter == "unknown" else norm_filter),
+                "active_device_filter": norm_device,
+                "active_device_label": active_device_label,
+                "device_options": device_options,
+                "imported_total_games": imported_total_games,
                 "room_options": room_options,
                 "by_room": by_room,
                 "by_model_room": by_model_room,
@@ -1736,7 +2125,9 @@ class SqliteWinStatsStore:
                 "last_result": last_result,
                 "quick_summary": quick_summary,
                 "by_level": by_level,
-                "telemetry": self._telemetry_summary_locked(active_model, room_filter=norm_filter),
+                "telemetry": self._telemetry_summary_locked(
+                    active_model, room_filter=norm_filter, device_filter=norm_device
+                ),
                 "storage_backend": "sqlite",
                 "storage_path": str(self._db.path),
             }

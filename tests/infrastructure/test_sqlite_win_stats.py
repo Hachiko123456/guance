@@ -37,7 +37,7 @@ def test_sqlite_database_enables_wal_and_creates_v3_schema(tmp_path: Path) -> No
     db_path = tmp_path / "data" / "guance.db"
     db = GuanceDatabase(db_path)
     try:
-        assert db.schema_version() == SCHEMA_VERSION == 3
+        assert db.schema_version() == SCHEMA_VERSION == 6
         mode = str(db.conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
         assert mode == "wal"
         tables = {
@@ -595,7 +595,7 @@ def test_sqlite_v1_to_v2_migration_and_double_flags_persistence(tmp_path: Path) 
     )
     controller._active_catalog_id = "u000331"
     try:
-        assert store._db.schema_version() == 3
+        assert store._db.schema_version() == SCHEMA_VERSION
 
         # Simulate live 2x doubled win via controller autoplay_double_decision + settled table.
         controller.record_autoplay_event(
@@ -748,7 +748,7 @@ def test_sqlite_v2_to_v3_migration_room_filtering_beans_and_autoplay_reconciliat
 
     store = SqliteWinStatsStore(db_path)
     try:
-        assert store._db.schema_version() == 3
+        assert store._db.schema_version() == SCHEMA_VERSION
         # Ended match arrives first with autoplay_plays=1 (final play telemetry arrives right after).
         ended_mid = {
             "session_id": "s-v3",
@@ -1148,7 +1148,7 @@ def test_backfill_match_metadata_script_upgrades_reconciles_and_is_idempotent(
         db_path=db_path, captures_dir=captures_dir, manifests_dir=manifests_dir,
         dry_run=False, create_backup=True,
     )
-    assert live["schema_version"] == 3
+    assert live["schema_version"] == SCHEMA_VERSION
     assert live["integrity_check"] == "ok"
     assert live["backup_path"] and Path(live["backup_path"]).is_file()
     assert live["updated_rows"] == 1
@@ -1174,3 +1174,604 @@ def test_backfill_match_metadata_script_upgrades_reconciles_and_is_idempotent(
     assert second["updated_rows"] == 0
     assert second["episode_ids_backfilled"] == 0
     assert second["autoplay_plays_reconciled"] == 0
+
+
+def test_sqlite_v3_to_v4_migration_and_device_filter_defaults_to_local(tmp_path: Path) -> None:
+    from guance.infrastructure.storage.device import load_or_create_device_identity, save_device_name
+
+    db_path = tmp_path / "data" / "v3_to_v4.db"
+    db_path.parent.mkdir(parents=True)
+    # Create a real Schema v3 database without v4 device/sync columns or tables.
+    raw = sqlite3.connect(str(db_path))
+    try:
+        raw.executescript(
+            """
+            CREATE TABLE sessions (
+                session_id TEXT PRIMARY KEY,
+                started_at TEXT NOT NULL,
+                ended_at TEXT,
+                app_version TEXT NOT NULL DEFAULT '',
+                screen_info TEXT NOT NULL DEFAULT '',
+                note TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE matches (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                game_id TEXT NOT NULL,
+                started_at TEXT,
+                ended_at TEXT NOT NULL,
+                model_id TEXT NOT NULL DEFAULT 'unknown',
+                model_version TEXT NOT NULL DEFAULT '',
+                model_sha256 TEXT NOT NULL DEFAULT '',
+                level INTEGER NOT NULL DEFAULT 0,
+                room_tag TEXT NOT NULL DEFAULT '',
+                room_ticket INTEGER,
+                room_base_score INTEGER,
+                room_cap INTEGER,
+                won INTEGER NOT NULL,
+                grade_delta INTEGER NOT NULL,
+                tier TEXT NOT NULL,
+                my_seat INTEGER NOT NULL DEFAULT -1,
+                my_rank INTEGER NOT NULL DEFAULT -1,
+                partner_rank INTEGER NOT NULL DEFAULT -1,
+                first_seat INTEGER NOT NULL DEFAULT -1,
+                first_seat_rel TEXT NOT NULL DEFAULT '',
+                finish_ranks TEXT NOT NULL DEFAULT '',
+                my_bean_delta INTEGER,
+                net_bean_delta INTEGER,
+                my_double_mult INTEGER NOT NULL DEFAULT 1,
+                table_double_mults TEXT NOT NULL DEFAULT '',
+                table_bean_deltas TEXT NOT NULL DEFAULT '',
+                table_settle_flags TEXT NOT NULL DEFAULT '',
+                grade_multiplier INTEGER,
+                table_multiplier REAL,
+                double_factor REAL,
+                server_duration_s INTEGER,
+                play_mode TEXT NOT NULL DEFAULT 'assisted',
+                autoplay_used INTEGER NOT NULL DEFAULT 0,
+                autoplay_plays INTEGER NOT NULL DEFAULT 0,
+                autoplay_passes INTEGER NOT NULL DEFAULT 0,
+                autoplay_no_double INTEGER NOT NULL DEFAULT 0,
+                autoplay_double INTEGER NOT NULL DEFAULT 0,
+                double_mode TEXT NOT NULL DEFAULT '',
+                double_decision TEXT NOT NULL DEFAULT '',
+                double_reason TEXT NOT NULL DEFAULT '',
+                opening_strength REAL,
+                autoplay_pauses INTEGER NOT NULL DEFAULT 0,
+                deferred_turns INTEGER NOT NULL DEFAULT 0,
+                my_hosted_actions INTEGER NOT NULL DEFAULT 0,
+                partner_hosted_actions INTEGER NOT NULL DEFAULT 0,
+                opp_hosted_actions INTEGER NOT NULL DEFAULT 0,
+                my_team_bombs INTEGER NOT NULL DEFAULT 0,
+                opp_team_bombs INTEGER NOT NULL DEFAULT 0,
+                total_actions INTEGER NOT NULL DEFAULT 0,
+                total_tricks INTEGER NOT NULL DEFAULT 0,
+                episode_id TEXT NOT NULL DEFAULT '',
+                capture_rel_path TEXT NOT NULL DEFAULT '',
+                strategy_snapshot TEXT NOT NULL DEFAULT '',
+                archived INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(session_id, game_id)
+            );
+            CREATE TABLE turn_telemetry (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                game_id TEXT NOT NULL,
+                state_version INTEGER NOT NULL,
+                recorded_at TEXT NOT NULL,
+                trick INTEGER NOT NULL DEFAULT 0,
+                is_free_lead INTEGER NOT NULL DEFAULT 0,
+                hand_size INTEGER NOT NULL DEFAULT 0,
+                model_id TEXT NOT NULL DEFAULT '',
+                advice_status TEXT NOT NULL,
+                defer_code TEXT NOT NULL DEFAULT '',
+                top1_kind TEXT NOT NULL DEFAULT '',
+                top1_score REAL,
+                elapsed_ms REAL,
+                autoplay_action TEXT NOT NULL DEFAULT '',
+                autoplay_pause_reason TEXT NOT NULL DEFAULT '',
+                UNIQUE(session_id, game_id, state_version)
+            );
+            INSERT INTO matches (
+                session_id, game_id, ended_at, model_id, level, room_tag,
+                won, grade_delta, tier, my_bean_delta, net_bean_delta
+            ) VALUES (
+                'desktop-local-1', 'g-local-1', '2026-12-06T10:00:00+00:00',
+                'u000020-onnx', 2, 'classic_entry', 1, 3, 'double_win', 12000, 11700
+            );
+            PRAGMA user_version = 3;
+            """
+        )
+        raw.commit()
+    finally:
+        raw.close()
+
+    identity = load_or_create_device_identity(tmp_path / "config")
+    identity = save_device_name(tmp_path / "config", "主台式机")
+    assert len(identity.device_id) == 32
+    assert identity.device_name == "主台式机"
+
+    store = SqliteWinStatsStore(
+        db_path, device_id=identity.device_id, device_name=identity.device_name
+    )
+    try:
+        assert store.database.schema_version() == SCHEMA_VERSION == 6
+        tables = {
+            row[0]
+            for row in store.database.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        assert {"data_sync_history", "export_watermarks"} <= tables
+
+        # Existing v3 match was backfilled with local device_id and empty imported_from
+        row = store.database.conn.execute(
+            "SELECT device_id, device_name, imported_from FROM matches WHERE game_id = 'g-local-1'"
+        ).fetchone()
+        assert row["device_id"] == identity.device_id
+        assert row["device_name"] == "主台式机"
+        assert row["imported_from"] == ""
+
+        # Simulate an imported remote match from PC-B
+        remote_id = "bbbbbbbb111111112222222233333333"
+        store.database.conn.execute(
+            """
+            INSERT INTO matches (
+                session_id, game_id, ended_at, model_id, level, room_tag,
+                won, grade_delta, tier, my_bean_delta, net_bean_delta,
+                device_id, device_name, imported_from
+            ) VALUES (
+                'desktop-remote-1', 'g-remote-1', '2026-12-07T09:00:00+00:00',
+                'u000050-onnx', 5, 'classic_middle', 0, -2, 'single_loss', -5000, -5600,
+                ?, '朋友主机B', ?
+            )
+            """,
+            (remote_id, remote_id),
+        )
+        store.database.conn.commit()
+
+        # Default snapshot shows ONLY local machine matches!
+        snap_local = store.snapshot()
+        assert snap_local["active_device_filter"] == "local"
+        assert snap_local["total"]["games"] == 1
+        assert snap_local["imported_total_games"] == 1
+        assert len(snap_local["device_options"]) == 3
+        assert [opt["key"] for opt in snap_local["device_options"]] == ["local", "all", remote_id]
+
+        # Switching to 'all' merges both machines cleanly!
+        snap_all = store.snapshot(device_filter="all")
+        assert snap_all["active_device_filter"] == "all"
+        assert snap_all["total"]["games"] == 2
+        assert snap_all["beans_summary"]["beans_net"] == 11700 - 5600
+
+        # Filtering by specific remote device shows only remote PC-B
+        snap_remote = store.snapshot(device_filter=remote_id)
+        assert snap_remote["active_device_filter"] == remote_id
+        assert snap_remote["active_device_label"] == "朋友主机B"
+        assert snap_remote["total"]["games"] == 1
+        assert snap_remote["recent_matches"][0]["is_imported"] is True
+        assert snap_remote["recent_matches"][0]["device_name"] == "朋友主机B"
+
+        # CSV export respects device_filter too
+        csv_local = store.export_csv(tmp_path / "exports" / "local.csv")
+        csv_all = store.export_csv(tmp_path / "exports" / "all.csv", device_filter="all")
+        assert len(list(csv.DictReader(csv_local.read_text(encoding="utf-8-sig").splitlines()))) == 1
+        assert len(list(csv.DictReader(csv_all.read_text(encoding="utf-8-sig").splitlines()))) == 2
+    finally:
+        store.close()
+
+
+def test_sqlite_v4_to_v5_migration_telemetry_details_replay_link_and_model_metadata(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "data" / "v4_to_v5.db"
+    db_path.parent.mkdir(parents=True)
+    # Seed a realistic Schema v4 DB missing v5 columns and model_metadata table.
+    raw = sqlite3.connect(str(db_path))
+    try:
+        raw.executescript(
+            """
+            CREATE TABLE sessions (
+                session_id TEXT PRIMARY KEY,
+                started_at TEXT NOT NULL,
+                ended_at TEXT,
+                app_version TEXT NOT NULL DEFAULT '',
+                screen_info TEXT NOT NULL DEFAULT '',
+                note TEXT NOT NULL DEFAULT '',
+                device_id TEXT NOT NULL DEFAULT '',
+                device_name TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE matches (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                game_id TEXT NOT NULL,
+                started_at TEXT,
+                ended_at TEXT NOT NULL,
+                model_id TEXT NOT NULL DEFAULT 'unknown',
+                model_version TEXT NOT NULL DEFAULT '',
+                model_sha256 TEXT NOT NULL DEFAULT '',
+                level INTEGER NOT NULL DEFAULT 0,
+                room_tag TEXT NOT NULL DEFAULT '',
+                room_ticket INTEGER,
+                room_base_score INTEGER,
+                room_cap INTEGER,
+                won INTEGER NOT NULL,
+                grade_delta INTEGER NOT NULL,
+                tier TEXT NOT NULL,
+                my_seat INTEGER NOT NULL DEFAULT -1,
+                my_rank INTEGER NOT NULL DEFAULT -1,
+                partner_rank INTEGER NOT NULL DEFAULT -1,
+                first_seat INTEGER NOT NULL DEFAULT -1,
+                first_seat_rel TEXT NOT NULL DEFAULT '',
+                finish_ranks TEXT NOT NULL DEFAULT '',
+                my_bean_delta INTEGER,
+                net_bean_delta INTEGER,
+                my_double_mult INTEGER NOT NULL DEFAULT 1,
+                table_double_mults TEXT NOT NULL DEFAULT '',
+                table_bean_deltas TEXT NOT NULL DEFAULT '',
+                table_settle_flags TEXT NOT NULL DEFAULT '',
+                grade_multiplier INTEGER,
+                table_multiplier REAL,
+                double_factor REAL,
+                server_duration_s INTEGER,
+                play_mode TEXT NOT NULL DEFAULT 'assisted',
+                autoplay_used INTEGER NOT NULL DEFAULT 0,
+                autoplay_plays INTEGER NOT NULL DEFAULT 0,
+                autoplay_passes INTEGER NOT NULL DEFAULT 0,
+                autoplay_no_double INTEGER NOT NULL DEFAULT 0,
+                autoplay_double INTEGER NOT NULL DEFAULT 0,
+                double_mode TEXT NOT NULL DEFAULT '',
+                double_decision TEXT NOT NULL DEFAULT '',
+                double_reason TEXT NOT NULL DEFAULT '',
+                opening_strength REAL,
+                autoplay_pauses INTEGER NOT NULL DEFAULT 0,
+                deferred_turns INTEGER NOT NULL DEFAULT 0,
+                my_hosted_actions INTEGER NOT NULL DEFAULT 0,
+                partner_hosted_actions INTEGER NOT NULL DEFAULT 0,
+                opp_hosted_actions INTEGER NOT NULL DEFAULT 0,
+                my_team_bombs INTEGER NOT NULL DEFAULT 0,
+                opp_team_bombs INTEGER NOT NULL DEFAULT 0,
+                total_actions INTEGER NOT NULL DEFAULT 0,
+                total_tricks INTEGER NOT NULL DEFAULT 0,
+                episode_id TEXT NOT NULL DEFAULT '',
+                capture_rel_path TEXT NOT NULL DEFAULT '',
+                strategy_snapshot TEXT NOT NULL DEFAULT '',
+                device_id TEXT NOT NULL DEFAULT '',
+                device_name TEXT NOT NULL DEFAULT '',
+                imported_from TEXT NOT NULL DEFAULT '',
+                archived INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(session_id, game_id)
+            );
+            CREATE TABLE turn_telemetry (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                game_id TEXT NOT NULL,
+                state_version INTEGER NOT NULL,
+                recorded_at TEXT NOT NULL,
+                trick INTEGER NOT NULL DEFAULT 0,
+                is_free_lead INTEGER NOT NULL DEFAULT 0,
+                hand_size INTEGER NOT NULL DEFAULT 0,
+                model_id TEXT NOT NULL DEFAULT '',
+                advice_status TEXT NOT NULL,
+                defer_code TEXT NOT NULL DEFAULT '',
+                top1_kind TEXT NOT NULL DEFAULT '',
+                top1_score REAL,
+                elapsed_ms REAL,
+                autoplay_action TEXT NOT NULL DEFAULT '',
+                autoplay_pause_reason TEXT NOT NULL DEFAULT '',
+                device_id TEXT NOT NULL DEFAULT '',
+                UNIQUE(session_id, game_id, state_version)
+            );
+            CREATE TABLE data_sync_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                direction TEXT NOT NULL,
+                bundle_id TEXT NOT NULL,
+                mode TEXT NOT NULL DEFAULT '',
+                source_device_id TEXT NOT NULL DEFAULT '',
+                source_name TEXT NOT NULL DEFAULT '',
+                archive_name TEXT NOT NULL DEFAULT '',
+                archive_sha256 TEXT NOT NULL DEFAULT '',
+                recorded_at TEXT NOT NULL,
+                summary_json TEXT NOT NULL DEFAULT '{}',
+                UNIQUE(direction, bundle_id)
+            );
+            CREATE TABLE export_watermarks (
+                kind TEXT NOT NULL,
+                item_key TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                exported_at TEXT NOT NULL,
+                bundle_id TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (kind, item_key)
+            );
+            INSERT INTO matches (
+                session_id, game_id, ended_at, model_id, level, won, grade_delta, tier
+            ) VALUES (
+                'desktop-v4', 'game-0001', '2026-12-12T10:00:00+00:00',
+                'danks-v5-v50-r4-iter03-a100-onnx', 5, 1, 2, 'single_win'
+            );
+            PRAGMA user_version = 4;
+            """
+        )
+        raw.commit()
+    finally:
+        raw.close()
+
+    store = SqliteWinStatsStore(db_path, device_id="1111222233334444", device_name="测试机")
+    try:
+        assert store.database.schema_version() == SCHEMA_VERSION == 6
+        m_cols = {r[1] for r in store.database.conn.execute("PRAGMA table_info(matches)").fetchall()}
+        t_cols = {r[1] for r in store.database.conn.execute("PRAGMA table_info(turn_telemetry)").fetchall()}
+        tables = {r[0] for r in store.database.conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        assert "replay_rel_path" in m_cols
+        assert {"top1_cards", "top1_labels", "top1_top2_gap", "candidates_json"} <= t_cols
+        assert "model_metadata" in tables
+
+        assert store.set_match_replay_rel_path("desktop-v4", "game-0001", "desktop-v4/game-0001.json") is True
+        # Monotonic: second call must not overwrite already-populated path
+        assert store.set_match_replay_rel_path("desktop-v4", "game-0001", "other/path.json") is False
+        rel = store.database.conn.execute(
+            "SELECT replay_rel_path FROM matches WHERE session_id = 'desktop-v4' AND game_id = 'game-0001'"
+        ).fetchone()[0]
+        assert rel == "desktop-v4/game-0001.json"
+
+        cand_json = json.dumps([
+            {"rank": 1, "kind": "Pair", "cards": [20, 276], "labels": ["S4", "S4"], "score": 2.4},
+            {"rank": 2, "kind": "Single", "cards": [20], "labels": ["S4"], "score": 1.8},
+        ])
+        assert store.record_turn_telemetry(
+            session_id="desktop-v4",
+            game_id="game-0001",
+            state_version=7,
+            trick=2,
+            is_free_lead=True,
+            hand_size=25,
+            model_id="danks-v5-v50-r4-iter03-a100-onnx",
+            top1_kind="Pair",
+            top1_cards="20,276",
+            top1_labels="S4 S4",
+            top1_score=2.4,
+            top1_top2_gap=0.6,
+            candidates_json=cand_json,
+            elapsed_ms=9.8,
+        ) is True
+        # Subsequent autoplay action update must preserve v5 candidate details
+        assert store.record_turn_telemetry(
+            session_id="desktop-v4",
+            game_id="game-0001",
+            state_version=7,
+            autoplay_action="play",
+        ) is True
+        trow = store.database.conn.execute(
+            "SELECT top1_cards, top1_labels, top1_top2_gap, candidates_json, autoplay_action "
+            "FROM turn_telemetry WHERE session_id = 'desktop-v4' AND game_id = 'game-0001' AND state_version = 7"
+        ).fetchone()
+        assert trow["top1_cards"] == "20,276"
+        assert trow["top1_labels"] == "S4 S4"
+        assert abs(float(trow["top1_top2_gap"]) - 0.6) < 1e-6
+        assert json.loads(trow["candidates_json"])[0]["kind"] == "Pair"
+        assert trow["autoplay_action"] == "play"
+
+        assert store.upsert_model_metadata(
+            model_id="danks-v5-v50-r4-iter03-a100-onnx",
+            provider="danks_v5",
+            backend="onnx",
+            runtime="onnx",
+            model_version="danks_v5_schema_v3-v50-r4-iter03",
+            encoding_version="danks_v5_schema_v3",
+            algorithm="danks-v5-full-action-set",
+            architecture="DanKSv5Net-v50",
+            artifact_sha256="566091a9" + "0" * 56,
+            artifact_bytes=82446153,
+        ) is True
+        metas = store.list_model_metadata()
+        assert len(metas) == 1
+        assert metas[0]["provider"] == "danks_v5"
+        assert metas[0]["artifact_bytes"] == 82446153
+    finally:
+        store.close()
+
+
+def test_sqlite_v5_to_v6_migration_backfills_table_economics_and_persists_pause_detail(
+    tmp_path: Path,
+) -> None:
+    """Opening a Schema v5 DB upgrades to v6, auto-backfills economics, and stores pause_detail."""
+    db_path = tmp_path / "data" / "v5_to_v6.db"
+    db_path.parent.mkdir(parents=True)
+    raw = sqlite3.connect(str(db_path))
+    try:
+        raw.executescript(
+            """
+            CREATE TABLE sessions (
+                session_id TEXT PRIMARY KEY,
+                started_at TEXT NOT NULL,
+                ended_at TEXT,
+                app_version TEXT NOT NULL DEFAULT '',
+                screen_info TEXT NOT NULL DEFAULT '',
+                note TEXT NOT NULL DEFAULT '',
+                device_id TEXT NOT NULL DEFAULT '',
+                device_name TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE matches (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                game_id TEXT NOT NULL,
+                started_at TEXT,
+                ended_at TEXT NOT NULL,
+                model_id TEXT NOT NULL DEFAULT 'unknown',
+                model_version TEXT NOT NULL DEFAULT '',
+                model_sha256 TEXT NOT NULL DEFAULT '',
+                level INTEGER NOT NULL DEFAULT 0,
+                room_tag TEXT NOT NULL DEFAULT '',
+                room_ticket INTEGER,
+                room_base_score INTEGER,
+                room_cap INTEGER,
+                won INTEGER NOT NULL,
+                grade_delta INTEGER NOT NULL,
+                tier TEXT NOT NULL,
+                my_seat INTEGER NOT NULL DEFAULT -1,
+                my_rank INTEGER NOT NULL DEFAULT -1,
+                partner_rank INTEGER NOT NULL DEFAULT -1,
+                first_seat INTEGER NOT NULL DEFAULT -1,
+                first_seat_rel TEXT NOT NULL DEFAULT '',
+                finish_ranks TEXT NOT NULL DEFAULT '',
+                my_bean_delta INTEGER,
+                net_bean_delta INTEGER,
+                my_double_mult INTEGER NOT NULL DEFAULT 1,
+                table_double_mults TEXT NOT NULL DEFAULT '',
+                table_bean_deltas TEXT NOT NULL DEFAULT '',
+                table_settle_flags TEXT NOT NULL DEFAULT '',
+                grade_multiplier INTEGER,
+                table_multiplier REAL,
+                double_factor REAL,
+                server_duration_s INTEGER,
+                play_mode TEXT NOT NULL DEFAULT 'assisted',
+                autoplay_used INTEGER NOT NULL DEFAULT 0,
+                autoplay_plays INTEGER NOT NULL DEFAULT 0,
+                autoplay_passes INTEGER NOT NULL DEFAULT 0,
+                autoplay_no_double INTEGER NOT NULL DEFAULT 0,
+                autoplay_double INTEGER NOT NULL DEFAULT 0,
+                double_mode TEXT NOT NULL DEFAULT '',
+                double_decision TEXT NOT NULL DEFAULT '',
+                double_reason TEXT NOT NULL DEFAULT '',
+                opening_strength REAL,
+                autoplay_pauses INTEGER NOT NULL DEFAULT 0,
+                deferred_turns INTEGER NOT NULL DEFAULT 0,
+                my_hosted_actions INTEGER NOT NULL DEFAULT 0,
+                partner_hosted_actions INTEGER NOT NULL DEFAULT 0,
+                opp_hosted_actions INTEGER NOT NULL DEFAULT 0,
+                my_team_bombs INTEGER NOT NULL DEFAULT 0,
+                opp_team_bombs INTEGER NOT NULL DEFAULT 0,
+                total_actions INTEGER NOT NULL DEFAULT 0,
+                total_tricks INTEGER NOT NULL DEFAULT 0,
+                episode_id TEXT NOT NULL DEFAULT '',
+                capture_rel_path TEXT NOT NULL DEFAULT '',
+                replay_rel_path TEXT NOT NULL DEFAULT '',
+                strategy_snapshot TEXT NOT NULL DEFAULT '',
+                device_id TEXT NOT NULL DEFAULT '',
+                device_name TEXT NOT NULL DEFAULT '',
+                imported_from TEXT NOT NULL DEFAULT '',
+                archived INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(session_id, game_id)
+            );
+            CREATE TABLE turn_telemetry (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                game_id TEXT NOT NULL,
+                state_version INTEGER NOT NULL,
+                recorded_at TEXT NOT NULL,
+                trick INTEGER NOT NULL DEFAULT 0,
+                is_free_lead INTEGER NOT NULL DEFAULT 0,
+                hand_size INTEGER NOT NULL DEFAULT 0,
+                model_id TEXT NOT NULL DEFAULT '',
+                advice_status TEXT NOT NULL,
+                defer_code TEXT NOT NULL DEFAULT '',
+                top1_kind TEXT NOT NULL DEFAULT '',
+                top1_cards TEXT NOT NULL DEFAULT '',
+                top1_labels TEXT NOT NULL DEFAULT '',
+                top1_score REAL,
+                top1_top2_gap REAL,
+                candidates_json TEXT NOT NULL DEFAULT '',
+                elapsed_ms REAL,
+                autoplay_action TEXT NOT NULL DEFAULT '',
+                autoplay_pause_reason TEXT NOT NULL DEFAULT '',
+                device_id TEXT NOT NULL DEFAULT '',
+                UNIQUE(session_id, game_id, state_version)
+            );
+            CREATE TABLE model_metadata (
+                model_id TEXT PRIMARY KEY,
+                provider TEXT NOT NULL DEFAULT '',
+                backend TEXT NOT NULL DEFAULT '',
+                runtime TEXT NOT NULL DEFAULT '',
+                model_version TEXT NOT NULL DEFAULT '',
+                training_version TEXT NOT NULL DEFAULT '',
+                encoding_version TEXT NOT NULL DEFAULT '',
+                algorithm TEXT NOT NULL DEFAULT '',
+                architecture TEXT NOT NULL DEFAULT '',
+                artifact_sha256 TEXT NOT NULL DEFAULT '',
+                artifact_bytes INTEGER,
+                classification TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE data_sync_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                direction TEXT NOT NULL,
+                bundle_id TEXT NOT NULL,
+                mode TEXT NOT NULL DEFAULT '',
+                source_device_id TEXT NOT NULL DEFAULT '',
+                source_name TEXT NOT NULL DEFAULT '',
+                archive_name TEXT NOT NULL DEFAULT '',
+                archive_sha256 TEXT NOT NULL DEFAULT '',
+                recorded_at TEXT NOT NULL,
+                summary_json TEXT NOT NULL DEFAULT '{}',
+                UNIQUE(direction, bundle_id)
+            );
+            CREATE TABLE export_watermarks (
+                kind TEXT NOT NULL,
+                item_key TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                exported_at TEXT NOT NULL,
+                bundle_id TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (kind, item_key)
+            );
+            -- my_seat=1 -> left=2 (4x), partner=3 (2x), right=0 (1x), self=1 (2x)
+            -- eff = 2 * (4+1)/2 = 5.0; base=4000; cap=70000 -> max_risk = min(70000, 80000) = 70000
+            INSERT INTO matches (
+                session_id, game_id, ended_at, model_id, level,
+                room_ticket, room_base_score, room_cap,
+                won, grade_delta, tier, my_seat, my_double_mult, table_double_mults
+            ) VALUES (
+                'desktop-v5', 'game-0001', '2026-12-13T01:00:00+00:00',
+                'danks-v5-v50-r4-iter03-a100-onnx', 4,
+                600, 4000, 70000,
+                1, 2, 'single_win', 1, 2, '1,2,4,2'
+            );
+            PRAGMA user_version = 5;
+            """
+        )
+        raw.commit()
+    finally:
+        raw.close()
+
+    store = SqliteWinStatsStore(db_path, device_id="aaaa1111bbbb2222", device_name="测试机")
+    try:
+        assert store.database.schema_version() == 6
+        row = store.database.conn.execute(
+            """
+            SELECT partner_double_mult, opp_left_double_mult, opp_right_double_mult,
+                   my_effective_mult, max_risk_beans
+            FROM matches
+            WHERE session_id = 'desktop-v5' AND game_id = 'game-0001'
+            """
+        ).fetchone()
+        assert row["partner_double_mult"] == 2
+        assert row["opp_left_double_mult"] == 4
+        assert row["opp_right_double_mult"] == 1
+        assert abs(float(row["my_effective_mult"]) - 5.0) < 1e-6
+        assert row["max_risk_beans"] == 70_000
+
+        assert store.record_turn_telemetry(
+            session_id="desktop-v5",
+            game_id="game-0001",
+            state_version=9,
+            autoplay_pause_reason="window_not_foreground",
+            pause_detail="fg=SearchHost.exe|cls=Windows.UI.Core.CoreWindow",
+        ) is True
+        trow = store.database.conn.execute(
+            "SELECT autoplay_pause_reason, pause_detail FROM turn_telemetry WHERE session_id = 'desktop-v5' AND state_version = 9"
+        ).fetchone()
+        assert trow["autoplay_pause_reason"] == "window_not_foreground"
+        assert trow["pause_detail"] == "fg=SearchHost.exe|cls=Windows.UI.Core.CoreWindow"
+
+        csv_out = tmp_path / "export.csv"
+        assert store.export_csv(csv_out) == csv_out
+        csv_text = csv_out.read_text(encoding="utf-8-sig")
+        for col in (
+            "partner_double_mult",
+            "opp_left_double_mult",
+            "opp_right_double_mult",
+            "my_effective_mult",
+            "max_risk_beans",
+            "replay_rel_path",
+        ):
+            assert col in csv_text.splitlines()[0]
+    finally:
+        store.close()

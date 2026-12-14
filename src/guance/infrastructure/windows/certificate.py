@@ -25,6 +25,7 @@ CertificateChecker = Callable[[Path], bool | str | CertificateStatus]
 CertificateProvisioner = Callable[[Path, int], Any]
 CertificateRemover = Callable[[Path, int], Any]
 _CERTUTIL_TIMEOUT_SECONDS = 15.0
+_CERTUTIL_INTERACTIVE_TIMEOUT_SECONDS = 60.0
 
 
 
@@ -38,7 +39,7 @@ def _certutil() -> str:
 
 
 
-def _run_certutil(args: list[str], *, timeout: float = _CERTUTIL_TIMEOUT_SECONDS) -> dict[str, Any]:
+def _run_certutil(args: list[str], *, timeout: float | None = None) -> dict[str, Any]:
     """Run certutil without a shell and with a bounded lifetime.
 
     The return value is intentionally a small, redaction-safe operation record;
@@ -46,6 +47,15 @@ def _run_certutil(args: list[str], *, timeout: float = _CERTUTIL_TIMEOUT_SECONDS
     """
     import subprocess
 
+    effective_timeout = (
+        timeout
+        if timeout is not None
+        else (
+            _CERTUTIL_INTERACTIVE_TIMEOUT_SECONDS
+            if any(flag in args for flag in ("-addstore", "-delstore"))
+            else _CERTUTIL_TIMEOUT_SECONDS
+        )
+    )
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     try:
         result = subprocess.run(
@@ -57,7 +67,7 @@ def _run_certutil(args: list[str], *, timeout: float = _CERTUTIL_TIMEOUT_SECONDS
             creationflags=flags,
             check=False,
             shell=False,
-            timeout=timeout,
+            timeout=effective_timeout,
         )
     except subprocess.TimeoutExpired as exc:
         return {

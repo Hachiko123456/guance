@@ -17,7 +17,7 @@ from guance.contracts import (CanonicalAdviceResult, CanonicalPublicGameView, Ga
                                recommendation_request_kind, validate_advice_for_view)
 from guance.infrastructure.windows.worker_job import create_worker_job
 from guance.ports.model import (
-    DANKS_REQUEST_FAILURES, MODEL_MESSAGES, ModelBackendError, ModelSource, ResultCallback,
+    DANKS_PROVIDERS, DANKS_REQUEST_FAILURES, MODEL_MESSAGES, ModelBackendError, ModelSource, ResultCallback,
     StatusCallback, public_error,
 )
 from .codec import IDENTITY_FIELDS, dumps, envelope, read_message, safe_metadata
@@ -244,7 +244,7 @@ class InferenceClient:
                     stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="strict",
                     bufsize=1, env=env, creationflags=flags)
                 self._process = process
-                if os.name == "nt" and self.selected_provider == "danks_v3":
+                if os.name == "nt" and self.selected_provider in DANKS_PROVIDERS:
                     # The worker waits for the load request before starting its pool.
                     self._worker_job = create_worker_job(process.pid)
 
@@ -301,7 +301,8 @@ class InferenceClient:
                 if (self.source_fingerprint
                         and metadata.get("bundle_fingerprint") != self.source_fingerprint):
                     raise ModelBackendError("RESPONSE_MISMATCH")
-                if self.selected_provider == "danks_v3" and metadata.get("provider") != "danks_v3":
+                if (self.selected_provider in DANKS_PROVIDERS
+                        and metadata.get("provider") != self.selected_provider):
                     raise ModelBackendError("RESPONSE_MISMATCH")
                 self._loaded_metadata = metadata
                 loaded_status = str(metadata.get("status", "loaded"))
@@ -330,7 +331,8 @@ class InferenceClient:
 
     def _deliver_danks_failure(self, ids: dict[str, Any], code: str) -> bool:
         metadata = self._loaded_metadata
-        if metadata.get("provider") != "danks_v3" or code not in DANKS_REQUEST_FAILURES:
+        provider = metadata.get("provider")
+        if provider not in DANKS_PROVIDERS or code not in DANKS_REQUEST_FAILURES:
             return False
         with self._lock:
             current = ids == self._latest_identity and not self._closed
@@ -338,7 +340,7 @@ class InferenceClient:
             self.on_result(CanonicalAdviceResult(
                 ids["session_id"], ids["game_id"], ids["state_version"], ids["request_id"],
                 status="unavailable", error_code=code, error_message=MODEL_MESSAGES[code],
-                provider="danks_v3", model_version=metadata["model_version"],
+                provider=provider, model_version=metadata["model_version"],
                 score_kind=metadata["score_kind"],
                 model_fingerprint=metadata.get("model_sha256", ""),
             ))
@@ -412,8 +414,9 @@ class InferenceClient:
                     if result.key != request.identity.key or result.request_id != ids["request_id"]:
                         raise ModelBackendError("RESPONSE_MISMATCH")
                     metadata = self._loaded_metadata
-                    if metadata.get("provider") == "danks_v3" and (
-                        result.provider != "danks_v3"
+                    loaded_provider = metadata.get("provider")
+                    if loaded_provider in DANKS_PROVIDERS and (
+                        result.provider != loaded_provider
                         or result.model_version != metadata.get("model_version")
                         or result.score_kind != metadata.get("score_kind")
                         or result.model_fingerprint != metadata.get("model_sha256", "")

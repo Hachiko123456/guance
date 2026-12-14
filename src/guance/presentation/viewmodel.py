@@ -114,6 +114,15 @@ class GuanceViewModel(QObject):
     winStatsClearAllRequested = Signal()
     winStatsExportRequested = Signal()
     winStatsRoomFilterRequested = Signal(str)
+    winStatsDeviceFilterRequested = Signal(str)
+    dataExportRequested = Signal(bool)
+    dataExportOptionsRequested = Signal(bool, bool, bool)
+    dataImportRequested = Signal(list)
+    deviceNameChangeRequested = Signal(str)
+    openExportsDirRequested = Signal()
+    dataTransferChanged = Signal()
+    peerSyncChanged = Signal()
+    peerSyncPingRequested = Signal()
     _incoming = Signal(str, object)
 
     def __init__(self, parent: QObject | None = None) -> None:
@@ -222,6 +231,48 @@ class GuanceViewModel(QObject):
             "quick_summary": "战绩：等待首局结算",
         }
         self._win_stats_export_feedback = ""
+        self._data_transfer: dict[str, Any] = {
+            "available": False,
+            "busy": False,
+            "device_id": "",
+            "short_id": "",
+            "device_name": "",
+            "local_matches": 0,
+            "imported_matches": 0,
+            "remote_devices": 0,
+            "local_captures": 0,
+            "imported_captures": 0,
+            "local_replays": 0,
+            "imported_replays": 0,
+            "local_incidents": 0,
+            "imported_incidents": 0,
+            "local_hand_cases": 0,
+            "imported_hand_cases": 0,
+            "training_episodes": 0,
+            "exports_dir": "",
+            "last_export": None,
+            "last_import": None,
+            "feedback": "",
+            "feedback_tone": "neutral",
+        }
+        self._peer_sync: dict[str, Any] = {
+            "configured": False,
+            "enabled": False,
+            "state": "disabled",
+            "self_device_id": "",
+            "self_short_id": "",
+            "self_device_name": "",
+            "room_id": "",
+            "peer_device_id": "",
+            "peer_short_id": "",
+            "peer_device_name": "",
+            "online_peer_count": 0,
+            "active_peers": [],
+            "last_rtt_ms": None,
+            "last_error": "",
+            "status_text": "未配置双机通道",
+            "tone": "neutral",
+        }
         self._terminal_game_key: tuple[Any, Any, Any] | None = None
         self._floating_layout: dict[str, Any] = {
             "saved": False, "mode": "right", "sizeMode": "fit",
@@ -322,6 +373,10 @@ class GuanceViewModel(QObject):
     winStats = Property("QVariantMap", lambda s: deepcopy(s._win_stats), notify=winStatsChanged)
     winStatsSummary = Property(str, lambda s: str(s._win_stats.get("quick_summary", "")), notify=winStatsChanged)
     winStatsExportFeedback = Property(str, lambda s: s._win_stats_export_feedback, notify=winStatsChanged)
+    dataTransfer = Property("QVariantMap", lambda s: deepcopy(s._data_transfer), notify=dataTransferChanged)
+    dataTransferBusy = Property(bool, lambda s: bool(s._data_transfer.get("busy", False)), notify=dataTransferChanged)
+    dataTransferFeedback = Property(str, lambda s: str(s._data_transfer.get("feedback", "")), notify=dataTransferChanged)
+    peerSync = Property("QVariantMap", lambda s: deepcopy(s._peer_sync), notify=peerSyncChanged)
     lastError = Property(str, lambda s: s._last_error, notify=diagnosticsChanged)
 
     def attach_live_hand(self, presenter: QObject | None) -> None:
@@ -612,6 +667,61 @@ class GuanceViewModel(QObject):
         if not self._demo:
             self.winStatsRoomFilterRequested.emit(str(room_tag or ""))
 
+    @Slot(str)
+    def request_win_stats_device_filter(self, device_key: str) -> None:
+        if not self._demo:
+            self.winStatsDeviceFilterRequested.emit(str(device_key or "local"))
+
+    @Slot(bool)
+    def request_data_export(self, incremental: bool = True) -> None:
+        if not self._demo and not bool(self._data_transfer.get("busy", False)):
+            inc = bool(incremental)
+            self.dataExportRequested.emit(inc)
+            self.dataExportOptionsRequested.emit(inc, False, False)
+
+    @Slot(bool, bool, bool)
+    def request_data_export_with_options(
+        self,
+        incremental: bool = True,
+        include_incidents: bool = False,
+        include_hand_cases: bool = False,
+    ) -> None:
+        if not self._demo and not bool(self._data_transfer.get("busy", False)):
+            inc = bool(incremental)
+            self.dataExportRequested.emit(inc)
+            self.dataExportOptionsRequested.emit(
+                inc, bool(include_incidents), bool(include_hand_cases)
+            )
+
+    @Slot(list)
+    def request_data_import(self, paths: list) -> None:
+        if self._demo or bool(self._data_transfer.get("busy", False)):
+            return
+        cleaned: list[str] = []
+        for item in paths or []:
+            text = item.toString() if hasattr(item, "toString") else str(item or "")
+            text = text.strip()
+            if not text:
+                continue
+            url = QUrl(text)
+            cleaned.append(url.toLocalFile() if url.isLocalFile() else text)
+        if cleaned:
+            self.dataImportRequested.emit(cleaned)
+
+    @Slot(str)
+    def request_rename_device(self, name: str) -> None:
+        if not self._demo and str(name or "").strip():
+            self.deviceNameChangeRequested.emit(str(name).strip())
+
+    @Slot()
+    def request_open_exports_dir(self) -> None:
+        self.openExportsDirRequested.emit()
+
+    @Slot()
+    def request_peer_sync_ping(self) -> None:
+        if not self._demo and bool(self._peer_sync.get("configured", False)):
+            self.peerSyncPingRequested.emit()
+
     def set_catalog(
         self,
         entries: Any,
@@ -889,6 +999,12 @@ class GuanceViewModel(QObject):
     def set_win_stats_export_feedback(self, text: str) -> None:
         self._dispatch("win_stats_feedback", {"text": safe_text(str(text or ""), 240)})
 
+    def apply_data_transfer(self, data: Mapping[str, Any]) -> None:
+        self._dispatch("data_transfer", dict(data))
+
+    def apply_peer_sync(self, data: Mapping[str, Any]) -> None:
+        self._dispatch("peer_sync", dict(data))
+
     def clear_advice(self, reason: str = '', *, generation: int | None = None,
                      sequence: int | None = None) -> None:
         record = {'reason': reason}
@@ -913,6 +1029,8 @@ class GuanceViewModel(QObject):
          "advice": self._advise, "log": self._log, "clear": self._clear,
          "win_stats": self._apply_win_stats,
          "win_stats_feedback": self._apply_win_stats_feedback,
+         "data_transfer": self._apply_data_transfer,
+         "peer_sync": self._apply_peer_sync,
          "hand_event": self.handReviewEvent.emit}[name](data)
 
     def _apply_win_stats(self, data: dict[str, Any]) -> None:
@@ -928,6 +1046,32 @@ class GuanceViewModel(QObject):
         if text != self._win_stats_export_feedback:
             self._win_stats_export_feedback = text
             self.winStatsChanged.emit()
+
+    def _apply_data_transfer(self, data: dict[str, Any]) -> None:
+        if not isinstance(data, Mapping):
+            return
+        merged = dict(self._data_transfer)
+        for key, value in data.items():
+            if key == "feedback":
+                merged[key] = safe_text(str(value or ""), 320)
+            else:
+                merged[key] = deepcopy(value)
+        if merged != self._data_transfer:
+            self._data_transfer = merged
+            self.dataTransferChanged.emit()
+
+    def _apply_peer_sync(self, data: dict[str, Any]) -> None:
+        if not isinstance(data, Mapping):
+            return
+        merged = dict(self._peer_sync)
+        for key, value in data.items():
+            if key in {"status_text", "last_error", "peer_device_name", "self_device_name"}:
+                merged[key] = safe_text(str(value or ""), 160)
+            else:
+                merged[key] = deepcopy(value)
+        if merged != self._peer_sync:
+            self._peer_sync = merged
+            self.peerSyncChanged.emit()
 
     @staticmethod
     def _key(data: dict[str, Any]) -> tuple[Any, Any, Any]:

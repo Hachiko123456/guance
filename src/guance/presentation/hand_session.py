@@ -9,6 +9,7 @@ from PySide6.QtCore import QObject, Qt, Signal, Slot
 from guance.contracts import (
     CanonicalPublicGameView, DeclaredFacts, decode_canonical_advice, validate_advice_for_view,
 )
+from guance.ports.model import DANKS_PROVIDERS
 from guance.presentation.live_hand import LiveHandPresenter
 
 
@@ -177,7 +178,7 @@ class HandSession(QObject):
             raw_facts = source.get("declared_facts")
             facts = DeclaredFacts.from_dict(raw_facts) if raw_facts is not None else None
             if (result.key != turn or not vm.matches_hand_view(view) or result.status != "ready"
-                    or result.provider != "danks_v3" or not result.candidates):
+                    or result.provider not in DANKS_PROVIDERS or not result.candidates):
                 self._invalidate("hand_changed")
                 return
             validate_advice_for_view(view, result, declared_facts=facts)

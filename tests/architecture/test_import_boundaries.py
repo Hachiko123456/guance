@@ -73,6 +73,7 @@ def test_application_controller_does_not_import_infrastructure_adapters():
         "debug_capture.py",
         "diagnostics_service.py",
         "model_catalog_coordinator.py",
+        "peer_sync_service.py",
         "stats_telemetry_coordinator.py",
     ):
         imports = _imports(SRC / "application" / module_name)
@@ -101,9 +102,10 @@ def test_vision_and_windows_infrastructure_do_not_import_application():
 
 
 def test_ports_vision_has_no_inner_layer_dependencies():
-    imports = _imports(SRC / "ports" / "vision.py")
-    forbidden = sorted(name for name in imports if name.startswith("guance."))
-    assert not forbidden, forbidden
+    for port_name in ("vision.py", "peer_sync.py"):
+        imports = _imports(SRC / "ports" / port_name)
+        forbidden = sorted(name for name in imports if name.startswith("guance."))
+        assert not forbidden, (port_name, forbidden)
 
 
 def test_default_registry_contains_no_test_only_fake_provider():

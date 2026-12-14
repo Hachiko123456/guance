@@ -1405,3 +1405,170 @@ def test_stats_page_renders_room_filter_room_cards_and_beans_summary(split_ui) -
     QTest.mouseClick(root, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, center)
     _settle(app, 50)
     assert selected_rooms == ["classic_middle"]
+
+
+def test_settings_data_transfer_card_buttons_rename_and_import_dialog(ui) -> None:
+    app, _engine, root, vm = ui
+    vm.apply_data_transfer({
+        "available": True,
+        "busy": False,
+        "device_id": "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "short_id": "a1b2c3d4",
+        "device_name": "书房主力机",
+        "local_matches": 14,
+        "imported_matches": 22,
+        "remote_devices": 2,
+        "local_captures": 4,
+        "imported_captures": 6,
+        "local_replays": 12,
+        "imported_replays": 18,
+        "local_incidents": 3,
+        "local_hand_cases": 2,
+        "training_episodes": 11,
+        "feedback": "增量导出完成：bundle.zip",
+        "feedback_tone": "success",
+    })
+    vm.navigate("settings")
+    app.processEvents()
+
+    card = _child(root, "dataTransferCard")
+    assert card is not None and card.property("visible") is True
+    counts_txt = str(_child(root, "dataTransferCountsText").property("text"))
+    assert "本机 14 局" in counts_txt
+    assert "牌谱 12 份" in counts_txt
+    assert "已导入 22 局" in counts_txt
+    assert "牌谱 18 份" in counts_txt
+    assert "2 台设备" in counts_txt
+    feedback_txt = str(_child(root, "dataTransferFeedbackText").property("text"))
+    assert "增量导出完成" in feedback_txt
+
+    inc_check = _child(root, "exportIncludeIncidentsCheck")
+    hc_check = _child(root, "exportIncludeHandCasesCheck")
+    assert inc_check is not None and inc_check.property("checked") is False
+    assert hc_check is not None and hc_check.property("checked") is False
+
+    # Export incremental + full + opt-in options + open dir signals
+    exports: list[bool] = []
+    export_opts: list[tuple[bool, bool, bool]] = []
+    opened: list[bool] = []
+    renames: list[str] = []
+    imports: list[list[str]] = []
+    vm.dataExportRequested.connect(exports.append)
+    vm.dataExportOptionsRequested.connect(lambda a, b, c: export_opts.append((a, b, c)))
+    vm.openExportsDirRequested.connect(lambda: opened.append(True))
+    vm.deviceNameChangeRequested.connect(renames.append)
+    vm.dataImportRequested.connect(imports.append)
+
+    _click(_child(root, "exportDataIncrementalButton"))
+    inc_check.setProperty("checked", True)
+    hc_check.setProperty("checked", True)
+    app.processEvents()
+    _click(_child(root, "exportDataFullButton"))
+    _click(_child(root, "openExportsDirButton"))
+    assert exports == [True, False]
+    assert export_opts == [(True, False, False), (False, True, True)]
+    assert opened == [True]
+
+    # Rename device
+    name_input = _child(root, "deviceNameInput")
+    assert str(name_input.property("text")) == "书房主力机"
+    name_input.setProperty("text", "客厅收集机")
+    app.processEvents()
+    _click(_child(root, "saveDeviceNameButton"))
+    assert renames == ["客厅收集机"]
+
+    # Multi-file import dialog accepts file:/// URLs and emits local paths
+    dialog = root.findChild(QObject, "importDataDialog")
+    assert dialog is not None
+    dialog.setProperty("files", ["file:///D:/tmp/a.zip", "file:///D:/tmp/b.zip"])
+    dialog.accepted.emit()
+    app.processEvents()
+    assert len(imports) == 1
+    assert len(imports[0]) == 2
+    assert imports[0][0].endswith("a.zip") and imports[0][1].endswith("b.zip")
+
+
+def test_stats_page_device_filter_pills_and_imported_badge(split_ui) -> None:
+    from PySide6.QtCore import QPointF
+    from guance.domain.win_stats import MatchRecord, build_win_stats_snapshot
+
+    app, _engine, root, vm = split_ui
+    root.resize(560, 820)
+    rec = MatchRecord(
+        session_id="desktop-sub1", game_id="g1", recorded_at="2026-12-07T07:00:00+00:00",
+        model_id="danks_v3", model_version="v3",
+        level=2, won=True, grade_delta=3, tier="double_win",
+        my_rank=1, partner_rank=2, autoplay_used=True,
+    )
+    snap = build_win_stats_snapshot([rec], [rec], current_model_id="danks_v3")
+    snap["active_device_filter"] = "local"
+    snap["active_device_label"] = "仅本机"
+    snap["imported_total_games"] = 25
+    snap["device_options"] = [
+        {"key": "local", "label": "仅本机", "games": 10, "active": True},
+        {"key": "all", "label": "全部设备", "games": 35, "active": False},
+        {"key": "deadbeef01", "label": "笔记本A", "games": 25, "active": False},
+    ]
+    snap["recent_matches"] = [{
+        "game_id": "g1", "level": 2, "won": True, "grade_delta": 3,
+        "tier": "double_win", "label": "双上", "short_label": "双上",
+        "rank_text": "1/2", "model_id": "danks_v3",
+        "room_tag": "classic_entry", "room_short_label": "初级",
+        "net_bean_delta": 4500, "net_bean_compact": "+4500",
+        "any_hosted": False, "autoplay_used": True,
+        "doubled": False, "double_decision": "", "duration_text": "1分50秒", "time_text": "12-07 14:10",
+        "device_id": "deadbeef01", "device_name": "笔记本A", "is_imported": True,
+    }]
+    vm.apply_win_stats(snap)
+    vm.navigate("stats")
+    _settle(app, 80)
+
+    stats_page = _child(root, "statsPage")
+    dev_row = _quick_named(stats_page, "winStatsDeviceFilterRow")
+    assert dev_row is not None and dev_row.isVisible()
+    all_pill = _quick_named(stats_page, "winStatsDeviceFilterPill_all")
+    assert all_pill is not None and all_pill.isVisible()
+    badge = _quick_named(stats_page, "matchImportedDeviceBadge")
+    assert badge is not None and badge.isVisible()
+
+    selected_devices: list[str] = []
+    vm.winStatsDeviceFilterRequested.connect(selected_devices.append)
+    center = all_pill.mapToScene(QPointF(all_pill.width() / 2, all_pill.height() / 2)).toPoint()
+    QTest.mouseClick(root, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, center)
+    _settle(app, 50)
+    assert selected_devices == ["all"]
+
+
+def test_settings_peer_sync_card_hidden_when_unconfigured_and_pings_when_connected(split_ui) -> None:
+    app, _engine, root, vm = split_ui
+    vm.navigate("settings")
+    _settle(app, 60)
+
+    settings_page = _child(root, "settingsPage")
+    card = _quick_named(settings_page, "peerSyncCard")
+    assert card is not None
+    assert card.property("visible") is False
+
+    pings: list[bool] = []
+    vm.peerSyncPingRequested.connect(lambda: pings.append(True))
+
+    vm.apply_peer_sync({
+        "configured": True,
+        "enabled": True,
+        "state": "connected",
+        "self_short_id": "aaaa1111",
+        "peer_short_id": "bbbb2222",
+        "peer_device_name": "PC-Beta",
+        "room_id": "0123456789abcdef",
+        "last_rtt_ms": 34.0,
+        "status_text": "队友在线：PC-Beta · 34 ms",
+        "tone": "success",
+    })
+    _settle(app, 60)
+    assert card.property("visible") is True
+    status_txt = _quick_named(settings_page, "peerSyncStatusText")
+    assert status_txt is not None and "PC-Beta" in str(status_txt.property("text"))
+    ping_btn = _quick_named(settings_page, "peerSyncPingButton")
+    assert ping_btn is not None and ping_btn.property("enabled") is True
+    vm.request_peer_sync_ping()
+    assert pings == [True]

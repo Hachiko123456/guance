@@ -6,6 +6,8 @@ from ctypes import wintypes as W
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from functools import lru_cache
+import os
+import re
 import sys
 import time
 
@@ -25,6 +27,12 @@ _SM_CXVIRTUALSCREEN = 78
 _SM_CYVIRTUALSCREEN = 79
 
 _DPI_PER_MONITOR_V2 = -4
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_GW_OWNER = 4
+_GWL_EXSTYLE = -20
+_WS_EX_TOPMOST = 0x00000008
+_GA_ROOT = 2
+_SAFE_TECH_TOKEN_RE = re.compile(r"[^A-Za-z0-9._:-]+")
 _BLOCKING_KEYS_IDLE = (0x01, 0x02, 0x04, 0x05, 0x06, 0x10, 0x11, 0x12, 0x5B, 0x5C)
 _BLOCKING_KEYS_PRESSED = (0x02, 0x04, 0x05, 0x06, 0x10, 0x11, 0x12, 0x5B, 0x5C)
 
@@ -70,12 +78,258 @@ class _INPUT(C.Structure):
     _fields_ = [("type", W.DWORD), ("union", _INPUT_UNION)]
 
 
+class _LASTINPUTINFO(C.Structure):
+    _fields_ = [("cbSize", W.UINT), ("dwTime", W.DWORD)]
+
+
 @lru_cache
 def _user32(name: str, result, *args):
     lib = C.WinDLL("user32", use_last_error=True, winmode=0x800)  # LOAD_LIBRARY_SEARCH_SYSTEM32
     fn = getattr(lib, name)
     fn.restype, fn.argtypes = result, args
     return fn
+
+
+@lru_cache
+def _kernel32(name: str, result, *args):
+    lib = C.WinDLL("kernel32", use_last_error=True, winmode=0x800)  # LOAD_LIBRARY_SEARCH_SYSTEM32
+    fn = getattr(lib, name)
+    fn.restype, fn.argtypes = result, args
+    return fn
+
+
+def _sanitize_tech_token(raw: str, *, limit: int = 64) -> str:
+    cleaned = _SAFE_TECH_TOKEN_RE.sub("", str(raw or "").strip())
+    return cleaned[:limit]
+
+
+def describe_foreground_window(fg_hwnd: int, *, game_hwnd: int = 0) -> dict[str, object]:
+    """Return privacy-safe Win32 technical fingerprint of the foreground window.
+
+    Strictly read-only and privacy-safe:
+      - NEVER reads window title text (no ``GetWindowTextW``; uses ``GetWindowTextLengthW``
+        only as a boolean ``fg_has_title`` indicator).
+      - NEVER exposes full filesystem paths (process executable basename only).
+      - NEVER exposes raw PIDs or HWNDs in logs/UI summaries.
+    """
+    fg_int = int(fg_hwnd or 0) if isinstance(fg_hwnd, int) and not isinstance(fg_hwnd, bool) else 0
+    game_int = int(game_hwnd or 0) if isinstance(game_hwnd, int) and not isinstance(game_hwnd, bool) else 0
+    fg_is_zero = fg_int <= 0
+    fg_exe = ""
+    fg_class = ""
+    fg_size = ""
+    fg_same_pid = False
+    fg_overlaps_game = False
+    fg_minimized = False
+    fg_topmost = False
+    fg_has_title = False
+    fg_owned_by_game = False
+    queried_win32 = False
+
+    if sys.platform == "win32":
+        if game_int > 0:
+            try:
+                fg_minimized = bool(_user32("IsIconic", W.BOOL, W.HWND)(game_int))
+            except Exception:
+                fg_minimized = False
+
+        if not fg_is_zero:
+            queried_win32 = True
+            try:
+                cls_buf = C.create_unicode_buffer(128)
+                n_cls = int(_user32("GetClassNameW", C.c_int, W.HWND, W.LPWSTR, C.c_int)(fg_int, cls_buf, 128))
+                if n_cls > 0:
+                    fg_class = _sanitize_tech_token(cls_buf.value, limit=64)
+            except Exception:
+                fg_class = ""
+
+            try:
+                ex_style = int(_user32("GetWindowLongW", W.LONG, W.HWND, C.c_int)(fg_int, _GWL_EXSTYLE))
+                fg_topmost = bool(ex_style & _WS_EX_TOPMOST)
+            except Exception:
+                fg_topmost = False
+
+            try:
+                # Length check ONLY — never reads or copies any window title text.
+                fg_has_title = int(_user32("GetWindowTextLengthW", C.c_int, W.HWND)(fg_int)) > 0
+            except Exception:
+                fg_has_title = False
+
+            if game_int > 0:
+                try:
+                    owner = int(_user32("GetWindow", W.HWND, W.HWND, W.UINT)(fg_int, _GW_OWNER) or 0)
+                    fg_owned_by_game = owner == game_int
+                except Exception:
+                    fg_owned_by_game = False
+
+            fg_pid = W.DWORD(0)
+            game_pid = W.DWORD(0)
+            try:
+                _user32("GetWindowThreadProcessId", W.DWORD, W.HWND, C.POINTER(W.DWORD))(
+                    fg_int, C.byref(fg_pid)
+                )
+            except Exception:
+                pass
+            if game_int > 0:
+                try:
+                    _user32("GetWindowThreadProcessId", W.DWORD, W.HWND, C.POINTER(W.DWORD))(
+                        game_int, C.byref(game_pid)
+                    )
+                except Exception:
+                    pass
+            if fg_pid.value > 0 and game_pid.value > 0 and fg_pid.value == game_pid.value:
+                fg_same_pid = True
+
+            if fg_pid.value > 0:
+                handle = None
+                try:
+                    handle = _kernel32("OpenProcess", W.HANDLE, W.DWORD, W.BOOL, W.DWORD)(
+                        _PROCESS_QUERY_LIMITED_INFORMATION, False, fg_pid.value
+                    )
+                    if handle:
+                        path_buf = C.create_unicode_buffer(512)
+                        size = W.DWORD(512)
+                        ok = bool(
+                            _kernel32(
+                                "QueryFullProcessImageNameW",
+                                W.BOOL,
+                                W.HANDLE,
+                                W.DWORD,
+                                W.LPWSTR,
+                                C.POINTER(W.DWORD),
+                            )(handle, 0, path_buf, C.byref(size))
+                        )
+                        if ok and path_buf.value:
+                            fg_exe = _sanitize_tech_token(os.path.basename(path_buf.value), limit=64)
+                except Exception:
+                    fg_exe = ""
+                finally:
+                    if handle:
+                        try:
+                            _kernel32("CloseHandle", W.BOOL, W.HANDLE)(handle)
+                        except Exception:
+                            pass
+
+            try:
+                fg_rect = W.RECT()
+                get_rect = _user32("GetWindowRect", W.BOOL, W.HWND, C.POINTER(W.RECT))
+                if get_rect(fg_int, C.byref(fg_rect)):
+                    fw = max(0, int(fg_rect.right) - int(fg_rect.left))
+                    fh = max(0, int(fg_rect.bottom) - int(fg_rect.top))
+                    fg_size = f"{fw}x{fh}"
+                    if game_int > 0 and not fg_minimized:
+                        game_rect = W.RECT()
+                        if get_rect(game_int, C.byref(game_rect)):
+                            ix0 = max(int(fg_rect.left), int(game_rect.left))
+                            iy0 = max(int(fg_rect.top), int(game_rect.top))
+                            ix1 = min(int(fg_rect.right), int(game_rect.right))
+                            iy1 = min(int(fg_rect.bottom), int(game_rect.bottom))
+                            fg_overlaps_game = (ix1 > ix0) and (iy1 > iy0)
+            except Exception:
+                fg_overlaps_game = False
+
+    if fg_minimized:
+        summary = "游戏窗口已最小化"
+    elif fg_is_zero:
+        summary = "fg=0(无前台窗口)"
+    else:
+        parts: list[str] = [f"fg={fg_exe}" if fg_exe else "fg=unknown"]
+        if fg_class:
+            parts.append(f"cls={fg_class}")
+        if fg_size:
+            parts.append(f"sz={fg_size}")
+        if fg_topmost:
+            parts.append("topmost")
+        if fg_owned_by_game:
+            parts.append("owned")
+        if queried_win32 and (fg_size or fg_class):
+            parts.append("titled" if fg_has_title else "notitle")
+        if fg_same_pid:
+            parts.append("same_pid")
+        if fg_overlaps_game:
+            parts.append("overlap")
+        summary = "|".join(parts)[:140]
+
+    return {
+        "fg_is_zero": fg_is_zero,
+        "fg_exe": fg_exe,
+        "fg_class": fg_class,
+        "fg_size": fg_size,
+        "fg_same_pid": fg_same_pid,
+        "fg_overlaps_game": fg_overlaps_game,
+        "fg_minimized": fg_minimized,
+        "fg_topmost": fg_topmost,
+        "fg_has_title": fg_has_title,
+        "fg_owned_by_game": fg_owned_by_game,
+        "summary": summary,
+    }
+
+
+def system_tick_ms() -> int | None:
+    """Return 32-bit Windows tick count in ms matching ``LASTINPUTINFO.dwTime``."""
+    if sys.platform != "win32":
+        return None
+    try:
+        val = int(_kernel32("GetTickCount64", C.c_uint64)())
+        return val & 0xFFFFFFFF
+    except Exception:
+        try:
+            return int(_kernel32("GetTickCount", W.DWORD)()) & 0xFFFFFFFF
+        except Exception:
+            return None
+
+
+def last_input_tick_ms() -> int | None:
+    """Return ``GetLastInputInfo().dwTime`` (32-bit ms tick), or None off Windows."""
+    if sys.platform != "win32":
+        return None
+    try:
+        info = _LASTINPUTINFO(cbSize=C.sizeof(_LASTINPUTINFO), dwTime=0)
+        ok = bool(_user32("GetLastInputInfo", W.BOOL, C.POINTER(_LASTINPUTINFO))(C.byref(info)))
+        return int(info.dwTime) & 0xFFFFFFFF if ok else None
+    except Exception:
+        return None
+
+
+def last_input_idle_seconds() -> float | None:
+    """Return seconds elapsed since the last system-wide mouse/keyboard input."""
+    now_ms = system_tick_ms()
+    last_ms = last_input_tick_ms()
+    if now_ms is None or last_ms is None:
+        return None
+    elapsed_ms = (now_ms - last_ms) & 0xFFFFFFFF
+    if elapsed_ms >= 0x80000000:
+        return 0.0
+    return float(elapsed_ms) / 1000.0
+
+
+def human_input_since_tick(own_tick_ms: int, *, grace_ms: int = 400) -> bool | None:
+    """Return True if a physical input event occurred strictly after ``own_tick_ms + grace_ms``."""
+    last_ms = last_input_tick_ms()
+    if last_ms is None:
+        return None
+    delta = (last_ms - (int(own_tick_ms) & 0xFFFFFFFF)) & 0xFFFFFFFF
+    if delta == 0 or delta >= 0x80000000:
+        return False
+    return delta > max(0, int(grace_ms))
+
+
+def point_hits_window(point: tuple[int, int], game_hwnd: int) -> bool:
+    """Return True only if the topmost visible window at physical ``point`` belongs to ``game_hwnd``."""
+    if sys.platform != "win32" or not isinstance(game_hwnd, int) or game_hwnd <= 0:
+        return False
+    try:
+        with dpi_aware_v2():
+            pt = W.POINT(int(point[0]), int(point[1]))
+            hit = int(_user32("WindowFromPoint", W.HWND, W.POINT)(pt) or 0)
+            if hit <= 0:
+                return False
+            if hit == game_hwnd:
+                return True
+            root = int(_user32("GetAncestor", W.HWND, W.HWND, W.UINT)(hit, _GA_ROOT) or 0)
+            return root == game_hwnd
+    except Exception:
+        return False
 
 
 @contextmanager

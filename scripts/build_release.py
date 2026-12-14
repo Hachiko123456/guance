@@ -10,6 +10,7 @@ from pathlib import Path, PurePosixPath
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 import zipfile
@@ -75,6 +76,9 @@ HAND_REVIEW_PROFILES = frozenset({PROFILE_DANKS_CPU, PROFILE_DANKS_ONNX})
 BUILD_PROFILE_ENV = "GUANCE_BUILD_PROFILE"
 DANKS_NATIVE_DIR_NAME = "native"
 DANKS_VENDOR_MANIFEST = "guance/infrastructure/model/danks_v3/vendor/vendor_manifest.json"
+DANKS_V4_VENDOR_MANIFEST = "guance/infrastructure/model/danks_v4/vendor/vendor_manifest.json"
+DANKS_V5_VENDOR_MANIFEST = "guance/infrastructure/model/danks_v5/vendor/vendor_manifest.json"
+_DANKS_ONNX_PROVIDERS = frozenset({"danks_v3", "danks_v4", "danks_v5"})
 _CONTROLLED_CRT_NAMES = frozenset({
     "concrt140.dll", "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll",
     "msvcp140_codecvt_ids.dll", "vcruntime140.dll", "vcruntime140_1.dll",
@@ -95,6 +99,9 @@ HAND_REVIEW_PLUGIN = "PySide6/plugins/multimedia/ffmpegmediaplugin.dll"
 HAND_REVIEW_GLYPHS = "guance/infrastructure/vision/hand_glyphs.json"
 REMATCH_TEMPLATES = "guance/infrastructure/vision/rematch_templates.json"
 PLAY_BUTTON_TEMPLATES = "guance/infrastructure/vision/play_button_templates.json"
+# C-level dynamic imports required by pywin32 (e.g. pywintypes312.dll imports
+# win32timezone when converting FILETIME in GetFileInformationByHandle).
+HAND_REVIEW_PYZ_MODULES = ("win32timezone",)
 _CV2_LOADER_FILES = ("__init__.py", "cv2.pyd", "config.py", "config-3.py", "load_config_py3.py")
 _FFMPEG_PREFIXES = ("avcodec-", "avdevice-", "avfilter-", "avformat-", "avutil-",
                     "postproc-", "swresample-", "swscale-")
@@ -319,6 +326,27 @@ def validate_hand_review_package(root: Path, internal: Path, *, enabled: bool) -
                 raise RuntimeError(f"hand-review package file differs from build input: {relative}")
 
 
+def validate_hand_review_pyz_modules(exe_path: Path) -> None:
+    """Verify frozen Guance.exe bundles C-level dynamic Python modules needed by hand-review."""
+    if not exe_path.is_file():
+        raise RuntimeError(f"missing frozen executable for PYZ validation: {exe_path}")
+    from PyInstaller.archive.readers import CArchiveReader, ZlibArchiveReader
+
+    archive = CArchiveReader(str(exe_path))
+    if "PYZ.pyz" not in archive.toc:
+        raise RuntimeError(f"frozen executable is missing PYZ.pyz: {exe_path}")
+    with tempfile.TemporaryDirectory(prefix="guance-pyz-check-") as temp_dir:
+        pyz_path = Path(temp_dir) / "PYZ.pyz"
+        pyz_path.write_bytes(archive.extract("PYZ.pyz"))
+        pyz = ZlibArchiveReader(str(pyz_path))
+        present = set(pyz.toc.keys())
+    missing = [name for name in HAND_REVIEW_PYZ_MODULES if name not in present]
+    if missing:
+        raise RuntimeError(
+            f"hand-review frozen PYZ is missing required hidden modules: {missing}"
+        )
+
+
 def _file_inventory(root: Path) -> dict[str, tuple[int, str]]:
     return {
         file.relative_to(root).as_posix(): (file.stat().st_size, _sha256(file))
@@ -351,6 +379,8 @@ def bundle_provider_runtimes(profile: str = PROFILE_DEFAULT) -> dict[str, tuple[
         return {
             "fabledan": ("numpy", None),
             "danks_v3": ("onnx", 2),
+            "danks_v4": ("onnx", 2),
+            "danks_v5": ("onnx", 2),
         }
     return {
         "fabledan": ("numpy", None),
@@ -362,11 +392,11 @@ _BUNDLE_PROVIDER_RUNTIMES = bundle_provider_runtimes(PROFILE_DEFAULT)
 
 
 def is_skipped_catalog_bundle(bundle: Path, *, profile: str) -> bool:
-    """Return True when a catalog dir is a valid DanKS V3 bundle for the other runtime.
+    """Return True when a catalog dir is a valid DanKS bundle for another runtime.
 
     Corrupt manifests or unknown runtime values return False so validation fails fast.
     """
-    expected_runtime = bundle_provider_runtimes(profile)["danks_v3"][0]
+    allowed = bundle_provider_runtimes(profile)
     manifest_path = bundle / "manifest.json"
     if not manifest_path.is_file():
         return False
@@ -376,12 +406,12 @@ def is_skipped_catalog_bundle(bundle: Path, *, profile: str) -> bool:
         return False
     if not isinstance(manifest, dict):
         return False
+    provider = manifest.get("provider")
     runtime = manifest.get("runtime")
-    return (
-        manifest.get("provider") == "danks_v3"
-        and runtime in _DANKS_KNOWN_RUNTIMES
-        and runtime != expected_runtime
-    )
+    if provider not in _DANKS_ONNX_PROVIDERS or runtime not in _DANKS_KNOWN_RUNTIMES:
+        return False
+    expected = allowed.get(provider)
+    return expected is None or runtime != expected[0]
 
 
 def _validate_bundle_directory(bundle: Path, *, legacy: bool,
@@ -888,13 +918,13 @@ def _forbidden_ort_provider_files(root: Path) -> list[str]:
 
 
 def _validate_danks_onnx_bundle(bundle: Path) -> None:
-    """Strictly verify one DanKS V3 ONNX bundle directory."""
+    """Strictly verify one DanKS V3/V4/V5 ONNX bundle directory."""
     _validate_bundle_directory(bundle, legacy=False, profile=PROFILE_DANKS_ONNX)
     if not (bundle / "SHA256SUMS").is_file():
         raise RuntimeError(f"danks-onnx package validation failed; SHA256SUMS is missing: {bundle}")
     manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
-    if manifest.get("provider") != "danks_v3":
-        raise RuntimeError("danks-onnx package validation failed; bundle must be DanKS V3")
+    if manifest.get("provider") not in _DANKS_ONNX_PROVIDERS:
+        raise RuntimeError("danks-onnx package validation failed; bundle must be DanKS V3, V4, or V5")
     if (manifest.get("runtime") != "onnx"
             or manifest.get("backend") != "onnx"
             or manifest.get("artifact_format") != "onnx"):
@@ -1112,12 +1142,12 @@ def _validate_danks_onnx_package(package: Path, inputs: dict[str, Path], *,
     for bundle_dir in sorted(path for path in catalog_root.iterdir() if path.is_dir()):
         _validate_bundle_directory(bundle_dir, legacy=False, profile=PROFILE_DANKS_ONNX)
         manifest = json.loads((bundle_dir / "manifest.json").read_text(encoding="utf-8"))
-        if manifest.get("provider") == "danks_v3":
+        if manifest.get("provider") in _DANKS_ONNX_PROVIDERS:
             _validate_danks_onnx_bundle(bundle_dir)
             danks_bundle_count += 1
     if danks_bundle_count == 0:
         raise RuntimeError(
-            "danks-onnx package validation failed; at least one verified DanKS V3 ONNX bundle is required"
+            "danks-onnx package validation failed; at least one verified DanKS V3 ONNX bundle (or DanKS V4/V5 ONNX bundle) is required"
         )
     if "native_dir" in inputs:
         packaged_native = runtime_root / DANKS_NATIVE_DIR_NAME
@@ -1215,9 +1245,12 @@ def _validate_package(root: Path, package: Path | None = None, *, capture_runtim
     missing = [str(path) for path in required if not path.exists()]
     if missing:
         raise RuntimeError(f"package validation failed; missing required files: {missing}")
+    hand_review_enabled = danks_inputs is not None or danks_onnx_inputs is not None
     validate_hand_review_package(
-        root, internal, enabled=(danks_inputs is not None or danks_onnx_inputs is not None),
+        root, internal, enabled=hand_review_enabled,
     )
+    if hand_review_enabled:
+        validate_hand_review_pyz_modules(package / "Guance.exe")
 
     _require_same_inventory(
         root / "src" / "guance" / "presentation" / "qml",
@@ -1490,6 +1523,12 @@ def main() -> int:
         default=None,
         help="optional output path for --dist-archive (defaults to <dist>/Guance-<version>-<profile>-win64.<ext>)",
     )
+    parser.add_argument(
+        "--emqx-preset",
+        type=Path,
+        default=None,
+        help="optional local EMQX preset JSON to seal as portable_v1 into <package>/config/emqx_preset.json (never committed to Git)",
+    )
     args = parser.parse_args()
 
     root = Path(__file__).resolve().parents[1]
@@ -1536,12 +1575,12 @@ def main() -> int:
                 for bundle in catalog_bundles:
                     _validate_bundle_directory(bundle, legacy=False, profile=PROFILE_DANKS_ONNX)
                     manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
-                    if manifest.get("provider") == "danks_v3":
+                    if manifest.get("provider") in _DANKS_ONNX_PROVIDERS:
                         _validate_danks_onnx_bundle(bundle)
                         danks_count += 1
                 if danks_count == 0:
                     raise RuntimeError(
-                        "danks-onnx profile requires at least one verified DanKS V3 ONNX catalog bundle"
+                        "danks-onnx profile requires at least one verified DanKS V3 ONNX bundle (or DanKS V4/V5 ONNX bundle)"
                     )
             else:
                 catalog_root = root / "data" / "models" / "catalog"
@@ -1552,12 +1591,12 @@ def main() -> int:
                             continue
                         _validate_bundle_directory(bundle, legacy=False, profile=PROFILE_DANKS_ONNX)
                         manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
-                        if manifest.get("provider") == "danks_v3":
+                        if manifest.get("provider") in _DANKS_ONNX_PROVIDERS:
                             _validate_danks_onnx_bundle(bundle)
                             danks_count += 1
                 if danks_count == 0:
                     raise RuntimeError(
-                        "danks-onnx profile found no DanKS V3 ONNX bundle in data/models/catalog; "
+                        "danks-onnx profile found no DanKS V3 ONNX bundle (or DanKS V4/V5 ONNX bundle) in data/models/catalog; "
                         "pass --catalog-bundle <onnx-bundle-dir>"
                     )
             hand_review_sources(root)
@@ -1661,6 +1700,26 @@ def main() -> int:
             exclude_legacy_model=args.exclude_legacy_model,
             profile=args.profile,
         )
+        if args.emqx_preset is not None:
+            from guance.infrastructure.sync.preset_store import (
+                DEFAULT_PRESET_FILENAME,
+                load_preset_file,
+                redact_peer_sync_config,
+                write_portable_preset,
+            )
+
+            preset_cfg = load_preset_file(args.emqx_preset.resolve(), source="release_build")
+            dest_preset = dist / "Guance" / "config" / DEFAULT_PRESET_FILENAME
+            write_portable_preset(dest_preset, preset_cfg)
+            print(
+                json.dumps(
+                    {
+                        "emqx_preset_installed": str(dest_preset),
+                        "emqx_preset": redact_peer_sync_config(preset_cfg),
+                    },
+                    sort_keys=True,
+                )
+            )
         if args.dist_archive != "none":
             version = _project_version(root)
             default_name = f"Guance-{version}-{args.profile}-win64.{args.dist_archive}"

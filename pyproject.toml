@@ -12,6 +12,8 @@ dependencies = [
   "PySide6==6.11.1",
   "PyInstaller==6.21.0",
   "pywin32==311; sys_platform == 'win32'",
+  "paho-mqtt>=2.1.0,<3.0",
+  "cryptography>=44.0.0,<47.0",
 ]
 
 [project.optional-dependencies]

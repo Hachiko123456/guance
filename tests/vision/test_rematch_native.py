@@ -726,3 +726,33 @@ def test_private_native_window_receives_one_pair_at_the_verified_client_point():
     result = subprocess.run([sys.executable, "-B", "-c", code], cwd=Path(__file__).resolve().parents[2],
                             capture_output=True, timeout=20, creationflags=subprocess.CREATE_NO_WINDOW)
     assert result.returncode == 0, result.stderr.decode(errors="replace")
+
+
+def test_capture_window_ref_records_bounded_last_error_reason(monkeypatch):
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(native.sys, "platform", "win32")
+    monkeypatch.setattr(native, "_dpi_context", lambda _ctx: nullcontext())
+
+    monkeypatch.setattr(native, "_window_ref", lambda *a, **k: (_ for _ in ()).throw(native._Refused("untrusted_host")))
+    assert native.capture_window_ref_tolerant(1, 0, SIZE) is None
+    assert native.capture_window_ref_tolerant.last_error() == "untrusted_host"
+
+    monkeypatch.setattr(
+        native,
+        "_window_ref",
+        lambda *a, **k: (_ for _ in ()).throw(ModuleNotFoundError("No module named 'win32timezone'")),
+    )
+    assert native.capture_window_ref_tolerant(1, 0, SIZE) is None
+    assert native.capture_window_ref_tolerant.last_error() == "ModuleNotFoundError"
+
+    err = OSError("secret/path")
+    err.winerror = 32
+    monkeypatch.setattr(native, "_window_ref", lambda *a, **k: (_ for _ in ()).throw(err))
+    assert native.capture_window_ref(1, 0, SIZE) is None
+    assert native.capture_window_ref.last_error() == "OSError:32"
+
+    ok_ref = WindowRef(1, 2, (0, 0, *SIZE), 96, 0)
+    monkeypatch.setattr(native, "_window_ref", lambda *a, **k: ok_ref)
+    assert native.capture_window_ref_tolerant(1, 0, SIZE) == ok_ref
+    assert native.capture_window_ref_tolerant.last_error() == ""

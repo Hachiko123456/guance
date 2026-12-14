@@ -1,0 +1,29 @@
+{
+  "reference_commit": "61256febbabe08d107c2e32305e732ea02553a57",
+  "schema_version": "danks_v4_schema_v2",
+  "schema_sha256": "dd39efd97c31336e91400a24d245f4cd2b73c55987c6945fddcd7dcda0f937f5",
+  "import_rewrite": {
+    "DanKS_v4.core.": "guance.infrastructure.model.danks_v4.vendor."
+  },
+  "files": [
+    {
+      "source_path": "versions/v4/DanKS_v4/core/schema.py",
+      "vendored_path": "src/guance/infrastructure/model/danks_v4/vendor/schema.py",
+      "original_sha256": "8c2f39fca7e01c9b6c34ceb3fc185a7e7728cc9e6a116038a618b68cd102422c",
+      "vendored_sha256": "9d26fb2d7c8089e971782c6cb7d86db066aadbe2edde23d37b26add57dcb32f0"
+    },
+    {
+      "source_path": "versions/v4/DanKS_v4/core/canonical.py",
+      "vendored_path": "src/guance/infrastructure/model/danks_v4/vendor/canonical.py",
+      "original_sha256": "53e437e37562adc150721e3fb43873332d9c9b5a04e56f314b85dc7afc40cd6c",
+      "vendored_sha256": "b87c72b469801168fba48682589d0b94a30b311061b2ddb4fafd0c5462109526"
+    },
+    {
+      "source_path": "versions/v4/DanKS_v4/core/features.py",
+      "vendored_path": "src/guance/infrastructure/model/danks_v4/vendor/features.py",
+      "original_sha256": "498b5573baeb3557f91d528d8e8d82740ae005dfb57ae16832ea8f68878eb010",
+      "vendored_sha256": "9526bfdab99dc37a8eb3bca3b9fd990edc623743b3357793f62845d2f382e626"
+    }
+  ],
+  "note": "Pure-Python/NumPy DanKS v4 schema/canonical/features vendored for PyTorch-free ONNX inference; zero C++ or torch dependencies."
+}

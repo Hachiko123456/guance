@@ -11,7 +11,7 @@ from ctypes import wintypes as W
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import PureWindowsPath
-from threading import Lock
+from threading import Lock, local
 import time
 from time import monotonic
 
@@ -185,14 +185,35 @@ def _window_ref(hwnd, generation, size, *, max_delta: int = 0) -> WindowRef:
     return WindowRef(hwnd, pid, rect, dpi_x.value, generation)
 
 
+_LAST_WINDOW_REF_ERROR = local()
+
+
+def _format_window_ref_error(exc: Exception) -> str:
+    """Return a bounded, privacy-safe token describing why window_ref failed."""
+    if isinstance(exc, _Refused):
+        return str(exc.args[0]) if exc.args else "refused"
+    winerror = getattr(exc, "winerror", None)
+    if isinstance(winerror, int):
+        return f"{type(exc).__name__}:{winerror}"
+    return type(exc).__name__
+
+
+def last_window_ref_error() -> str:
+    """Return the most recent window_ref refusal code on the calling thread."""
+    return str(getattr(_LAST_WINDOW_REF_ERROR, "reason", "") or "")
+
+
 def capture_window_ref(hwnd: int, generation: int, size: tuple[int, int]) -> WindowRef | None:
     """Bind a Qt capture to unique physical bounds. Settings may be in the foreground."""
+    _LAST_WINDOW_REF_ERROR.reason = ""
     if sys.platform != "win32":
+        _LAST_WINDOW_REF_ERROR.reason = "unsupported_platform"
         return None
     try:
         with _dpi_context(-4):  # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
             return _window_ref(hwnd, generation, size)
-    except Exception:
+    except Exception as exc:
+        _LAST_WINDOW_REF_ERROR.reason = _format_window_ref_error(exc)
         return None
 
 
@@ -200,13 +221,20 @@ def capture_window_ref_tolerant(
     hwnd: int, generation: int, size: tuple[int, int], *, max_delta: int = 2
 ) -> WindowRef | None:
     """Bind a Qt capture to physical bounds, tolerating 1-2px DPI/WGC rounding differences."""
+    _LAST_WINDOW_REF_ERROR.reason = ""
     if sys.platform != "win32":
+        _LAST_WINDOW_REF_ERROR.reason = "unsupported_platform"
         return None
     try:
         with _dpi_context(-4):  # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
             return _window_ref(hwnd, generation, size, max_delta=max_delta)
-    except Exception:
+    except Exception as exc:
+        _LAST_WINDOW_REF_ERROR.reason = _format_window_ref_error(exc)
         return None
+
+
+capture_window_ref.last_error = last_window_ref_error  # type: ignore[attr-defined]
+capture_window_ref_tolerant.last_error = last_window_ref_error  # type: ignore[attr-defined]
 
 
 def _input_desktop(thread: int) -> bool:

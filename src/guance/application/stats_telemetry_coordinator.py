@@ -20,6 +20,8 @@ _ALLOWED_AUTOPLAY_EVENTS = frozenset({
     "autoplay_action",
     "autoplay_double_decision",
     "autoplay_paused",
+    "autoplay_focus_grace",
+    "autoplay_focus_recovered",
     "autoplay_window_ref_miss",
     "autoplay_settlement_wait",
     "autoplay_turn_wait",
@@ -126,16 +128,28 @@ class StatsTelemetryCoordinator:
         self._double_lock = threading.RLock()
         self._double_decisions: dict[tuple[str, str], dict[str, Any]] = {}
         self._room_filter = ""
+        self._device_filter = "local"
 
     @property
     def room_filter(self) -> str:
         return self._room_filter
+
+    @property
+    def device_filter(self) -> str:
+        return self._device_filter
 
     def set_room_filter(self, room_tag: str) -> None:
         raw = str(room_tag or "").strip().lower()
         norm = "" if (not raw or raw == "all") else ("unknown" if raw in ("unknown", "unclassified") else raw[:40])
         if norm != self._room_filter:
             self._room_filter = norm
+        self.publish()
+
+    def set_device_filter(self, device_key: str) -> None:
+        raw = str(device_key or "").strip().lower()
+        norm = "local" if (not raw or raw == "local") else ("all" if raw == "all" else raw[:64])
+        if norm != self._device_filter:
+            self._device_filter = norm
         self.publish()
 
     @property
@@ -197,6 +211,7 @@ class StatsTelemetryCoordinator:
         opening_strength: float | None = None,
         episode_id: str = "",
         capture_rel_path: str = "",
+        replay_rel_path: str = "",
         strategy_snapshot: str = "",
     ) -> MatchRecord | None:
         sid = str(table.get("session_id", "") or "").strip()
@@ -234,6 +249,7 @@ class StatsTelemetryCoordinator:
                 deferred_turns=deferred_turns,
                 episode_id=episode_id,
                 capture_rel_path=capture_rel_path,
+                replay_rel_path=replay_rel_path,
                 strategy_snapshot=strategy_snapshot,
             )
         except TypeError:
@@ -272,10 +288,12 @@ class StatsTelemetryCoordinator:
             "session_id", "game_id",
             "hand_detail", "snapshot_file", "trigger",
             "double_mode", "double_decision", "double_reason",
+            "pause_detail", "fg_exe", "fg_class", "fg_size",
         ):
             val = raw.get(key)
             if isinstance(val, str) and val:
-                safe_fields[key] = val[:120]
+                limit = 160 if key == "pause_detail" else 120
+                safe_fields[key] = val[:limit]
         for key in (
             "game_limit", "state_version", "width", "height",
             "visible_cards", "expected_cards",
@@ -287,7 +305,11 @@ class StatsTelemetryCoordinator:
             val = raw.get(key)
             if isinstance(val, (int, float)) and not isinstance(val, bool):
                 safe_fields[key] = round(float(val), 4)
-        for key in ("ok", "auto_no_double", "clicked_double"):
+        for key in (
+            "ok", "auto_no_double", "clicked_double",
+            "fg_same_pid", "fg_overlaps_game", "fg_is_zero", "fg_minimized",
+            "fg_topmost", "fg_has_title", "fg_owned_by_game",
+        ):
             val = raw.get(key)
             if isinstance(val, bool):
                 safe_fields[key] = val
@@ -330,6 +352,7 @@ class StatsTelemetryCoordinator:
             return
         action_val = ""
         pause_val = ""
+        pause_detail_val = str(safe_fields.get("pause_detail", "") or "")[:240]
         if safe_event == "autoplay_action" and safe_fields.get("ok") is True:
             kind = str(safe_fields.get("kind", "") or "")
             if kind in {"play", "pass"}:
@@ -347,7 +370,19 @@ class StatsTelemetryCoordinator:
                 state_version=sv,
                 autoplay_action=action_val,
                 autoplay_pause_reason=pause_val,
+                pause_detail=pause_detail_val,
             )
+        except TypeError:
+            try:
+                fn(
+                    session_id=sid,
+                    game_id=gid,
+                    state_version=sv,
+                    autoplay_action=action_val,
+                    autoplay_pause_reason=pause_val,
+                )
+            except Exception:
+                pass
         except Exception:
             pass
 
@@ -363,7 +398,11 @@ class StatsTelemetryCoordinator:
         advice_status: str = "ready",
         defer_code: str = "",
         top1_kind: str = "",
+        top1_cards: str = "",
+        top1_labels: str = "",
         top1_score: float | None = None,
+        top1_top2_gap: float | None = None,
+        candidates_json: str = "",
         elapsed_ms: float | None = None,
     ) -> None:
         if getattr(self._viewmodel, "demoMode", False):
@@ -384,8 +423,57 @@ class StatsTelemetryCoordinator:
                 advice_status=advice_status,
                 defer_code=defer_code,
                 top1_kind=top1_kind,
+                top1_cards=top1_cards,
+                top1_labels=top1_labels,
                 top1_score=top1_score,
+                top1_top2_gap=top1_top2_gap,
+                candidates_json=candidates_json,
                 elapsed_ms=elapsed_ms,
+            )
+        except TypeError:
+            try:
+                fn(
+                    session_id=session_id,
+                    game_id=game_id,
+                    state_version=state_version,
+                    trick=trick,
+                    is_free_lead=is_free_lead,
+                    hand_size=hand_size,
+                    model_id=model_id,
+                    advice_status=advice_status,
+                    defer_code=defer_code,
+                    top1_kind=top1_kind,
+                    top1_score=top1_score,
+                    elapsed_ms=elapsed_ms,
+                )
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    def upsert_model_metadata(self, metadata: Mapping[str, Any]) -> None:
+        if getattr(self._viewmodel, "demoMode", False) or not isinstance(metadata, Mapping):
+            return
+        fn = getattr(self._store, "upsert_model_metadata", None)
+        if not callable(fn):
+            return
+        model_id = str(metadata.get("model_id") or "").strip()
+        if not model_id:
+            return
+        try:
+            fn(
+                model_id=model_id,
+                provider=str(metadata.get("provider") or ""),
+                backend=str(metadata.get("backend") or ""),
+                runtime=str(metadata.get("runtime") or ""),
+                model_version=str(metadata.get("model_version") or ""),
+                training_version=str(metadata.get("training_version") or ""),
+                encoding_version=str(metadata.get("encoding_version") or ""),
+                algorithm=str(metadata.get("algorithm") or ""),
+                architecture=str(metadata.get("architecture") or ""),
+                artifact_sha256=str(metadata.get("model_sha256") or metadata.get("artifact_sha256") or ""),
+                artifact_bytes=metadata.get("artifact_bytes"),
+                classification=str(metadata.get("classification") or ""),
             )
         except Exception:
             pass
@@ -396,9 +484,16 @@ class StatsTelemetryCoordinator:
             return
         model_id, _, _ = self._model_identity_provider()
         try:
-            snap = self._store.snapshot(current_model_id=model_id, room_filter=self._room_filter)
+            snap = self._store.snapshot(
+                current_model_id=model_id,
+                room_filter=self._room_filter,
+                device_filter=self._device_filter,
+            )
         except TypeError:
-            snap = self._store.snapshot(current_model_id=model_id)
+            try:
+                snap = self._store.snapshot(current_model_id=model_id, room_filter=self._room_filter)
+            except TypeError:
+                snap = self._store.snapshot(current_model_id=model_id)
         apply_fn(snap)
 
     def reset_session(self) -> None:
@@ -424,9 +519,18 @@ class StatsTelemetryCoordinator:
         destination = self._exports_dir / f"win-stats-{time.strftime('%Y%m%d-%H%M%S')}.csv"
         try:
             try:
-                exported = Path(export_fn(destination, room_filter=self._room_filter))
+                exported = Path(
+                    export_fn(
+                        destination,
+                        room_filter=self._room_filter,
+                        device_filter=self._device_filter,
+                    )
+                )
             except TypeError:
-                exported = Path(export_fn(destination))
+                try:
+                    exported = Path(export_fn(destination, room_filter=self._room_filter))
+                except TypeError:
+                    exported = Path(export_fn(destination))
         except Exception as exc:
             self._log.write("win_stats_export_failed", level="ERROR", message=type(exc).__name__)
             if callable(feedback_fn):

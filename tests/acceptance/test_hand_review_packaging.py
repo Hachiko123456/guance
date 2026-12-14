@@ -99,7 +99,7 @@ def test_spec_inputs_and_lazy_imports_follow_profile(tmp_path, monkeypatch, prof
     assert (GLYPHS in datas) is enabled
     assert (REMATCH in datas) is enabled
     assert (PLAY_BUTTONS in datas) is enabled
-    lazy = {"cv2", "PySide6.QtMultimedia", "win32gui", "guance.presentation.live_hand",
+    lazy = {"cv2", "PySide6.QtMultimedia", "win32gui", "win32timezone", "guance.presentation.live_hand",
             "guance.infrastructure.vision.hand", "guance.infrastructure.vision.window"}
     if enabled:
         assert lazy <= set(options["hiddenimports"])
@@ -939,3 +939,34 @@ def test_qtwidgets_trim_and_dist_archive_7z_and_zip_roundtrip(tmp_path, monkeypa
         sz.extractall(path=extract_dir)
     assert (extract_dir / "Guance" / "Guance.exe").read_bytes() == sample_a
     assert (extract_dir / "Guance" / "_internal" / "data.bin").read_bytes() == sample_b
+
+
+def test_validate_hand_review_pyz_modules_checks_required_hidden_modules(tmp_path, monkeypatch):
+    from PyInstaller.archive import readers
+
+    fake_exe = tmp_path / "Guance.exe"
+    fake_exe.write_bytes(b"MZ")
+
+    class FakeCArchive:
+        toc = {"PYZ.pyz": (0, 0, 0, 0, "z", "PYZ.pyz")}
+
+        def __init__(self, _path):
+            pass
+
+        def extract(self, _name):
+            return b"pyz"
+
+    present_toc = {"win32con": (0, 0, 0)}
+
+    class FakeZlibArchive:
+        def __init__(self, _path):
+            self.toc = dict(present_toc)
+
+    monkeypatch.setattr(readers, "CArchiveReader", FakeCArchive)
+    monkeypatch.setattr(readers, "ZlibArchiveReader", FakeZlibArchive)
+
+    with pytest.raises(RuntimeError, match="win32timezone"):
+        build.validate_hand_review_pyz_modules(fake_exe)
+
+    present_toc["win32timezone"] = (0, 0, 0)
+    build.validate_hand_review_pyz_modules(fake_exe)

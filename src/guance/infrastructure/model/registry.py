@@ -45,6 +45,8 @@ def default_registry() -> ProviderRegistry:
     from .providers.guandan import GuandanProvider
     from .providers.guandan_marvel_v2 import GuandanMarvelV2Provider
     from .danks_v3.provider import DanksV3Provider
+    from .danks_v4.provider import DanksV4Provider
+    from .danks_v5.provider import DanksV5Provider
     registry = ProviderRegistry()
     registry.register("fabledan", FableDanProvider())
     guandan = GuandanProvider()
@@ -52,4 +54,6 @@ def default_registry() -> ProviderRegistry:
     registry.register("builtin.guandan", guandan)
     registry.register("guandan_marvel_v2", GuandanMarvelV2Provider())
     registry.register("danks_v3", DanksV3Provider())
+    registry.register("danks_v4", DanksV4Provider())
+    registry.register("danks_v5", DanksV5Provider())
     return registry

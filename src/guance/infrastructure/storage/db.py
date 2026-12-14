@@ -10,7 +10,9 @@ from pathlib import Path
 import sqlite3
 from threading import RLock
 
-SCHEMA_VERSION = 3
+from guance.domain.table_economics import compute_table_economics
+
+SCHEMA_VERSION = 6
 
 _MIGRATION_V1 = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -19,7 +21,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     ended_at     TEXT,
     app_version  TEXT NOT NULL DEFAULT '',
     screen_info  TEXT NOT NULL DEFAULT '',
-    note         TEXT NOT NULL DEFAULT ''
+    note         TEXT NOT NULL DEFAULT '',
+    device_id    TEXT NOT NULL DEFAULT '',
+    device_name  TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS matches (
@@ -48,6 +52,11 @@ CREATE TABLE IF NOT EXISTS matches (
     my_bean_delta          INTEGER,
     net_bean_delta         INTEGER,
     my_double_mult         INTEGER NOT NULL DEFAULT 1,
+    partner_double_mult    INTEGER NOT NULL DEFAULT 1,
+    opp_left_double_mult   INTEGER NOT NULL DEFAULT 1,
+    opp_right_double_mult  INTEGER NOT NULL DEFAULT 1,
+    my_effective_mult      REAL,
+    max_risk_beans         INTEGER,
     table_double_mults     TEXT NOT NULL DEFAULT '',
     table_bean_deltas      TEXT NOT NULL DEFAULT '',
     table_settle_flags     TEXT NOT NULL DEFAULT '',
@@ -76,7 +85,11 @@ CREATE TABLE IF NOT EXISTS matches (
     total_tricks           INTEGER NOT NULL DEFAULT 0,
     episode_id             TEXT NOT NULL DEFAULT '',
     capture_rel_path       TEXT NOT NULL DEFAULT '',
+    replay_rel_path        TEXT NOT NULL DEFAULT '',
     strategy_snapshot      TEXT NOT NULL DEFAULT '',
+    device_id              TEXT NOT NULL DEFAULT '',
+    device_name            TEXT NOT NULL DEFAULT '',
+    imported_from          TEXT NOT NULL DEFAULT '',
     archived               INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
     UNIQUE(session_id, game_id)
 );
@@ -91,6 +104,8 @@ CREATE INDEX IF NOT EXISTS idx_matches_double
     ON matches(archived, autoplay_double, double_decision);
 CREATE INDEX IF NOT EXISTS idx_matches_room_model
     ON matches(archived, room_tag, model_id, ended_at DESC);
+CREATE INDEX IF NOT EXISTS idx_matches_device_imported
+    ON matches(archived, imported_from, device_id, ended_at DESC);
 
 CREATE TABLE IF NOT EXISTS turn_telemetry (
     id                    INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -105,10 +120,16 @@ CREATE TABLE IF NOT EXISTS turn_telemetry (
     advice_status         TEXT NOT NULL,
     defer_code            TEXT NOT NULL DEFAULT '',
     top1_kind             TEXT NOT NULL DEFAULT '',
+    top1_cards            TEXT NOT NULL DEFAULT '',
+    top1_labels           TEXT NOT NULL DEFAULT '',
     top1_score            REAL,
+    top1_top2_gap         REAL,
+    candidates_json       TEXT NOT NULL DEFAULT '',
     elapsed_ms            REAL,
     autoplay_action       TEXT NOT NULL DEFAULT '',
     autoplay_pause_reason TEXT NOT NULL DEFAULT '',
+    pause_detail          TEXT NOT NULL DEFAULT '',
+    device_id             TEXT NOT NULL DEFAULT '',
     UNIQUE(session_id, game_id, state_version)
 );
 
@@ -116,6 +137,45 @@ CREATE INDEX IF NOT EXISTS idx_telemetry_game
     ON turn_telemetry(session_id, game_id);
 CREATE INDEX IF NOT EXISTS idx_telemetry_pause
     ON turn_telemetry(autoplay_pause_reason) WHERE autoplay_pause_reason != '';
+
+CREATE TABLE IF NOT EXISTS data_sync_history (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    direction        TEXT NOT NULL CHECK (direction IN ('export', 'import')),
+    bundle_id        TEXT NOT NULL,
+    mode             TEXT NOT NULL DEFAULT '',
+    source_device_id TEXT NOT NULL DEFAULT '',
+    source_name      TEXT NOT NULL DEFAULT '',
+    archive_name     TEXT NOT NULL DEFAULT '',
+    archive_sha256   TEXT NOT NULL DEFAULT '',
+    recorded_at      TEXT NOT NULL,
+    summary_json     TEXT NOT NULL DEFAULT '{}',
+    UNIQUE(direction, bundle_id)
+);
+
+CREATE TABLE IF NOT EXISTS export_watermarks (
+    kind        TEXT NOT NULL,
+    item_key    TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    exported_at TEXT NOT NULL,
+    bundle_id   TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (kind, item_key)
+);
+
+CREATE TABLE IF NOT EXISTS model_metadata (
+    model_id         TEXT PRIMARY KEY,
+    provider         TEXT NOT NULL DEFAULT '',
+    backend          TEXT NOT NULL DEFAULT '',
+    runtime          TEXT NOT NULL DEFAULT '',
+    model_version    TEXT NOT NULL DEFAULT '',
+    training_version TEXT NOT NULL DEFAULT '',
+    encoding_version TEXT NOT NULL DEFAULT '',
+    algorithm        TEXT NOT NULL DEFAULT '',
+    architecture     TEXT NOT NULL DEFAULT '',
+    artifact_sha256  TEXT NOT NULL DEFAULT '',
+    artifact_bytes   INTEGER,
+    classification   TEXT NOT NULL DEFAULT '',
+    updated_at       TEXT NOT NULL DEFAULT ''
+);
 """
 
 _MATCHES_V2_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -155,6 +215,90 @@ _MATCHES_V3_COLUMNS: tuple[tuple[str, str], ...] = (
     ("total_actions", "INTEGER NOT NULL DEFAULT 0"),
     ("total_tricks", "INTEGER NOT NULL DEFAULT 0"),
     ("strategy_snapshot", "TEXT NOT NULL DEFAULT ''"),
+)
+
+_SESSIONS_V4_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("device_id", "TEXT NOT NULL DEFAULT ''"),
+    ("device_name", "TEXT NOT NULL DEFAULT ''"),
+)
+
+_MATCHES_V4_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("device_id", "TEXT NOT NULL DEFAULT ''"),
+    ("device_name", "TEXT NOT NULL DEFAULT ''"),
+    ("imported_from", "TEXT NOT NULL DEFAULT ''"),
+)
+
+_TELEMETRY_V4_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("device_id", "TEXT NOT NULL DEFAULT ''"),
+)
+
+_SYNC_TABLES_V4 = """
+CREATE INDEX IF NOT EXISTS idx_matches_device_imported
+    ON matches(archived, imported_from, device_id, ended_at DESC);
+
+CREATE TABLE IF NOT EXISTS data_sync_history (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    direction        TEXT NOT NULL CHECK (direction IN ('export', 'import')),
+    bundle_id        TEXT NOT NULL,
+    mode             TEXT NOT NULL DEFAULT '',
+    source_device_id TEXT NOT NULL DEFAULT '',
+    source_name      TEXT NOT NULL DEFAULT '',
+    archive_name     TEXT NOT NULL DEFAULT '',
+    archive_sha256   TEXT NOT NULL DEFAULT '',
+    recorded_at      TEXT NOT NULL,
+    summary_json     TEXT NOT NULL DEFAULT '{}',
+    UNIQUE(direction, bundle_id)
+);
+
+CREATE TABLE IF NOT EXISTS export_watermarks (
+    kind        TEXT NOT NULL,
+    item_key    TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    exported_at TEXT NOT NULL,
+    bundle_id   TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (kind, item_key)
+);
+"""
+
+_MATCHES_V5_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("replay_rel_path", "TEXT NOT NULL DEFAULT ''"),
+)
+
+_TELEMETRY_V5_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("top1_cards", "TEXT NOT NULL DEFAULT ''"),
+    ("top1_labels", "TEXT NOT NULL DEFAULT ''"),
+    ("top1_top2_gap", "REAL"),
+    ("candidates_json", "TEXT NOT NULL DEFAULT ''"),
+)
+
+_MODEL_METADATA_TABLE_V5 = """
+CREATE TABLE IF NOT EXISTS model_metadata (
+    model_id         TEXT PRIMARY KEY,
+    provider         TEXT NOT NULL DEFAULT '',
+    backend          TEXT NOT NULL DEFAULT '',
+    runtime          TEXT NOT NULL DEFAULT '',
+    model_version    TEXT NOT NULL DEFAULT '',
+    training_version TEXT NOT NULL DEFAULT '',
+    encoding_version TEXT NOT NULL DEFAULT '',
+    algorithm        TEXT NOT NULL DEFAULT '',
+    architecture     TEXT NOT NULL DEFAULT '',
+    artifact_sha256  TEXT NOT NULL DEFAULT '',
+    artifact_bytes   INTEGER,
+    classification   TEXT NOT NULL DEFAULT '',
+    updated_at       TEXT NOT NULL DEFAULT ''
+);
+"""
+
+_MATCHES_V6_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("partner_double_mult", "INTEGER NOT NULL DEFAULT 1"),
+    ("opp_left_double_mult", "INTEGER NOT NULL DEFAULT 1"),
+    ("opp_right_double_mult", "INTEGER NOT NULL DEFAULT 1"),
+    ("my_effective_mult", "REAL"),
+    ("max_risk_beans", "INTEGER"),
+)
+
+_TELEMETRY_V6_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("pause_detail", "TEXT NOT NULL DEFAULT ''"),
 )
 
 
@@ -211,6 +355,12 @@ class GuanceDatabase:
                     self._migrate_v1_to_v2()
                 if current < 3:
                     self._migrate_v2_to_v3()
+                if current < 4:
+                    self._migrate_v3_to_v4()
+                if current < 5:
+                    self._migrate_v4_to_v5()
+                if current < 6:
+                    self._migrate_v5_to_v6()
 
     def _migrate_v1_to_v2(self) -> None:
         """Idempotently add opening-double audit columns to an existing v1 database."""
@@ -241,6 +391,95 @@ class GuanceDatabase:
             "CREATE INDEX IF NOT EXISTS idx_matches_room_model "
             "ON matches(archived, room_tag, model_id, ended_at DESC)"
         )
+        self._conn.execute("PRAGMA user_version = 3")
+        self._conn.commit()
+
+    def _migrate_v3_to_v4(self) -> None:
+        """Idempotently add multi-device identity and export/import sync tables."""
+        for table, columns in (
+            ("sessions", _SESSIONS_V4_COLUMNS),
+            ("matches", _MATCHES_V4_COLUMNS),
+            ("turn_telemetry", _TELEMETRY_V4_COLUMNS),
+        ):
+            existing = {
+                str(row[1])
+                for row in self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            for col_name, col_def in columns:
+                if col_name not in existing:
+                    self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
+        self._conn.executescript(_SYNC_TABLES_V4)
+        self._conn.execute("PRAGMA user_version = 4")
+        self._conn.commit()
+
+    def _migrate_v4_to_v5(self) -> None:
+        """Idempotently add replay path links, rich turn decision details, and model metadata."""
+        for table, columns in (
+            ("matches", _MATCHES_V5_COLUMNS),
+            ("turn_telemetry", _TELEMETRY_V5_COLUMNS),
+        ):
+            existing = {
+                str(row[1])
+                for row in self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            for col_name, col_def in columns:
+                if col_name not in existing:
+                    self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
+        self._conn.executescript(_MODEL_METADATA_TABLE_V5)
+        self._conn.execute("PRAGMA user_version = 5")
+        self._conn.commit()
+
+    def _migrate_v5_to_v6(self) -> None:
+        """Idempotently add relative doubling / settlement risk columns and focus pause detail."""
+        for table, columns in (
+            ("matches", _MATCHES_V6_COLUMNS),
+            ("turn_telemetry", _TELEMETRY_V6_COLUMNS),
+        ):
+            existing = {
+                str(row[1])
+                for row in self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            for col_name, col_def in columns:
+                if col_name not in existing:
+                    self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
+
+        # Backfill relative doubling & risk metrics for all existing rows from table_double_mults + room terms.
+        rows = self._conn.execute(
+            """
+            SELECT id, my_seat, table_double_mults, room_base_score, room_ticket, room_cap, room_tag
+            FROM matches
+            WHERE my_seat IN (0, 1, 2, 3)
+              AND (TRIM(table_double_mults) != '' OR room_base_score IS NOT NULL)
+            """
+        ).fetchall()
+        for row in rows:
+            econ = compute_table_economics(
+                my_seat=int(row["my_seat"]),
+                seat_double_multipliers=str(row["table_double_mults"] or ""),
+                room_ticket=row["room_ticket"],
+                room_base_score=row["room_base_score"],
+                room_cap=row["room_cap"],
+                room_tag=str(row["room_tag"] or ""),
+            )
+            self._conn.execute(
+                """
+                UPDATE matches
+                SET partner_double_mult = CASE WHEN partner_double_mult <= 1 AND ? > 1 THEN ? ELSE partner_double_mult END,
+                    opp_left_double_mult = CASE WHEN opp_left_double_mult <= 1 AND ? > 1 THEN ? ELSE opp_left_double_mult END,
+                    opp_right_double_mult = CASE WHEN opp_right_double_mult <= 1 AND ? > 1 THEN ? ELSE opp_right_double_mult END,
+                    my_effective_mult = COALESCE(my_effective_mult, ?),
+                    max_risk_beans = COALESCE(max_risk_beans, ?)
+                WHERE id = ?
+                """,
+                (
+                    econ.partner_double_mult, econ.partner_double_mult,
+                    econ.opp_left_double_mult, econ.opp_left_double_mult,
+                    econ.opp_right_double_mult, econ.opp_right_double_mult,
+                    econ.my_effective_mult,
+                    econ.max_risk_beans,
+                    int(row["id"]),
+                ),
+            )
         self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         self._conn.commit()
 

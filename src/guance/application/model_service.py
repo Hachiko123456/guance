@@ -14,7 +14,7 @@ from guance.contracts import (
     decode_canonical_advice,
 )
 from guance.ports.model import (
-    DANKS_REQUEST_FAILURES, MODEL_MESSAGES, ModelBackendError, ModelClient, ModelClientFactory, ModelSource,
+    DANKS_PROVIDERS, DANKS_REQUEST_FAILURES, MODEL_MESSAGES, ModelBackendError, ModelClient, ModelClientFactory, ModelSource,
     ResultCallback, StatusCallback, public_error, unavailable_client_factory,
 )
 from .advice_metrics import AdviceMetricsRecorder, _identity_from_tuple
@@ -214,7 +214,8 @@ class ModelService:
             # A newer observation can have the same printed hand after a pass.
             public_request = self._latest_public_request
             turn_failure = (
-                self._status.metadata.provider == parsed.provider == "danks_v3"
+                self._status.metadata.provider == parsed.provider
+                and parsed.provider in DANKS_PROVIDERS
                 and parsed.status == "unavailable" and parsed.error_code in DANKS_REQUEST_FAILURES
                 and not parsed.candidates
             )
@@ -222,7 +223,7 @@ class ModelService:
                 parsed.status != 'ready' or bool(parsed.error_message) or bool(parsed.error_code)
             )
         if stale:
-            if parsed.provider == "danks_v3" and self._on_danks_discard is not None:
+            if parsed.provider in DANKS_PROVIDERS and self._on_danks_discard is not None:
                 self._on_danks_discard(parsed, stale)
             return
         if invalid:
@@ -230,7 +231,7 @@ class ModelService:
             return
         if parsed.status == "ready" and self._metrics is not None and self._last_metrics_identity is not None:
             self._metrics.record_visible(_identity_from_tuple(self._last_metrics_identity))
-        if self._on_danks_result is not None and parsed.provider == "danks_v3" and public_request is not None:
+        if self._on_danks_result is not None and parsed.provider in DANKS_PROVIDERS and public_request is not None:
             self._on_danks_result(parsed, public_request)
         else:
             self._on_result(parsed)

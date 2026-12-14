@@ -14,7 +14,7 @@ from PySide6.QtCore import QCoreApplication, QEvent, QTimer, qInstallMessageHand
 from PySide6.QtGui import QFont, QGuiApplication, QIcon
 import shiboken6
 
-from .config import app_paths, ensure_app_paths
+from .config import app_base_dir, app_paths, ensure_app_paths
 from .presentation.app import create_ui
 from .presentation.viewmodel import GuanceViewModel
 
@@ -370,7 +370,12 @@ def create_live_controller(vm: GuanceViewModel, paths: dict[str, Path], *, model
     from .infrastructure.model.client import default_client_factory
     from .infrastructure.model.marvel_v2.decision_request import project_confirmed_decision
     from .infrastructure.protocol.live import GAME_HOST, parse_aggregate
-    from .infrastructure.storage import SqliteWinStatsStore
+    from .infrastructure.storage import (
+        DataTransferService,
+        PublicReplayRecorder,
+        SqliteWinStatsStore,
+        load_or_create_device_identity,
+    )
     from .infrastructure.model.package_assets import (
         DANKS_BUNDLE_DIR_NAME, DANKS_RULES_DIR_NAME, DANKS_RUNTIME_DIR_NAME,
         SOURCE_ENV, seed_packaged_catalog_bundles,
@@ -432,6 +437,29 @@ def create_live_controller(vm: GuanceViewModel, paths: dict[str, Path], *, model
             if capture_capability == "unavailable" else "自动检测"
         ),
     })
+    device_identity = load_or_create_device_identity(paths["config_dir"])
+    win_stats_store = SqliteWinStatsStore(
+        paths["data_dir"] / "data" / "guance.db",
+        legacy_json_path=paths["data_dir"] / "win_stats.json",
+        device_id=device_identity.device_id,
+        device_name=device_identity.device_name,
+    )
+    try:
+        from guance import __version__ as _guance_version
+    except Exception:
+        _guance_version = "0.1.0"
+    replay_recorder = PublicReplayRecorder(
+        paths["data_dir"] / "replays",
+        device_id=device_identity.device_id,
+        device_name=device_identity.device_name,
+    )
+    data_transfer_service = DataTransferService(
+        data_dir=paths["data_dir"],
+        config_dir=paths["config_dir"],
+        exports_dir=paths["exports_dir"],
+        store=win_stats_store,
+        app_version=str(_guance_version),
+    )
     return GuanceController(
         vm, paths=paths, model_client_factory=model_client_factory or default_client_factory,
         # Local game numbers restart at game-0001 in a fresh process. Keep
@@ -446,15 +474,66 @@ def create_live_controller(vm: GuanceViewModel, paths: dict[str, Path], *, model
         canonical_converter_factory=CanonicalCaptureConverter,
         confirmed_decision_projector=project_confirmed_decision,
         catalog=catalog,
-        win_stats_store=SqliteWinStatsStore(
-            paths["data_dir"] / "data" / "guance.db",
-            legacy_json_path=paths["data_dir"] / "win_stats.json",
-        ),
+        win_stats_store=win_stats_store,
+        data_transfer_service=data_transfer_service,
+        replay_recorder=replay_recorder,
         initial_packaged_model=initial_packaged_model,
         recover_paused_on_next_deal=True,
         screen_info=_collect_screen_info(),
         strategy_metadata_provider=_build_strategy_metadata_provider(),
     )
+
+
+def _install_peer_sync(vm: GuanceViewModel, paths: dict[str, Path], controller: Any) -> Any | None:
+    """Start 0-config EMQX E2EE transport quietly if an untracked preset file is present."""
+    import threading
+    from .application.peer_sync_service import PeerSyncService
+    from .infrastructure.storage.device import load_or_create_device_identity
+    from .infrastructure.sync.emqx_mqtt import EmqxMqttTransport
+    from .infrastructure.sync.preset_store import load_peer_sync_preset, redact_peer_sync_config
+
+    try:
+        preset = load_peer_sync_preset(paths, app_base_dir=app_base_dir())
+    except Exception as exc:
+        controller.log.write("peer_sync_preset_invalid", level="WARNING", message=type(exc).__name__)
+        return None
+    if preset is None or not preset.enabled:
+        return None
+    try:
+        from guance import __version__ as _guance_version
+    except Exception:
+        _guance_version = "0.1.0"
+    identity = load_or_create_device_identity(paths["config_dir"])
+    transport = EmqxMqttTransport(
+        preset,
+        device_id=identity.device_id,
+        device_name=identity.device_name,
+        app_version=str(_guance_version),
+    )
+    service = PeerSyncService(
+        transport,
+        on_snapshot=lambda snap: vm.apply_peer_sync(snap.to_dict()),
+    )
+    ping_lock = threading.Lock()
+
+    def _run_ping() -> None:
+        if not ping_lock.acquire(blocking=False):
+            return
+        try:
+            service.ping_peer(timeout_s=5.0)
+        finally:
+            ping_lock.release()
+
+    vm.peerSyncPingRequested.connect(
+        lambda: threading.Thread(target=_run_ping, name="guance-peer-ping", daemon=True).start()
+    )
+    service.start()
+    meta = redact_peer_sync_config(preset)
+    controller.log.write(
+        "peer_sync_started",
+        message=f"room={meta.get('room_id', '')} source={meta.get('source', '')}",
+    )
+    return service
 
 
 def run_gui(args: Any, extra: list[str] | None = None) -> int:
@@ -574,11 +653,20 @@ def run_gui(args: Any, extra: list[str] | None = None) -> int:
             else:
                 app.aboutToQuit.connect(autoplay.close)
     controller.refresh_preflight()
+    peer_sync = None
+    if not getattr(args, "demo", False):
+        try:
+            peer_sync = _install_peer_sync(vm, paths, controller)
+        except Exception as exc:
+            controller.log.write("peer_sync_unavailable", level="WARNING", message=type(exc).__name__)
+        else:
+            if peer_sync is not None:
+                app.aboutToQuit.connect(peer_sync.close)
     if getattr(args, "demo", False):
         vm.enable_demo()
     engine = create_ui(app, vm)
     root_holder["root"] = engine.rootObjects()[0] if engine.rootObjects() else None
-    engine._guance_keepalive = (paths, vm, controller, instance)
+    engine._guance_keepalive = (paths, vm, controller, instance, peer_sync)
     if getattr(args, "exit_after", 0):
         QTimer.singleShot(int(float(args.exit_after) * 1000), app.quit)
     try:

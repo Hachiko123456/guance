@@ -6,6 +6,7 @@ from pathlib import Path
 import time
 
 import numpy as np
+import pytest
 from PySide6.QtCore import QCoreApplication, QObject, Signal
 from PySide6.QtWidgets import QApplication
 
@@ -2358,3 +2359,713 @@ def test_autoplay_bridge_dismisses_two_consecutive_popups_then_switches_table() 
         with closing(session):
             pass
 
+def test_autoplay_focus_forensics_records_pause_detail_to_sqlite_and_never_exposes_title(
+    tmp_path,
+) -> None:
+    """External focus loss pauses immediately with exe/class forensics persisted to turn_telemetry."""
+    from guance.application.stats_telemetry_coordinator import StatsTelemetryCoordinator
+    from guance.infrastructure.storage import SqliteWinStatsStore
+
+    app = QApplication.instance() or QApplication([])
+    _ = app
+    vm = GuanceViewModel()
+    source = FakeWindowSource()
+    engine = AutoPlayEngine()
+    events: list[tuple[str, dict]] = []
+    store = SqliteWinStatsStore(tmp_path / "guance.db", device_id="1234567890abcdef", device_name="测试机")
+    coord = StatsTelemetryCoordinator(
+        viewmodel=vm,
+        store=store,
+        log=None,
+        exports_dir=tmp_path / "exports",
+        model_identity_provider=lambda: ("danks_v3", "v3", ""),
+    )
+
+    def _on_event(ev: str, fields: dict) -> None:
+        events.append((ev, dict(fields)))
+        coord.record_autoplay_event(ev, fields)
+
+    danks_source, view = _make_danks_source(session_id="s-fg", game_id="g-fg", state_version=4, request_id="r-fg")
+    reading = HandReading(
+        cards=(
+            VisibleCard("3S", True, (200, 315, 228, 370)),
+            VisibleCard("4H", False, (230, 340, 258, 395)),
+            VisibleCard("5C", False, (260, 340, 288, 395)),
+        )
+    )
+    buttons = ActionButtons(play_box=(540, 165, 660, 205), play_enabled=True, layout="lead")
+    ref = WindowRef(555, 42, (100, 50, 961, 534), 96, 1)
+    fg_hwnd = [999]
+
+    def _fake_desc(fg: int, *, game_hwnd: int = 0) -> dict[str, object]:
+        assert fg == 999 and game_hwnd == 555
+        return {
+            "fg_is_zero": False,
+            "fg_exe": "WeChat.exe",
+            "fg_class": "WeChatMainWndForPC",
+            "fg_same_pid": True,
+            "fg_overlaps_game": True,
+            "fg_minimized": False,
+            "summary": "fg=WeChat.exe|cls=WeChatMainWndForPC|same_pid|overlap",
+        }
+
+    session = AutoPlaySession(
+        vm,
+        source,
+        engine,
+        type("HR", (), {"read": lambda self, _rgb: reading})(),
+        type("BD", (), {"detect": lambda self, _rgb: buttons})(),
+        lambda hwnd, gen, size: ref if hwnd == 555 else None,
+        lambda points, *, guard: None,
+        hotkey_poll=lambda: False,
+        foreground_fn=lambda: fg_hwnd[0],
+        own_window_fn=lambda _h: False,
+        describe_foreground_fn=_fake_desc,
+        event_callback=_on_event,
+    )
+    vm.attach_autoplay(session)
+    try:
+        vm.apply_status({"running": True, "phase": "ready"})
+        vm.apply_observation({
+            "session_id": view.session_id,
+            "game_id": view.game_id,
+            "state_version": view.state_version,
+            "phase": "active",
+            "level": view.level,
+            "my_seat": 0,
+            "current_seat": 0,
+            "first_seat": 0,
+            "free_lead": True,
+            "seat_confirmed": True,
+            "hand": list(view.hand),
+            "remaining": list(view.remaining),
+            "history": [],
+        })
+        vm.apply_advice({
+            "session_id": view.session_id,
+            "game_id": view.game_id,
+            "state_version": view.state_version,
+            "request_id": "r-fg",
+            "status": "ready",
+            "provider": "danks_v3",
+            "_hand_review_source": danks_source,
+            "candidates": danks_source["result"]["candidates"],
+        })
+        session.set_enabled(True)
+        rgb = np.zeros((577, 948, 3), dtype=np.uint8)
+        source.captured.emit((555, 1, 1, time.monotonic(), rgb))
+        time.sleep(0.05)
+        source.captured.emit((555, 1, 2, time.monotonic(), rgb))
+        assert _wait_until(lambda: session.snapshot["phase"] == "paused")
+        snap = session.snapshot
+        assert snap["last_pause_reason"] == "window_not_foreground"
+        assert snap["last_pause_detail"] == "fg=WeChat.exe|cls=WeChatMainWndForPC|same_pid|overlap"
+        assert "WeChat.exe" in str(snap["message"])
+
+        paused_evs = [f for n, f in events if n == "autoplay_paused"]
+        assert paused_evs
+        assert paused_evs[0]["fg_exe"] == "WeChat.exe"
+        assert paused_evs[0]["fg_class"] == "WeChatMainWndForPC"
+        assert paused_evs[0]["fg_same_pid"] is True
+        assert "window_title" not in paused_evs[0]
+
+        trow = store.database.conn.execute(
+            "SELECT autoplay_pause_reason, pause_detail FROM turn_telemetry WHERE session_id = 's-fg' AND game_id = 'g-fg' AND state_version = 4"
+        ).fetchone()
+        assert trow is not None
+        assert trow["autoplay_pause_reason"] == "window_not_foreground"
+        assert trow["pause_detail"] == "fg=WeChat.exe|cls=WeChatMainWndForPC|same_pid|overlap"
+    finally:
+        with closing(session):
+            pass
+        store.close()
+
+
+def test_autoplay_transient_blur_grace_recovers_within_450ms_and_pauses_after_timeout() -> None:
+    """Brief fg==0 / non-overlapping TextInputHost.exe blur holds passively (<0.45s) then resumes or pauses."""
+    from guance.presentation.autoplay_session import TRANSIENT_BLUR_GRACE_SECONDS
+
+    app = QApplication.instance() or QApplication([])
+    _ = app
+    vm = GuanceViewModel()
+    source = FakeWindowSource()
+    clock_now = [time.monotonic()]
+    engine = AutoPlayEngine(clock=lambda: clock_now[0])
+    clicks: list[tuple[tuple[int, int], ...]] = []
+    events: list[tuple[str, dict]] = []
+
+    danks_source1, view1 = _make_danks_source(session_id="s-grace", game_id="g-grace", state_version=1, request_id="r-grace-1")
+    danks_source2, view2 = _make_danks_source(session_id="s-grace", game_id="g-grace", state_version=2, request_id="r-grace-2")
+    reading = HandReading(
+        cards=(
+            VisibleCard("3S", True, (200, 315, 228, 370)),
+            VisibleCard("4H", False, (230, 340, 258, 395)),
+            VisibleCard("5C", False, (260, 340, 288, 395)),
+        )
+    )
+    buttons = ActionButtons(play_box=(540, 165, 660, 205), play_enabled=True, layout="lead")
+    ref = WindowRef(555, 42, (100, 50, 961, 534), 96, 1)
+    fg_hwnd = [0]  # transient fg==0 right as plan is ready
+
+    def _desc_transient(fg: int, *, game_hwnd: int = 0) -> dict[str, object]:
+        if fg == 0:
+            return {
+                "fg_is_zero": True, "fg_exe": "", "fg_class": "",
+                "fg_same_pid": False, "fg_overlaps_game": False,
+                "fg_minimized": False, "summary": "fg=0(无前台窗口)",
+            }
+        return {
+            "fg_is_zero": False, "fg_exe": "TextInputHost.exe",
+            "fg_class": "Windows.UI.Core.CoreWindow",
+            "fg_same_pid": False, "fg_overlaps_game": False,
+            "fg_minimized": False, "summary": "fg=TextInputHost.exe|cls=Windows.UI.Core.CoreWindow",
+        }
+
+    session = AutoPlaySession(
+        vm,
+        source,
+        engine,
+        type("HR", (), {"read": lambda self, _rgb: reading})(),
+        type("BD", (), {"detect": lambda self, _rgb: buttons})(),
+        lambda hwnd, gen, size: ref if hwnd == 555 else None,
+        lambda points, *, guard: clicks.append(tuple(points)),
+        hotkey_poll=lambda: False,
+        foreground_fn=lambda: fg_hwnd[0],
+        own_window_fn=lambda _h: False,
+        describe_foreground_fn=_desc_transient,
+        clock_fn=lambda: clock_now[0],
+        event_callback=lambda ev, f: events.append((ev, dict(f))),
+    )
+    vm.attach_autoplay(session)
+    try:
+        vm.apply_status({"running": True, "phase": "ready"})
+        vm.apply_observation({
+            "session_id": view1.session_id,
+            "game_id": view1.game_id,
+            "state_version": view1.state_version,
+            "phase": "active",
+            "level": view1.level,
+            "my_seat": 0,
+            "current_seat": 0,
+            "first_seat": 0,
+            "free_lead": True,
+            "seat_confirmed": True,
+            "hand": list(view1.hand),
+            "remaining": list(view1.remaining),
+            "history": [],
+        })
+        vm.apply_advice({
+            "session_id": view1.session_id,
+            "game_id": view1.game_id,
+            "state_version": view1.state_version,
+            "request_id": "r-grace-1",
+            "status": "ready",
+            "provider": "danks_v3",
+            "_hand_review_source": danks_source1,
+            "candidates": danks_source1["result"]["candidates"],
+        })
+        session.set_enabled(True)
+        rgb = np.zeros((577, 948, 3), dtype=np.uint8)
+        # 2 stable frames while fg==0 -> enters passive grace (NO pause, NO click!)
+        source.captured.emit((555, 1, 1, clock_now[0], rgb))
+        time.sleep(0.05)
+        clock_now[0] += 0.05
+        source.captured.emit((555, 1, 2, clock_now[0], rgb))
+        assert _wait_until(
+            lambda: any(ev == "autoplay_focus_grace" and f.get("reason") == "defer_transient" for ev, f in events)
+        )
+        assert _wait_until(lambda: session.snapshot["phase"] == "waiting_foreground")
+        assert session.snapshot["enabled"] is True
+        assert clicks == []
+
+        # Focus returns to game within 0.20s (< 0.45s) -> recovers seamlessly and clicks play!
+        clock_now[0] += 0.20
+        fg_hwnd[0] = 555
+        source.captured.emit((555, 1, 3, clock_now[0], rgb))
+        time.sleep(0.05)
+        clock_now[0] += 0.05
+        source.captured.emit((555, 1, 4, clock_now[0], rgb))
+        assert _wait_until(lambda: len(clicks) == 1)
+        assert any(ev == "autoplay_focus_grace" and f.get("reason") == "recovered" for ev, f in events)
+
+        # Turn 2: non-overlapping TextInputHost.exe lasts >= 0.45s -> MUST hard-pause with detail!
+        vm.apply_observation({
+            "session_id": view2.session_id,
+            "game_id": view2.game_id,
+            "state_version": view2.state_version,
+            "phase": "active",
+            "level": view2.level,
+            "my_seat": 0,
+            "current_seat": 0,
+            "first_seat": 0,
+            "free_lead": True,
+            "seat_confirmed": True,
+            "hand": list(view2.hand),
+            "remaining": list(view2.remaining),
+            "history": [],
+        })
+        vm.apply_advice({
+            "session_id": view2.session_id,
+            "game_id": view2.game_id,
+            "state_version": view2.state_version,
+            "request_id": "r-grace-2",
+            "status": "ready",
+            "provider": "danks_v3",
+            "_hand_review_source": danks_source2,
+            "candidates": danks_source2["result"]["candidates"],
+        })
+        fg_hwnd[0] = 777  # TextInputHost.exe
+        clock_now[0] += 0.10
+        source.captured.emit((555, 1, 5, clock_now[0], rgb))
+        time.sleep(0.05)
+        clock_now[0] += 0.05
+        source.captured.emit((555, 1, 6, clock_now[0], rgb))
+        assert _wait_until(lambda: session.snapshot["phase"] == "waiting_foreground")
+        assert len(clicks) == 1
+
+        clock_now[0] += TRANSIENT_BLUR_GRACE_SECONDS + 0.05
+        source.captured.emit((555, 1, 7, clock_now[0], rgb))
+        assert _wait_until(lambda: session.snapshot["phase"] == "paused")
+        assert session.snapshot["last_pause_reason"] == "window_not_foreground"
+        assert "TextInputHost.exe" in str(session.snapshot["last_pause_detail"])
+        assert len(clicks) == 1
+    finally:
+        with closing(session):
+            pass
+
+def test_autoplay_team_settlement_clicks_switch_opponent_and_uses_65s_timeout() -> None:
+    """Duo team settlement clicks '换对手' (switch_button) and allows 65s teammate-ready timeout."""
+    from guance.application.autoplay import (
+        REMATCH_NEW_GAME_TIMEOUT_SECONDS,
+        TEAM_REMATCH_NEW_GAME_TIMEOUT_SECONDS,
+    )
+    from guance.ports.vision import Scene
+
+    app = QApplication.instance() or QApplication([])
+    _ = app
+    vm = GuanceViewModel()
+    source = FakeWindowSource()
+    clock_now = [time.monotonic()]
+    engine = AutoPlayEngine(clock=lambda: clock_now[0])
+    clicks: list[tuple[tuple[int, int], ...]] = []
+    team_scene = [
+        Scene(
+            "settlement",
+            button=(488, 416, 605, 449),
+            switch_button=(231, 418, 349, 451),
+            reason="verified_team_settlement",
+        )
+    ]
+
+    class TeamDet:
+        def detect_for_autoplay(self, _rgb, *, cursor_pos=None):
+            return team_scene[0]
+
+        detect = detect_for_autoplay
+
+    ref = WindowRef(555, 42, (100, 50, 961, 534), 96, 1)
+    session = AutoPlaySession(
+        vm,
+        source,
+        engine,
+        type("HR", (), {"read": lambda self, _rgb: HandReading()})(),
+        type("BD", (), {"detect": lambda self, _rgb: ActionButtons()})(),
+        lambda hwnd, gen, size: ref if hwnd == 555 else None,
+        lambda points, *, guard: clicks.append(tuple(points)),
+        settlement_detector=TeamDet(),
+        hotkey_poll=lambda: False,
+        foreground_fn=lambda: 555,
+        own_window_fn=lambda _h: False,
+    )
+    vm.attach_autoplay(session)
+    try:
+        vm.apply_status({"running": True, "phase": "ready"})
+        vm.apply_table_state({
+            "session_id": "s-team", "game_id": "g-team-1", "state_version": 1,
+            "phase": "active", "level": 2, "my_seat": 0,
+            "first_seat": 0, "current_seat": 1, "seat_confirmed": True,
+            "hand": [encode_card(1, 3, 0)], "remaining": [1, 1, 1, 1], "history": [],
+        })
+        session.set_continue_mode("continuous", 0)
+        session.set_enabled(True)
+
+        # Game settles -> continuous mode watches for team settlement '换对手'
+        vm.apply_table_state({
+            "session_id": "s-team", "game_id": "g-team-1", "state_version": 2,
+            "phase": "settled", "level": 2, "my_seat": 0,
+            "first_seat": 0, "current_seat": 0, "seat_confirmed": True,
+            "hand": [], "remaining": [0, 0, 0, 0], "history": [],
+        })
+        rgb = np.zeros((577, 948, 3), dtype=np.uint8)
+        source.captured.emit((555, 1, 1, clock_now[0], rgb))
+        time.sleep(0.05)
+        clock_now[0] += SETTLEMENT_SETTLE_SECONDS + 0.1
+        source.captured.emit((555, 1, 2, clock_now[0], rgb))
+        assert _wait_until(lambda: session.snapshot["rematches"] == 1)
+        assert len(clicks) == 1
+        # Clicked center of switch_button (231..349, 418..451) + window origin (100, 50)
+        cx, cy = clicks[0][0]
+        assert 100 + 231 <= cx <= 100 + 349
+        assert 50 + 418 <= cy <= 50 + 451
+        assert "换对手" in str(session.snapshot["message"])
+
+        # Switch to '已准备，等待队友准备' waiting screen: still alive past solo 30s timeout!
+        team_scene[0] = Scene("playing", room_name="经典初级场", base_score=1000, reason="team_waiting_ready")
+        clock_now[0] += REMATCH_NEW_GAME_TIMEOUT_SECONDS + 5.0
+        source.captured.emit((555, 1, 3, clock_now[0], rgb))
+        time.sleep(0.08)
+        assert session.snapshot["enabled"] is True
+        assert session.snapshot["phase"] == "awaiting_new_game"
+
+        # Past TEAM_REMATCH_NEW_GAME_TIMEOUT_SECONDS (65s) -> cleanly pauses with teammate timeout!
+        clock_now[0] += (TEAM_REMATCH_NEW_GAME_TIMEOUT_SECONDS - REMATCH_NEW_GAME_TIMEOUT_SECONDS) + 1.0
+        assert _wait_until(lambda: session.snapshot["phase"] == "paused")
+        assert session.snapshot["last_pause_reason"] == "rematch_timeout"
+        assert "换对手" in str(session.snapshot["message"])
+    finally:
+        with closing(session):
+            pass
+
+
+def test_autoplay_wechat_host_focus_recovery_happy_path_and_circuit_breaker() -> None:
+    """Unattended WeChatAppEx Chrome_WidgetWin_0 focus steal recovers once safely, then trips breaker."""
+    from guance.presentation.autoplay_session import (
+        FOCUS_RECOVERY_COOLDOWN_SECONDS,
+        FOCUS_RECOVERY_SETTLE_SECONDS,
+    )
+
+    app = QApplication.instance() or QApplication([])
+    _ = app
+    vm = GuanceViewModel()
+    source = FakeWindowSource()
+    clock_now = [time.monotonic()]
+    engine = AutoPlayEngine(clock=lambda: clock_now[0])
+    clicks: list[tuple[tuple[int, int], ...]] = []
+    events: list[tuple[str, dict]] = []
+    refocus_calls: list[int] = []
+    hit_checks: list[tuple[tuple[int, int], int]] = []
+
+    reading = HandReading(
+        cards=(
+            VisibleCard("3S", True, (200, 315, 228, 370)),
+            VisibleCard("4H", False, (230, 340, 258, 395)),
+            VisibleCard("5C", False, (260, 340, 288, 395)),
+        )
+    )
+    buttons = ActionButtons(play_box=(540, 165, 660, 205), play_enabled=True, layout="lead")
+    ref = WindowRef(555, 42, (100, 50, 961, 534), 96, 1)
+    fg_hwnd = [999]  # WeChatAppEx sibling stole focus
+
+    def _desc_wechat_host(fg: int, *, game_hwnd: int = 0) -> dict[str, object]:
+        return {
+            "fg_is_zero": False,
+            "fg_exe": "WeChatAppEx.exe",
+            "fg_class": "Chrome_WidgetWin_0",
+            "fg_size": "480x320",
+            "fg_same_pid": False,
+            "fg_overlaps_game": True,
+            "fg_minimized": False,
+            "fg_topmost": False,
+            "fg_has_title": False,
+            "fg_owned_by_game": False,
+            "summary": "fg=WeChatAppEx.exe|cls=Chrome_WidgetWin_0|sz=480x320|notitle|overlap",
+        }
+
+    def _refocus(hwnd: int) -> bool:
+        refocus_calls.append(hwnd)
+        fg_hwnd[0] = hwnd
+        return True
+
+    def _point_hits(pt: tuple[int, int], hwnd: int) -> bool:
+        hit_checks.append((pt, hwnd))
+        return True
+
+    session = AutoPlaySession(
+        vm,
+        source,
+        engine,
+        type("HR", (), {"read": lambda self, _rgb: reading})(),
+        type("BD", (), {"detect": lambda self, _rgb: buttons})(),
+        lambda hwnd, gen, size: ref if hwnd == 555 else None,
+        lambda points, *, guard: clicks.append(tuple(points)),
+        hotkey_poll=lambda: False,
+        foreground_fn=lambda: fg_hwnd[0],
+        own_window_fn=lambda _h: False,
+        refocus_fn=_refocus,
+        describe_foreground_fn=_desc_wechat_host,
+        unattended_check_fn=lambda: True,
+        point_hits_game_fn=_point_hits,
+        clock_fn=lambda: clock_now[0],
+        event_callback=lambda ev, f: events.append((ev, dict(f))),
+    )
+    vm.attach_autoplay(session)
+    rgb = np.zeros((577, 948, 3), dtype=np.uint8)
+
+    def _arm_turn(game_id: str, sv: int, req_id: str) -> None:
+        dsrc, vw = _make_danks_source(session_id="s-rec", game_id=game_id, state_version=sv, request_id=req_id)
+        vm.apply_observation({
+            "session_id": vw.session_id,
+            "game_id": vw.game_id,
+            "state_version": vw.state_version,
+            "phase": "active",
+            "level": vw.level,
+            "my_seat": 0,
+            "current_seat": 0,
+            "first_seat": 0,
+            "free_lead": True,
+            "seat_confirmed": True,
+            "hand": list(vw.hand),
+            "remaining": list(vw.remaining),
+            "history": [],
+        })
+        vm.apply_advice({
+            "session_id": vw.session_id,
+            "game_id": vw.game_id,
+            "state_version": vw.state_version,
+            "request_id": req_id,
+            "status": "ready",
+            "provider": "danks_v3",
+            "_hand_review_source": dsrc,
+            "candidates": dsrc["result"]["candidates"],
+        })
+
+    try:
+        vm.apply_status({"running": True, "phase": "ready"})
+        _arm_turn("g-rec-1", 1, "r-rec-1")
+        session.set_enabled(True)
+
+        # 1. Two stable frames while WeChatAppEx holds focus -> triggers 6-gate refocus (NO immediate click!).
+        clock_now[0] = max(clock_now[0], time.monotonic())
+        source.captured.emit((555, 1, 1, clock_now[0], rgb))
+        time.sleep(0.05)
+        clock_now[0] += 0.05
+        source.captured.emit((555, 1, 2, clock_now[0], rgb))
+        assert _wait_until(lambda: any(ev == "autoplay_focus_recovered" for ev, _ in events))
+        assert refocus_calls == [555]
+        assert len(hit_checks) == 1
+        assert clicks == []
+        assert session.snapshot["enabled"] is True
+        rec_ev = next(f for ev, f in events if ev == "autoplay_focus_recovered")
+        assert rec_ev["fg_exe"] == "WeChatAppEx.exe"
+        assert rec_ev["fg_class"] == "Chrome_WidgetWin_0"
+        assert rec_ev["fg_size"] == "480x320"
+        assert rec_ev["fg_topmost"] is False
+        assert rec_ev["fg_has_title"] is False
+        assert "window_title" not in rec_ev
+
+        # Stale pre-settle frame (< 0.15s) MUST NOT click!
+        clock_now[0] += 0.05
+        source.captured.emit((555, 1, 3, clock_now[0], rgb))
+        time.sleep(0.05)
+        assert clicks == []
+
+        # Fresh post-settle frames (>= 0.15s) verify cleanly and click play!
+        clock_now[0] += FOCUS_RECOVERY_SETTLE_SECONDS + 0.05
+        source.captured.emit((555, 1, 4, clock_now[0], rgb))
+        time.sleep(0.05)
+        clock_now[0] += 0.05
+        source.captured.emit((555, 1, 5, clock_now[0], rgb))
+        assert _wait_until(lambda: len(clicks) == 1)
+
+        # 2. Gate 4 (same-game circuit breaker): 2nd blur in g-rec-1 MUST NOT refocus -> pauses!
+        _arm_turn("g-rec-1", 2, "r-rec-2")
+        fg_hwnd[0] = 999
+        clock_now[0] += 0.10
+        source.captured.emit((555, 1, 6, clock_now[0], rgb))
+        time.sleep(0.05)
+        clock_now[0] += 0.05
+        source.captured.emit((555, 1, 7, clock_now[0], rgb))
+        assert _wait_until(lambda: session.snapshot["phase"] == "paused")
+        assert session.snapshot["last_pause_reason"] == "window_not_foreground"
+        assert refocus_calls == [555]
+        assert len(clicks) == 1
+
+        # 3. Gate 4 (10-min cooldown across games): g-rec-2 only 120s later MUST NOT refocus -> pauses!
+        session.set_enabled(True)
+        _arm_turn("g-rec-2", 1, "r-rec-3")
+        fg_hwnd[0] = 999
+        clock_now[0] += 120.0
+        source.captured.emit((555, 1, 8, clock_now[0], rgb))
+        time.sleep(0.05)
+        clock_now[0] += 0.05
+        source.captured.emit((555, 1, 9, clock_now[0], rgb))
+        assert _wait_until(lambda: session.snapshot["phase"] == "paused")
+        assert refocus_calls == [555]
+
+        # 4. After 600s cooldown on a new game (g-rec-3) -> recovery works again once!
+        session.set_enabled(True)
+        _arm_turn("g-rec-3", 1, "r-rec-4")
+        fg_hwnd[0] = 999
+        clock_now[0] += FOCUS_RECOVERY_COOLDOWN_SECONDS + 5.0
+        source.captured.emit((555, 1, 10, clock_now[0], rgb))
+        time.sleep(0.05)
+        clock_now[0] += 0.05
+        source.captured.emit((555, 1, 11, clock_now[0], rgb))
+        assert _wait_until(lambda: len(refocus_calls) == 2)
+        assert session.snapshot["enabled"] is True
+    finally:
+        with closing(session):
+            pass
+
+
+@pytest.mark.parametrize(
+    "case_name,fg_desc,unattended,refocus_ok,point_hits",
+    [
+        (
+            "gate1_non_wechat_app",
+            {
+                "fg_is_zero": False, "fg_exe": "chrome.exe", "fg_class": "Chrome_WidgetWin_1",
+                "fg_size": "1200x800", "fg_same_pid": False, "fg_overlaps_game": True,
+                "fg_minimized": False, "fg_topmost": False, "fg_has_title": True,
+                "fg_owned_by_game": False, "summary": "fg=chrome.exe|cls=Chrome_WidgetWin_1|overlap",
+            },
+            True, True, True,
+        ),
+        (
+            "gate2_human_active",
+            {
+                "fg_is_zero": False, "fg_exe": "WeChatAppEx.exe", "fg_class": "Chrome_WidgetWin_0",
+                "fg_size": "480x320", "fg_same_pid": False, "fg_overlaps_game": True,
+                "fg_minimized": False, "fg_topmost": False, "fg_has_title": False,
+                "fg_owned_by_game": False, "summary": "fg=WeChatAppEx.exe|cls=Chrome_WidgetWin_0|overlap",
+            },
+            False, True, True,
+        ),
+        (
+            "gate3_topmost_modal",
+            {
+                "fg_is_zero": False, "fg_exe": "WeChatAppEx.exe", "fg_class": "Chrome_WidgetWin_0",
+                "fg_size": "480x320", "fg_same_pid": False, "fg_overlaps_game": True,
+                "fg_minimized": False, "fg_topmost": True, "fg_has_title": True,
+                "fg_owned_by_game": False,
+                "summary": "fg=WeChatAppEx.exe|cls=Chrome_WidgetWin_0|sz=480x320|topmost|titled|overlap",
+            },
+            True, True, True,
+        ),
+        (
+            "gate5_refocus_rejected",
+            {
+                "fg_is_zero": False, "fg_exe": "WeChatAppEx.exe", "fg_class": "Chrome_WidgetWin_0",
+                "fg_size": "480x320", "fg_same_pid": False, "fg_overlaps_game": True,
+                "fg_minimized": False, "fg_topmost": False, "fg_has_title": False,
+                "fg_owned_by_game": False, "summary": "fg=WeChatAppEx.exe|cls=Chrome_WidgetWin_0|overlap",
+            },
+            True, False, True,
+        ),
+        (
+            "gate5_point_occluded",
+            {
+                "fg_is_zero": False, "fg_exe": "WeChatAppEx.exe", "fg_class": "Chrome_WidgetWin_0",
+                "fg_size": "480x320", "fg_same_pid": False, "fg_overlaps_game": True,
+                "fg_minimized": False, "fg_topmost": False, "fg_has_title": False,
+                "fg_owned_by_game": False, "summary": "fg=WeChatAppEx.exe|cls=Chrome_WidgetWin_0|overlap",
+            },
+            True, True, False,
+        ),
+    ],
+)
+def test_autoplay_wechat_host_focus_recovery_fails_closed_on_negative_gates(
+    case_name: str,
+    fg_desc: dict[str, object],
+    unattended: bool,
+    refocus_ok: bool,
+    point_hits: bool,
+) -> None:
+    """Every single safety gate failure MUST fail closed immediately to pause with zero clicks."""
+    app = QApplication.instance() or QApplication([])
+    _ = app
+    vm = GuanceViewModel()
+    source = FakeWindowSource()
+    clock_now = [time.monotonic()]
+    engine = AutoPlayEngine(clock=lambda: clock_now[0])
+    clicks: list[tuple[tuple[int, int], ...]] = []
+    events: list[tuple[str, dict]] = []
+    refocus_calls: list[int] = []
+    fg_hwnd = [999]
+
+    reading = HandReading(
+        cards=(
+            VisibleCard("3S", True, (200, 315, 228, 370)),
+            VisibleCard("4H", False, (230, 340, 258, 395)),
+            VisibleCard("5C", False, (260, 340, 288, 395)),
+        )
+    )
+    buttons = ActionButtons(play_box=(540, 165, 660, 205), play_enabled=True, layout="lead")
+    ref = WindowRef(555, 42, (100, 50, 961, 534), 96, 1)
+
+    def _refocus(hwnd: int) -> bool:
+        refocus_calls.append(hwnd)
+        if refocus_ok:
+            fg_hwnd[0] = hwnd
+            return True
+        return False
+
+    session = AutoPlaySession(
+        vm,
+        source,
+        engine,
+        type("HR", (), {"read": lambda self, _rgb: reading})(),
+        type("BD", (), {"detect": lambda self, _rgb: buttons})(),
+        lambda hwnd, gen, size: ref if hwnd == 555 else None,
+        lambda points, *, guard: clicks.append(tuple(points)),
+        hotkey_poll=lambda: False,
+        foreground_fn=lambda: fg_hwnd[0],
+        own_window_fn=lambda _h: False,
+        refocus_fn=_refocus,
+        describe_foreground_fn=lambda _fg, *, game_hwnd=0: dict(fg_desc),
+        unattended_check_fn=lambda: unattended,
+        point_hits_game_fn=lambda _pt, _h: point_hits,
+        clock_fn=lambda: clock_now[0],
+        event_callback=lambda ev, f: events.append((ev, dict(f))),
+    )
+    vm.attach_autoplay(session)
+    try:
+        dsrc, vw = _make_danks_source(
+            session_id="s-neg", game_id=f"g-{case_name}", state_version=1, request_id=f"r-{case_name}"
+        )
+        vm.apply_status({"running": True, "phase": "ready"})
+        vm.apply_observation({
+            "session_id": vw.session_id,
+            "game_id": vw.game_id,
+            "state_version": vw.state_version,
+            "phase": "active",
+            "level": vw.level,
+            "my_seat": 0,
+            "current_seat": 0,
+            "first_seat": 0,
+            "free_lead": True,
+            "seat_confirmed": True,
+            "hand": list(vw.hand),
+            "remaining": list(vw.remaining),
+            "history": [],
+        })
+        vm.apply_advice({
+            "session_id": vw.session_id,
+            "game_id": vw.game_id,
+            "state_version": vw.state_version,
+            "request_id": f"r-{case_name}",
+            "status": "ready",
+            "provider": "danks_v3",
+            "_hand_review_source": dsrc,
+            "candidates": dsrc["result"]["candidates"],
+        })
+        session.set_enabled(True)
+        rgb = np.zeros((577, 948, 3), dtype=np.uint8)
+        clock_now[0] = max(clock_now[0], time.monotonic())
+        source.captured.emit((555, 1, 1, clock_now[0], rgb))
+        time.sleep(0.05)
+        clock_now[0] += 0.05
+        source.captured.emit((555, 1, 2, clock_now[0], rgb))
+        assert _wait_until(lambda: session.snapshot["phase"] == "paused")
+        assert session.snapshot["last_pause_reason"] == "window_not_foreground"
+        assert clicks == []
+        assert not any(ev == "autoplay_focus_recovered" for ev, _ in events)
+        if case_name in ("gate1_non_wechat_app", "gate2_human_active", "gate3_topmost_modal"):
+            assert refocus_calls == []
+        if case_name == "gate3_topmost_modal":
+            assert "topmost" in str(session.snapshot["last_pause_detail"])
+            paused_ev = next(f for ev, f in events if ev == "autoplay_paused")
+            assert paused_ev.get("fg_topmost") is True
+    finally:
+        with closing(session):
+            pass

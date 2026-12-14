@@ -24,7 +24,8 @@ from PyInstaller.building.datastruct import TOC
 ROOT = Path(SPECPATH).resolve()
 sys.path.insert(0, str(ROOT))
 from scripts.build_release import (
-    BUILD_PROFILE_ENV, CAPTURE_BACKEND_ENV, CATALOG_BUNDLES_ENV, DANKS_VENDOR_MANIFEST, EXCLUDE_LEGACY_MODEL_ENV,
+    BUILD_PROFILE_ENV, CAPTURE_BACKEND_ENV, CATALOG_BUNDLES_ENV, DANKS_V4_VENDOR_MANIFEST,
+    DANKS_V5_VENDOR_MANIFEST, DANKS_VENDOR_MANIFEST, EXCLUDE_LEGACY_MODEL_ENV,
     HAND_REVIEW_GLYPHS, HAND_REVIEW_PLUGIN, HAND_REVIEW_PROFILES, HAND_REVIEW_QT_DLLS,
     PLAY_BUTTON_TEMPLATES, REMATCH_TEMPLATES,
     PROFILE_DANKS_CPU, PROFILE_DANKS_ONNX, PROFILE_DEFAULT,
@@ -75,6 +76,8 @@ MITMPROXY_RUNTIME = ROOT / "runtime" / "mitmproxy"
 MODEL = ROOT / "data" / "profiles" / "tencent_daguandan" / "models" / "best.npz"
 MODEL_BUNDLE_ROOT = ROOT / "data" / "models"
 VENDOR_MANIFEST = ROOT / "src" / DANKS_VENDOR_MANIFEST
+V4_VENDOR_MANIFEST = ROOT / "src" / DANKS_V4_VENDOR_MANIFEST
+V5_VENDOR_MANIFEST = ROOT / "src" / DANKS_V5_VENDOR_MANIFEST
 RUNTIME_HOOK = ROOT / "scripts" / "qt_runtime_hook.py"
 EXCLUDE_CAPTURE_RUNTIME = os.environ.get("GUANCE_EXPERIMENTAL_PACKAGE_NO_CAPTURE_RUNTIME") == "1"
 CAPTURE_BACKEND = os.environ.get(CAPTURE_BACKEND_ENV, "auto").strip().lower() or "auto"
@@ -162,11 +165,44 @@ TARGET_HIDDEN_IMPORTS = [
     "uuid",
     "sqlite3",
     "_sqlite3",
+    "guance.domain.table_economics",
     "guance.domain.win_stats",
     "guance.infrastructure.win_stats_store",
     "guance.infrastructure.storage",
     "guance.infrastructure.storage.db",
+    "guance.infrastructure.storage.device",
+    "guance.infrastructure.storage.data_transfer",
+    "guance.infrastructure.storage.replays",
     "guance.infrastructure.storage.win_stats_repository",
+    "guance.ports.peer_sync",
+    "guance.application.peer_sync_service",
+    "guance.infrastructure.sync",
+    "guance.infrastructure.sync.e2ee",
+    "guance.infrastructure.sync.preset_store",
+    "guance.infrastructure.sync.emqx_mqtt",
+    "paho",
+    "paho.mqtt",
+    "paho.mqtt.client",
+    "paho.mqtt.enums",
+    "cryptography",
+    "cryptography.hazmat.primitives.ciphers.aead",
+    "cryptography.hazmat.primitives.kdf.hkdf",
+    "guance.infrastructure.model.danks_v4",
+    "guance.infrastructure.model.danks_v4.provider",
+    "guance.infrastructure.model.danks_v4.onnx_runtime",
+    "guance.infrastructure.model.danks_v4.adapter",
+    "guance.infrastructure.model.danks_v4.vendor",
+    "guance.infrastructure.model.danks_v4.vendor.schema",
+    "guance.infrastructure.model.danks_v4.vendor.canonical",
+    "guance.infrastructure.model.danks_v4.vendor.features",
+    "guance.infrastructure.model.danks_v5",
+    "guance.infrastructure.model.danks_v5.provider",
+    "guance.infrastructure.model.danks_v5.onnx_runtime",
+    "guance.infrastructure.model.danks_v5.adapter",
+    "guance.infrastructure.model.danks_v5.vendor",
+    "guance.infrastructure.model.danks_v5.vendor.schema",
+    "guance.infrastructure.model.danks_v5.vendor.canonical",
+    "guance.infrastructure.model.danks_v5.vendor.features",
 ]
 hand_review_datas = []
 hand_review_binaries = []
@@ -189,6 +225,9 @@ if HAND_REVIEW:
         "guance.infrastructure.vision.play_buttons", "guance.infrastructure.windows.mouse_input",
         "guance.application.autoplay", "guance.presentation.autoplay_session",
         "win32api", "win32con", "win32event", "win32file", "win32job", "win32process", "win32service",
+        # pywintypes312.dll dynamically imports win32timezone from C when converting
+        # FILETIME (e.g. win32file.GetFileInformationByHandle in rematch_input._official_host).
+        "win32timezone",
     ))
 else:
     hand_review_excludes = ["PySide6.QtMultimedia", "cv2"]
@@ -401,6 +440,8 @@ datas = [
     (str(APP_ICON), "."),
     (str(APP_QML), "guance/presentation/qml"),
     *([(str(VENDOR_MANIFEST), "guance/infrastructure/model/danks_v3/vendor")] if VENDOR_MANIFEST.is_file() else []),
+    *([(str(V4_VENDOR_MANIFEST), "guance/infrastructure/model/danks_v4/vendor")] if V4_VENDOR_MANIFEST.is_file() else []),
+    *([(str(V5_VENDOR_MANIFEST), "guance/infrastructure/model/danks_v5/vendor")] if V5_VENDOR_MANIFEST.is_file() else []),
     *([(str(MODEL), "data/profiles/tencent_daguandan/models")] if MODEL.is_file() and not EXCLUDE_LEGACY_MODEL else []),
     *MODEL_BUNDLE_DATAS,
     *target_qml_datas,

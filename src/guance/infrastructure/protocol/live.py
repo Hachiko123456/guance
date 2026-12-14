@@ -192,20 +192,30 @@ def _optional_3008_economics(
 
 def _optional_3003_evidence(
     group: dict[int, list[tuple[int, int | bytes]]],
-) -> tuple[tuple[int, ...] | None, tuple[float, ...] | None, int | None]:
+) -> tuple[tuple[int, ...] | None, tuple[float, ...] | None, int | None, int | None]:
     """Extract only structurally safe, neutral 3003 evidence.
 
-    Field 4 is retained as a four-byte seat-indexed snapshot, while field 5
-    is retained only as a finite pair of fixed64 values plus an optional flag.
-    Neither shape is assigned a doubling/per-player meaning here. Any
-    missing, duplicate, malformed, or non-finite value becomes ``None``.
+    Field 4 is retained as a four-byte seat-indexed snapshot, field 1 (proto3
+    default 0 when omitted alongside valid field 4) identifies the acting seat
+    in the pre-play doubling sequence, while field 5 is retained as a finite
+    pair of fixed64 values plus an optional flag. Any missing, duplicate,
+    malformed, or non-finite value becomes ``None``.
     """
     seat_snapshot: tuple[int, ...] | None = None
+    actor_seat: int | None = None
     field4 = group.get(4, [])
     if len(field4) == 1 and field4[0][0] == 2 and isinstance(field4[0][1], bytes):
         raw = field4[0][1]
         if len(raw) == 4:
             seat_snapshot = tuple(raw)
+            try:
+                ok_a, val_a = wire.optional_scalar(group, 1)
+                if ok_a and type(val_a) is int and val_a in range(4):
+                    actor_seat = val_a
+                elif not ok_a:
+                    actor_seat = 0
+            except ValueError:
+                actor_seat = None
 
     reported_values: tuple[float, ...] | None = None
     reported_flag: int | None = None
@@ -233,7 +243,7 @@ def _optional_3003_evidence(
                         reported_flag = flag[0][1]
         except (ValueError, struct.error, TypeError):
             pass
-    return seat_snapshot, reported_values, reported_flag
+    return seat_snapshot, reported_values, reported_flag, actor_seat
 
 
 def bundle_at(raw: bytes, offset: int) -> list[dict[str, object]] | None:
@@ -591,9 +601,15 @@ def _parse_command_checked(
             meta=meta,
         )
     if command == 3003:
-        seat_snapshot, reported_values, reported_flag = _optional_3003_evidence(group)
-        return InformationalEvent(command=command, reported_seat_snapshot=seat_snapshot,
-                                  reported_values=reported_values, reported_flag=reported_flag, meta=meta)
+        seat_snapshot, reported_values, reported_flag, actor_seat = _optional_3003_evidence(group)
+        return InformationalEvent(
+            command=command,
+            reported_seat_snapshot=seat_snapshot,
+            reported_values=reported_values,
+            reported_flag=reported_flag,
+            reported_actor_seat=actor_seat,
+            meta=meta,
+        )
     if command in (3000, 3010):
         ticket, base_score, cap = _optional_room_terms(command, group)
         return InformationalEvent(

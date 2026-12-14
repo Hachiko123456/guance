@@ -92,7 +92,11 @@ def _validated_packaged_catalog_bundle(bundle: Path) -> list[Path]:
         provider = manifest.get("provider")
         runtime = manifest.get("runtime")
         artifact = manifest.get("artifact")
-        expected = {"danks_v3": frozenset({"torch", "onnx"})}
+        expected = {
+            "danks_v3": frozenset({"torch", "onnx"}),
+            "danks_v4": frozenset({"onnx"}),
+            "danks_v5": frozenset({"onnx"}),
+        }
         if runtime not in expected.get(provider, ()) or not isinstance(artifact, str):
             return []
         relative = PurePosixPath(artifact)

@@ -275,6 +275,50 @@ def test_controller_ui_signal_consumers_and_operations(tmp_path: Path) -> None:
     controller.close()
 
 
+def test_ensure_certificate_material_generates_ca_without_name_error_and_skips_when_present(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Regression test for fresh-PC first-time authorization (missing subprocess NameError)."""
+    from guance.infrastructure.windows.certificate import WindowsCertificateManager
+
+    repo_root = Path(__file__).resolve().parents[2]
+    bundled_helper = repo_root / "runtime" / "capture" / "guance-capture.exe"
+    if not bundled_helper.is_file():
+        pytest.skip("bundled guance-capture.exe is not prepared in runtime/capture")
+
+    controller, vm, runtime, _model = build_controller(tmp_path)
+    controller.paths["runtime_dir"] = repo_root / "runtime"
+    cert_dir = controller.paths["cert_dir"]
+    assert not (cert_dir / "mitmproxy-ca-cert.cer").exists()
+
+    try:
+        # Un-monkeypatched _authorize_impl must generate CA via guance-capture.exe with zero NameError
+        controller._authorize_impl(True)
+        assert vm.phase != "error", f"unexpected error: {vm.lastError}"
+        cer = cert_dir / "mitmproxy-ca-cert.cer"
+        key = cert_dir / "mitmproxy-ca.pem"
+        assert cer.is_file() and cer.stat().st_size > 128
+        assert key.is_file() and key.stat().st_size > 128
+        assert ("prepare_certificate", True) in runtime.calls
+        assert ("start", None) in runtime.calls
+
+        inspected = WindowsCertificateManager(cert_dir, trust_checker=lambda _p: False).inspect()
+        assert inspected.state == "untrusted"
+        assert len(inspected.fingerprint) == 64
+
+        # Second invocation with existing valid CA must short-circuit without spawning subprocess
+        import guance.application.controller as ctrl_mod
+
+        monkeypatch.setattr(
+            ctrl_mod.subprocess,
+            "Popen",
+            lambda *_a, **_kw: pytest.fail("should not respawn helper when CA already exists"),
+        )
+        controller._ensure_certificate_material()
+    finally:
+        controller.close()
+
+
 def test_stop_preserves_the_network_restore_failure_in_the_window(tmp_path: Path, monkeypatch) -> None:
     controller, vm, runtime, model = build_controller(tmp_path)
     monkeypatch.setattr(runtime, "stop", lambda: {

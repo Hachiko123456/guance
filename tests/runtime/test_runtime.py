@@ -257,12 +257,40 @@ def test_scoped_capture_preserves_unsupported_network_settings(tmp_path, setting
     capture = FakeCapture([])
     service = _scoped_service(tmp_path, proxy, capture)
     try:
-        assert service.start()["error_code"] == "PROXY_ROUTING_UNSUPPORTED"
+        res = service.start()
+        assert res["error_code"] == "PROXY_ROUTING_UNSUPPORTED"
+        if setting == "pac":
+            assert "使用设置脚本" in res["message"]
+        elif setting == "wpad":
+            assert "自动检测设置" in res["message"]
         assert proxy.current == original and proxy.writes == 0
         assert not capture.events
         assert not (tmp_path / "config" / "proxy-lease.json").exists()
     finally:
         service.close()
+
+
+def test_wininet_pac_snapshot_ignores_stale_url_when_pac_flag_is_disabled() -> None:
+    from guance.infrastructure.windows.proxy import _WinInetPac
+
+    pac = _WinInetPac.__new__(_WinInetPac)
+
+    # Windows retains historical AutoConfigURL string even when "Use setup script" is OFF (_PAC bit = 0)
+    pac._read = lambda: (0x1, "", "", "http://stale-disabled.example/proxy.pac")
+    snap_disabled = pac.snapshot()
+    assert snap_disabled.enabled is False
+    assert snap_disabled.auto_detect is False
+    assert snap_disabled.auto_config_url == ""
+
+    # When "Use setup script" is actively ON (_PAC bit = 4), preserve the active PAC URL
+    pac._read = lambda: (0x5, "", "", "https://corp.example/active.pac")
+    snap_active = pac.snapshot()
+    assert snap_active.auto_config_url == "https://corp.example/active.pac"
+
+    # Active _PAC bit with empty URL still fails closed
+    pac._read = lambda: (0x5, "", "", "")
+    with pytest.raises(OSError, match="Active automatic proxy has no URL"):
+        pac.snapshot()
 
 
 def test_scoped_capture_removes_its_pac_when_another_app_changes_manual_proxy(tmp_path):
@@ -865,3 +893,53 @@ def test_subprocess_supervisor_runs_real_guance_capture_and_generates_ca(tmp_pat
     finally:
         supervisor.stop(3.0)
     assert supervisor.running is False
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows guance-capture.exe RuntimeService integration")
+def test_runtime_service_starts_real_go_capture_without_addon_py_on_noproxy_pc(tmp_path: Path) -> None:
+    """End-to-end fresh-PC simulation: Go helper only (NO addon.py), no system proxy, scoped PAC."""
+    import socket
+    from guance.infrastructure.windows.certificate import WindowsCertificateManager
+
+    repo_root = Path(__file__).resolve().parents[2]
+    go_helper = repo_root / "runtime" / "capture" / "guance-capture.exe"
+    if not go_helper.is_file():
+        pytest.skip("runtime/capture/guance-capture.exe not built")
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+
+    # Mirror frozen Go package layout: NO runtime/mitmproxy/addon.py exists!
+    missing_addon = tmp_path / "runtime" / "mitmproxy" / "addon.py"
+    assert not missing_addon.exists()
+
+    p = paths(tmp_path)
+    p.cert_dir.mkdir(parents=True, exist_ok=True)
+    (p.cert_dir / "mitmproxy-ca-cert.cer").write_bytes(b"fake-cert-for-trust-stub")
+
+    proxy = InMemoryProxyBackend(ProxySnapshot(enabled=False, server="", auto_config_url="", auto_detect=False))
+    cert = WindowsCertificateManager(p.cert_dir, trust_checker=lambda _path: True)
+    options = RuntimeOptions(
+        helper_path=go_helper,
+        addon_path=missing_addon,
+        listen_host="127.0.0.1",
+        listen_port=port,
+        scoped_proxy=True,
+        allowed_hosts=("hlxyxws.huanle.qq.com",),
+        require_certificate=True,
+    )
+    service = RuntimeService(p, options=options, proxy=proxy, certificate=cert)
+    try:
+        started = service.start()
+        assert started["ok"] is True, f"RuntimeService.start() failed: {started}"
+        assert started["mode"] == "direct"
+        assert proxy.current.auto_config_url.startswith("http://127.0.0.1:")
+        assert service.running is True
+
+        stopped = service.stop()
+        assert stopped["ok"] is True
+        assert proxy.current.auto_config_url == ""
+        assert service.running is False
+    finally:
+        service.close()

@@ -222,3 +222,148 @@ def test_click_points_ignores_passive_mouse_drift_when_abort_disabled_and_recent
     held_vk[0] = 0x01  # VK_LBUTTON held
     with pytest.raises(mouse_input.MouseInputError, match="input_held"):
         mouse_input.click_points([(200, 300)], abort_on_mouse_move=False, sleep=lambda _s: None)
+
+
+def test_describe_foreground_window_privacy_safe_and_non_windows_fallback(monkeypatch) -> None:
+    info_zero = mouse_input.describe_foreground_window(0, game_hwnd=0)
+    assert info_zero["fg_is_zero"] is True
+    assert info_zero["summary"] == "fg=0(无前台窗口)"
+    assert "title" not in info_zero and "window_title" not in info_zero
+
+    monkeypatch.setattr(mouse_input, "sys", SimpleNamespace(platform="linux"))
+    info_non_win = mouse_input.describe_foreground_window(1234, game_hwnd=5678)
+    assert info_non_win["fg_is_zero"] is False
+    assert info_non_win["fg_exe"] == ""
+    assert info_non_win["fg_size"] == ""
+    assert info_non_win["fg_topmost"] is False
+    assert info_non_win["fg_has_title"] is False
+    assert info_non_win["fg_owned_by_game"] is False
+    assert info_non_win["summary"] == "fg=unknown"
+
+
+def test_describe_foreground_window_win32_geometry_style_and_never_reads_title_text(
+    monkeypatch,
+) -> None:
+    called_user32: list[str] = []
+
+    def fake_user32(name, restype, *argtypes):
+        called_user32.append(name)
+        if name == "IsIconic":
+            return lambda hwnd: False
+        if name == "GetClassNameW":
+            def _cls(hwnd, buf, n):
+                buf.value = "Chrome_WidgetWin_0"
+                return len(buf.value)
+            return _cls
+        if name == "GetWindowLongW":
+            return lambda hwnd, idx: mouse_input._WS_EX_TOPMOST
+        if name == "GetWindowTextLengthW":
+            return lambda hwnd: 12
+        if name == "GetWindow":
+            return lambda hwnd, cmd: 5678
+        if name == "GetWindowThreadProcessId":
+            def _pid(hwnd, out_ptr):
+                out_ptr._obj.value = 1001 if hwnd == 1234 else 2002
+                return 1
+            return _pid
+        if name == "GetWindowRect":
+            def _rect(hwnd, out_ptr):
+                r = out_ptr._obj
+                if hwnd == 1234:
+                    r.left, r.top, r.right, r.bottom = 120, 80, 600, 400
+                else:
+                    r.left, r.top, r.right, r.bottom = 100, 50, 960, 530
+                return True
+            return _rect
+        raise AssertionError(f"unexpected user32 call: {name}")
+
+    def fake_kernel32(name, restype, *argtypes):
+        if name == "OpenProcess":
+            return lambda access, inherit, pid: 99
+        if name == "QueryFullProcessImageNameW":
+            def _q(h, flags, buf, size_ptr):
+                buf.value = r"C:\Program Files\WeChat\WeChatAppEx.exe"
+                return True
+            return _q
+        if name == "CloseHandle":
+            return lambda h: True
+        raise AssertionError(f"unexpected kernel32 call: {name}")
+
+    monkeypatch.setattr(mouse_input, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(mouse_input, "_user32", fake_user32)
+    monkeypatch.setattr(mouse_input, "_kernel32", fake_kernel32)
+
+    info = mouse_input.describe_foreground_window(1234, game_hwnd=5678)
+    assert info["fg_exe"] == "WeChatAppEx.exe"
+    assert info["fg_class"] == "Chrome_WidgetWin_0"
+    assert info["fg_size"] == "480x320"
+    assert info["fg_topmost"] is True
+    assert info["fg_has_title"] is True
+    assert info["fg_owned_by_game"] is True
+    assert info["fg_same_pid"] is False
+    assert info["fg_overlaps_game"] is True
+    assert "sz=480x320" in str(info["summary"])
+    assert "topmost" in str(info["summary"])
+    assert "owned" in str(info["summary"])
+    assert "titled" in str(info["summary"])
+    # Strict privacy guardrail: NEVER call GetWindowTextW or expose full path / title text.
+    assert "GetWindowTextW" not in called_user32
+    assert "Program Files" not in str(info["summary"])
+
+
+def test_human_input_since_tick_and_idle_seconds_handle_32bit_wraparound(monkeypatch) -> None:
+    tick_now = [10_500]
+    tick_last = [10_000]
+    monkeypatch.setattr(mouse_input, "system_tick_ms", lambda: tick_now[0])
+    monkeypatch.setattr(mouse_input, "last_input_tick_ms", lambda: tick_last[0])
+
+    # Before or equal to own click tick -> no human input
+    assert mouse_input.human_input_since_tick(10_000) is False
+    assert mouse_input.human_input_since_tick(10_020) is False
+    # Within 400ms grace after own click -> no human input
+    tick_last[0] = 10_350
+    assert mouse_input.human_input_since_tick(10_000, grace_ms=400) is False
+    # Strictly after 400ms grace -> human input detected!
+    tick_last[0] = 10_401
+    assert mouse_input.human_input_since_tick(10_000, grace_ms=400) is True
+
+    # 32-bit wraparound across 0xFFFFFFFF -> 0x00000000
+    tick_last[0] = 0x00000050
+    assert mouse_input.human_input_since_tick(0xFFFFFF00, grace_ms=400) is False  # delta=0x150=336ms
+    tick_last[0] = 0x00000200
+    assert mouse_input.human_input_since_tick(0xFFFFFF00, grace_ms=400) is True   # delta=0x300=768ms
+
+    tick_now[0] = 0x00002710  # 10,000
+    tick_last[0] = 0xFFFFD8F0  # -10,000 -> 20.0s idle across wraparound
+    assert mouse_input.last_input_idle_seconds() == pytest.approx(20.0)
+
+
+def test_point_hits_window_fail_closed_and_ancestor_matching(monkeypatch) -> None:
+    monkeypatch.setattr(mouse_input, "sys", SimpleNamespace(platform="linux"))
+    assert mouse_input.point_hits_window((100, 100), 555) is False
+
+    monkeypatch.setattr(mouse_input, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(mouse_input, "dpi_aware_v2", lambda: nullcontext())
+    assert mouse_input.point_hits_window((100, 100), 0) is False
+
+    hit_hwnd = [555]
+    root_hwnd = [555]
+
+    def fake_user32(name, restype, *argtypes):
+        if name == "WindowFromPoint":
+            return lambda pt: hit_hwnd[0]
+        if name == "GetAncestor":
+            return lambda hwnd, flags: root_hwnd[0]
+        raise AssertionError(f"unexpected user32 call: {name}")
+
+    monkeypatch.setattr(mouse_input, "_user32", fake_user32)
+    # Direct hit on game window
+    assert mouse_input.point_hits_window((300, 300), 555) is True
+    # Child control belonging to game window root
+    hit_hwnd[0] = 777
+    root_hwnd[0] = 555
+    assert mouse_input.point_hits_window((300, 300), 555) is True
+    # Occluded by another top-level window
+    hit_hwnd[0] = 888
+    root_hwnd[0] = 888
+    assert mouse_input.point_hits_window((300, 300), 555) is False

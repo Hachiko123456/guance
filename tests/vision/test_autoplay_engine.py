@@ -1195,3 +1195,51 @@ def test_defer_plan_for_own_window_rolls_back_without_pausing_and_preserves_stop
     engine.set_waiting_foreground(False)
     assert engine.snapshot()["phase"] == "awaiting_new_game"
 
+
+def test_defer_plan_for_refocus_rolls_back_and_enforces_fresh_frame_floor() -> None:
+    """defer_plan_for_refocus must roll back unattempted plans and reject stale pre-floor frames."""
+    clock = FakeClock()
+    engine = AutoPlayEngine(clock=clock)
+    engine.set_running(True)
+    engine.set_game_state("s1", "g1", "active", history_len=3)
+    engine.set_turn(_turn("play", version=7, free_lead=True))
+    engine.set_enabled(True)
+
+    btns = ActionButtons(play_box=PLAY_BTN, play_enabled=True, layout="lead")
+    sel_mismatch = SelectionCheck(status="mismatch", target_slots=(0,))
+    sel_match = SelectionCheck(status="match", target_slots=(0,))
+
+    # 1. Select rollback preserves attempt budget and advances frame_floor.
+    assert engine.observe(_obs(clock, 1, _hand(), sel_mismatch, btns)) is None
+    clock.advance(0.1)
+    sel_plan = engine.observe(_obs(clock, 2, _hand(), sel_mismatch, btns))
+    assert sel_plan is not None and sel_plan.kind == "select"
+    engine.defer_plan_for_refocus(sel_plan, settle_seconds=0.15)
+    assert engine.snapshot()["enabled"] is True
+    assert engine.snapshot()["pauses"] == 0
+    assert engine.snapshot()["phase"] == "waiting_frame"
+
+    # Pre-floor frames (t + 0.05, t + 0.14) MUST be ignored completely.
+    clock.advance(0.05)
+    assert engine.observe(_obs(clock, 3, _hand(0), sel_match, btns)) is None
+    clock.advance(0.09)
+    assert engine.observe(_obs(clock, 4, _hand(0), sel_match, btns)) is None
+
+    # 2. Fresh frames at/after floor require full 2-frame stability before emitting play plan.
+    clock.advance(0.02)  # now +0.16s >= 0.15s
+    assert engine.observe(_obs(clock, 5, _hand(0), sel_match, btns)) is None
+    clock.advance(0.05)
+    play_plan = engine.observe(_obs(clock, 6, _hand(0), sel_match, btns))
+    assert play_plan is not None and play_plan.kind == "play"
+
+    # Play rollback restores _submitted so the same turn can submit cleanly on fresh frames.
+    engine.defer_plan_for_refocus(play_plan, settle_seconds=0.15)
+    assert engine.snapshot()["pauses"] == 0
+    clock.advance(0.16)
+    assert engine.observe(_obs(clock, 7, _hand(0), sel_match, btns)) is None
+    clock.advance(0.05)
+    retry = engine.observe(_obs(clock, 8, _hand(0), sel_match, btns))
+    assert retry is not None and retry.kind == "play"
+    engine.complete_plan(retry, ok=True)
+    assert engine.snapshot()["phase"] == "awaiting_ack"
+

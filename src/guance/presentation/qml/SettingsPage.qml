@@ -10,6 +10,16 @@ ScrollView {
     contentWidth: availableWidth
 
     property bool modelDetailsExpanded: false
+    readonly property var transferData: (viewModel && viewModel.dataTransfer) ? viewModel.dataTransfer : ({})
+    readonly property var peerSyncData: (viewModel && viewModel.peerSync) ? viewModel.peerSync : ({})
+    readonly property bool transferBusy: (viewModel && viewModel.dataTransferBusy !== undefined) ? !!viewModel.dataTransferBusy : false
+    readonly property string transferFeedback: (viewModel && viewModel.dataTransferFeedback !== undefined) ? String(viewModel.dataTransferFeedback || "") : ""
+    readonly property string transferTone: String((transferData && transferData.feedback_tone) ? transferData.feedback_tone : "neutral")
+    readonly property string syncedDeviceName: String((transferData && transferData.device_name) ? transferData.device_name : "")
+    onSyncedDeviceNameChanged: {
+        if (deviceNameInput && !deviceNameInput.activeFocus)
+            deviceNameInput.text = syncedDeviceName
+    }
 
     Dialogs.FileDialog {
         id: modelDialog
@@ -21,6 +31,21 @@ ScrollView {
         onAccepted: {
             const chosen = selectedFile.toString() ? selectedFile : file
             if (viewModel) viewModel.request_model_import(chosen)
+        }
+    }
+
+    Dialogs.FileDialog {
+        id: importDataDialog
+        objectName: "importDataDialog"
+        title: "选择一个或多个掼策数据包 (.zip)"
+        fileMode: Dialogs.FileDialog.OpenFiles
+        nameFilters: ["掼策数据包 (*.zip)", "所有文件 (*)"]
+        property var files: []
+        onAccepted: {
+            var chosen = (selectedFiles && selectedFiles.length > 0) ? selectedFiles : files
+            if (viewModel && typeof viewModel.request_data_import === "function" && chosen && chosen.length > 0) {
+                viewModel.request_data_import(chosen)
+            }
         }
     }
 
@@ -521,6 +546,327 @@ ScrollView {
                 font.pixelSize: 12
                 wrapMode: Text.WordWrap
                 Layout.fillWidth: true
+            }
+        }
+
+        // MULTI-MACHINE DATASET EXPORT & IMPORT CARD
+        SectionCard {
+            objectName: "dataTransferCard"
+            title: "对局数据导出与导入"
+            subtitle: "含战绩、牌谱、抓包与模型元数据；不含证书、Cookie 或暗牌"
+            contentPadding: 14
+            headerAccessory: Badge {
+                text: page.transferBusy
+                      ? "处理中"
+                      : ((page.transferData.short_id || "") !== "" ? ("ID " + page.transferData.short_id) : "本机")
+                tone: page.transferBusy ? "warning" : "info"
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                Text {
+                    text: "本机名称"
+                    color: Theme.muted
+                    font.family: Theme.family
+                    font.pixelSize: 12
+                }
+                TextField {
+                    id: deviceNameInput
+                    objectName: "deviceNameInput"
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 100
+                    implicitHeight: 30
+                    text: page.syncedDeviceName
+                    placeholderText: "例如：书房台式机 / 笔记本"
+                    maximumLength: 48
+                    color: Theme.ink
+                    placeholderTextColor: Theme.faint
+                    font.family: Theme.family
+                    font.pixelSize: 12
+                    selectByMouse: true
+                    enabled: viewModel ? (!viewModel.demoMode && !page.transferBusy && !!page.transferData.available) : false
+                    leftPadding: 10
+                    rightPadding: 10
+                    background: Rectangle {
+                        radius: Theme.radiusMd
+                        color: Theme.inset
+                        border.width: 1
+                        border.color: deviceNameInput.activeFocus ? Theme.accent : Theme.line
+                    }
+                    onAccepted: {
+                        var trimmed = text.trim()
+                        if (trimmed !== "" && viewModel && typeof viewModel.request_rename_device === "function")
+                            viewModel.request_rename_device(trimmed)
+                    }
+                }
+                ActionButton {
+                    objectName: "saveDeviceNameButton"
+                    text: "保存"
+                    subtle: true
+                    implicitHeight: 30
+                    horizontalPadding: 10
+                    font.pixelSize: 12
+                    enabled: viewModel
+                             ? (!viewModel.demoMode && !page.transferBusy && !!page.transferData.available
+                                && deviceNameInput.text.trim() !== ""
+                                && deviceNameInput.text.trim() !== page.syncedDeviceName)
+                             : false
+                    onClicked: {
+                        var trimmed = deviceNameInput.text.trim()
+                        if (trimmed !== "" && viewModel && typeof viewModel.request_rename_device === "function")
+                            viewModel.request_rename_device(trimmed)
+                    }
+                }
+            }
+
+            Text {
+                objectName: "dataTransferCountsText"
+                Layout.fillWidth: true
+                text: "本机 " + Number(page.transferData.local_matches || 0) + " 局"
+                      + "（牌谱 " + Number(page.transferData.local_replays || 0) + " 份"
+                      + " · 抓包 " + Number(page.transferData.local_captures || 0) + " 组"
+                      + " · 轨迹 " + Number(page.transferData.training_episodes || 0) + " 条）"
+                      + (Number(page.transferData.imported_matches || 0) > 0
+                         || Number(page.transferData.imported_captures || 0) > 0
+                         || Number(page.transferData.imported_replays || 0) > 0
+                         ? ("  ·  已导入 " + Number(page.transferData.imported_matches || 0) + " 局（"
+                            + Number(page.transferData.remote_devices || 0) + " 台设备 · 牌谱 "
+                            + Number(page.transferData.imported_replays || 0) + " 份 · 抓包 "
+                            + Number(page.transferData.imported_captures || 0) + " 组）")
+                         : "  ·  尚未导入其他设备数据")
+                color: Theme.muted
+                font.family: Theme.family
+                font.pixelSize: 11
+                wrapMode: Text.WordWrap
+                textFormat: Text.PlainText
+            }
+
+            Flow {
+                Layout.fillWidth: true
+                spacing: 12
+                CheckBox {
+                    id: exportIncludeIncidentsCheck
+                    objectName: "exportIncludeIncidentsCheck"
+                    checked: false
+                    enabled: viewModel ? (!viewModel.demoMode && !page.transferBusy && !!page.transferData.available) : false
+                    padding: 0
+                    spacing: 6
+                    text: "含脱敏异常现场图（" + Number(page.transferData.local_incidents || 0) + " 张）"
+                    font.family: Theme.family
+                    font.pixelSize: 11
+                    indicator: Rectangle {
+                        implicitWidth: 15
+                        implicitHeight: 15
+                        y: parent.height / 2 - height / 2
+                        radius: 4
+                        color: exportIncludeIncidentsCheck.checked ? Theme.accent : Theme.inset
+                        border.width: 1
+                        border.color: exportIncludeIncidentsCheck.checked ? Theme.accent : Theme.line
+                        Canvas {
+                            anchors.fill: parent
+                            visible: exportIncludeIncidentsCheck.checked
+                            property color strokeColor: Theme.accentText
+                            onStrokeColorChanged: requestPaint()
+                            onVisibleChanged: if (visible) requestPaint()
+                            onPaint: {
+                                var ctx = getContext("2d")
+                                ctx.reset()
+                                ctx.strokeStyle = strokeColor
+                                ctx.lineWidth = 2.0
+                                ctx.lineCap = "round"
+                                ctx.lineJoin = "round"
+                                ctx.beginPath()
+                                ctx.moveTo(3.5, 7.6)
+                                ctx.lineTo(6.3, 10.4)
+                                ctx.lineTo(11.5, 4.7)
+                                ctx.stroke()
+                            }
+                        }
+                    }
+                    contentItem: Text {
+                        text: exportIncludeIncidentsCheck.text
+                        font: exportIncludeIncidentsCheck.font
+                        color: exportIncludeIncidentsCheck.enabled ? Theme.muted : Theme.faint
+                        leftPadding: exportIncludeIncidentsCheck.indicator.width + exportIncludeIncidentsCheck.spacing
+                        verticalAlignment: Text.AlignVCenter
+                        textFormat: Text.PlainText
+                    }
+                }
+                CheckBox {
+                    id: exportIncludeHandCasesCheck
+                    objectName: "exportIncludeHandCasesCheck"
+                    checked: false
+                    enabled: viewModel ? (!viewModel.demoMode && !page.transferBusy && !!page.transferData.available) : false
+                    padding: 0
+                    spacing: 6
+                    text: "含脱敏手牌案例（" + Number(page.transferData.local_hand_cases || 0) + " 份）"
+                    font.family: Theme.family
+                    font.pixelSize: 11
+                    indicator: Rectangle {
+                        implicitWidth: 15
+                        implicitHeight: 15
+                        y: parent.height / 2 - height / 2
+                        radius: 4
+                        color: exportIncludeHandCasesCheck.checked ? Theme.accent : Theme.inset
+                        border.width: 1
+                        border.color: exportIncludeHandCasesCheck.checked ? Theme.accent : Theme.line
+                        Canvas {
+                            anchors.fill: parent
+                            visible: exportIncludeHandCasesCheck.checked
+                            property color strokeColor: Theme.accentText
+                            onStrokeColorChanged: requestPaint()
+                            onVisibleChanged: if (visible) requestPaint()
+                            onPaint: {
+                                var ctx = getContext("2d")
+                                ctx.reset()
+                                ctx.strokeStyle = strokeColor
+                                ctx.lineWidth = 2.0
+                                ctx.lineCap = "round"
+                                ctx.lineJoin = "round"
+                                ctx.beginPath()
+                                ctx.moveTo(3.5, 7.6)
+                                ctx.lineTo(6.3, 10.4)
+                                ctx.lineTo(11.5, 4.7)
+                                ctx.stroke()
+                            }
+                        }
+                    }
+                    contentItem: Text {
+                        text: exportIncludeHandCasesCheck.text
+                        font: exportIncludeHandCasesCheck.font
+                        color: exportIncludeHandCasesCheck.enabled ? Theme.muted : Theme.faint
+                        leftPadding: exportIncludeHandCasesCheck.indicator.width + exportIncludeHandCasesCheck.spacing
+                        verticalAlignment: Text.AlignVCenter
+                        textFormat: Text.PlainText
+                    }
+                }
+            }
+
+            Flow {
+                Layout.fillWidth: true
+                spacing: 8
+                ActionButton {
+                    objectName: "exportDataIncrementalButton"
+                    text: page.transferBusy ? "处理中…" : "一键增量导出"
+                    primary: true
+                    implicitHeight: 30
+                    horizontalPadding: 12
+                    font.pixelSize: 12
+                    enabled: viewModel ? (!viewModel.demoMode && !page.transferBusy && !!page.transferData.available) : false
+                    onClicked: {
+                        if (viewModel && typeof viewModel.request_data_export_with_options === "function")
+                            viewModel.request_data_export_with_options(true, exportIncludeIncidentsCheck.checked, exportIncludeHandCasesCheck.checked)
+                        else if (viewModel && typeof viewModel.request_data_export === "function")
+                            viewModel.request_data_export(true)
+                    }
+                }
+                ActionButton {
+                    objectName: "exportDataFullButton"
+                    text: "全量导出"
+                    subtle: true
+                    implicitHeight: 30
+                    horizontalPadding: 10
+                    font.pixelSize: 12
+                    enabled: viewModel ? (!viewModel.demoMode && !page.transferBusy && !!page.transferData.available) : false
+                    onClicked: {
+                        if (viewModel && typeof viewModel.request_data_export_with_options === "function")
+                            viewModel.request_data_export_with_options(false, exportIncludeIncidentsCheck.checked, exportIncludeHandCasesCheck.checked)
+                        else if (viewModel && typeof viewModel.request_data_export === "function")
+                            viewModel.request_data_export(false)
+                    }
+                }
+                ActionButton {
+                    objectName: "importDataButton"
+                    text: "一键导入合并"
+                    implicitHeight: 30
+                    horizontalPadding: 12
+                    font.pixelSize: 12
+                    enabled: viewModel ? (!viewModel.demoMode && !page.transferBusy && !!page.transferData.available) : false
+                    onClicked: importDataDialog.open()
+                }
+                ActionButton {
+                    objectName: "openExportsDirButton"
+                    text: "导出目录"
+                    subtle: true
+                    implicitHeight: 30
+                    horizontalPadding: 10
+                    font.pixelSize: 12
+                    onClicked: if (viewModel && typeof viewModel.request_open_exports_dir === "function") viewModel.request_open_exports_dir()
+                }
+            }
+
+            Text {
+                objectName: "dataTransferFeedbackText"
+                visible: page.transferFeedback !== ""
+                Layout.fillWidth: true
+                text: page.transferFeedback
+                color: page.transferTone === "success" ? Theme.accent
+                     : (page.transferTone === "danger" ? Theme.danger
+                        : (page.transferTone === "warning" ? Theme.amber
+                           : (page.transferTone === "info" ? Theme.info : Theme.muted)))
+                font.family: Theme.family
+                font.pixelSize: 11
+                wrapMode: Text.WordWrap
+                textFormat: Text.PlainText
+            }
+        }
+
+        SectionCard {
+            objectName: "peerSyncCard"
+            visible: !!(page.peerSyncData && page.peerSyncData.configured)
+            title: "双机加密通道（EMQX）"
+            subtitle: "后台自动加密连线，仅维持在线心跳"
+            contentPadding: 14
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                Rectangle {
+                    width: 8
+                    height: 8
+                    radius: 4
+                    color: {
+                        var t = String((page.peerSyncData && page.peerSyncData.tone) ? page.peerSyncData.tone : "neutral")
+                        if (t === "success") return Theme.accent
+                        if (t === "warning") return Theme.amber
+                        if (t === "danger") return Theme.danger
+                        if (t === "info") return Theme.info
+                        return Theme.faint
+                    }
+                }
+                Text {
+                    objectName: "peerSyncStatusText"
+                    Layout.fillWidth: true
+                    text: String((page.peerSyncData && page.peerSyncData.status_text) ? page.peerSyncData.status_text : "未连接")
+                    color: Theme.ink
+                    font.family: Theme.family
+                    font.pixelSize: 12
+                    elide: Text.ElideRight
+                    textFormat: Text.PlainText
+                }
+                ActionButton {
+                    objectName: "peerSyncPingButton"
+                    text: "测延迟"
+                    subtle: true
+                    implicitHeight: 26
+                    horizontalPadding: 10
+                    font.pixelSize: 11
+                    enabled: viewModel ? (!viewModel.demoMode && String(page.peerSyncData.state || "") === "connected") : false
+                    onClicked: if (viewModel && typeof viewModel.request_peer_sync_ping === "function") viewModel.request_peer_sync_ping()
+                }
+            }
+            Text {
+                visible: String((page.peerSyncData && page.peerSyncData.room_id) ? page.peerSyncData.room_id : "") !== ""
+                Layout.fillWidth: true
+                text: "房间：" + String(page.peerSyncData.room_id || "")
+                    + " · 本机：" + String(page.peerSyncData.self_short_id || "")
+                    + (String(page.peerSyncData.peer_short_id || "") !== "" ? (" · 队友：" + String(page.peerSyncData.peer_short_id)) : "")
+                color: Theme.faint
+                font.family: Theme.family
+                font.pixelSize: 11
+                elide: Text.ElideRight
+                textFormat: Text.PlainText
             }
         }
 

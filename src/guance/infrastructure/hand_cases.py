@@ -39,7 +39,7 @@ from guance.contracts import (
 from guance.domain.cards import RANK_NAMES
 from guance.infrastructure.case_recovery import EMPTY_BASE, CaseJournal
 from guance.infrastructure.case_window import IncidentWindow, WindowEvent
-from guance.ports.model import MODEL_MESSAGES
+from guance.ports.model import DANKS_PROVIDERS, MODEL_MESSAGES
 
 _MIB = 1024 * 1024
 _CASE_BYTES = 4 * _MIB
@@ -212,11 +212,18 @@ _VIEW = {**_fields("schema_version ruleset_id session_id game_id state_version m
                    "visibility completeness"), "hand": (None, 27), "remaining": (None, 4),
          "ambiguities": (None, 0), "lead_action": _ACTION, "public_history": (_ACTION, 10000)}
 _META = object()
-_MODEL_VERSIONS = {"top10_selector_v12_calibrated_tactics1", "v3"}
-_SCORE_KINDS = {"danks_v3_selector_logit", "policy"}
+_MODEL_VERSIONS = {
+    "top10_selector_v12_calibrated_tactics1", "v3",
+    "danks_v4_schema_v2", "danks_v4_schema_v2-v45-phase3-100k", "v45",
+    "danks_v4_schema_v2-v46-r2-iter02", "danks_v4_schema_v2-v46-r2-iter03",
+    "danks_v5_schema_v3", "danks_v5_schema_v3-v50-r4-iter03-a100",
+    "danks_v5_schema_v3-v51-dual-u0080", "v50",
+}
+_SCORE_KINDS = {"danks_v3_selector_logit", "danks_v4_policy_logit", "danks_v5_policy_logit", "policy"}
 _META_VALUES = {
-    "provider": {"danks_v3"}, "model_version": _MODEL_VERSIONS, "score_kind": _SCORE_KINDS,
-    "action_version": {"danks.action.v1"}, "strategy": {"structured-topk-selector"},
+    "provider": set(DANKS_PROVIDERS), "model_version": _MODEL_VERSIONS, "score_kind": _SCORE_KINDS,
+    "action_version": {"danks.action.v1", "danks_v4.action.v1", "danks_v5.action.v1"},
+    "strategy": {"structured-topk-selector", "danks-v4-full-action-set", "danks-v5-full-action-set"},
     "backend": {"torch", "onnx"}, "runtime": {"torch", "onnx"}, "input_contract": PUBLIC_GAME_CONTRACT_ALIASES,
     "output_contract": ADVICE_CONTRACT_ALIASES, "wire_input_contract": PUBLIC_GAME_CONTRACT_ALIASES,
     "wire_output_contract": ADVICE_CONTRACT_ALIASES,
@@ -549,7 +556,7 @@ class _Case:
                     wire = facts.to_dict()
                 else:
                     result = decode_canonical_advice(wire)
-                    if result.provider != "danks_v3" or (self.request and request != self.request):
+                    if result.provider not in DANKS_PROVIDERS or (self.request and request != self.request):
                         raise ValueError()
                     if self.view:
                         facts = self.source.get("declared_facts")
