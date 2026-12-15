@@ -91,6 +91,22 @@ def hand_display_order(values: list[int] | tuple[int, ...], level: int) -> list[
     return sorted(values, key=key, reverse=True)
 
 
+def counter_rank_order(level: int = 0) -> tuple[int, ...]:
+    """Return the 15 Guandan ranks in descending strength order: 大王, 小王, 级牌, A, K..2."""
+    valid_level = (
+        level
+        if isinstance(level, int) and not isinstance(level, bool) and 1 <= level <= 13
+        else 0
+    )
+    order: list[int] = [15, 14]
+    if valid_level:
+        order.append(valid_level)
+    for rank in (1, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2):
+        if rank != valid_level:
+            order.append(rank)
+    return tuple(order)
+
+
 def public_play_display_order(values: list[int] | tuple[int, ...], level: int,
                               kind: str | int | None = None) -> list[int]:
     """Order displayed plays by their combination, preserving each physical card."""

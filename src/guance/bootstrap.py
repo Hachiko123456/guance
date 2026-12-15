@@ -6,7 +6,7 @@ import json
 import os
 from pathlib import Path
 import sys
-from typing import Any
+from typing import Any, Mapping
 from uuid import uuid4
 
 from PySide6 import __version__ as PYSIDE_VERSION
@@ -360,6 +360,37 @@ def _bundle_backend_runnable(bundle_dir: Path) -> bool:
     return backend is not None and _is_backend_available(backend)
 
 
+def _resolve_offline_eval_host(env: Mapping[str, str] | None = None) -> str | None:
+    """Return validated offline eval host ONLY when GUANCE_OFFLINE_EVAL_SYNC=1 and host is non-live."""
+    from .ports.peer_sync import (
+        OFFLINE_EVAL_HOST_ENV_VAR,
+        OFFLINE_EVAL_SYNC_ENV_VAR,
+        is_offline_eval_host,
+    )
+
+    env_map = os.environ if env is None else env
+    if str(env_map.get(OFFLINE_EVAL_SYNC_ENV_VAR, "") or "").strip() != "1":
+        return None
+    raw_host = str(env_map.get(OFFLINE_EVAL_HOST_ENV_VAR, "") or "").strip().lower().rstrip(".")
+    if not raw_host or not is_offline_eval_host(raw_host):
+        return None
+    return raw_host
+
+
+def _is_offline_eval_sync_enabled(controller: Any, *, env: Mapping[str, str] | None = None) -> bool:
+    """Enable offline eval peer sync ONLY when GUANCE_OFFLINE_EVAL_SYNC=1 and targeting a non-live eval host."""
+    from .ports.peer_sync import OFFLINE_EVAL_SYNC_ENV_VAR, is_offline_eval_host
+
+    env_map = os.environ if env is None else env
+    if str(env_map.get(OFFLINE_EVAL_SYNC_ENV_VAR, "") or "").strip() != "1":
+        return False
+    accepted_host = getattr(controller, "accepted_host", None)
+    if accepted_host is None:
+        session = getattr(controller, "session", None)
+        accepted_host = getattr(session, "_accepted_host", None)
+    return isinstance(accepted_host, str) and is_offline_eval_host(accepted_host)
+
+
 def create_live_controller(vm: GuanceViewModel, paths: dict[str, Path], *, model_client_factory=None):
     """Compose the live parser, model, and controller without starting capture."""
     from .application.controller import GuanceController
@@ -460,12 +491,14 @@ def create_live_controller(vm: GuanceViewModel, paths: dict[str, Path], *, model
         store=win_stats_store,
         app_version=str(_guance_version),
     )
+    offline_eval_host = _resolve_offline_eval_host()
+    accepted_host = offline_eval_host if offline_eval_host is not None else GAME_HOST
     return GuanceController(
         vm, paths=paths, model_client_factory=model_client_factory or default_client_factory,
         # Local game numbers restart at game-0001 in a fresh process. Keep
         # the previous run's persisted support cases distinct from this one.
         session_id=f"desktop-{uuid4().hex}",
-        aggregate_parser=parse_aggregate, accepted_host=GAME_HOST,
+        aggregate_parser=parse_aggregate, accepted_host=accepted_host,
         runtime_factory=_runtime_factory, diagnostics_factory=BoundedDiagnostics,
         training_recorder_factory=_training_recorder_factory,
         certificate_inspector=_certificate_inspector,
@@ -484,16 +517,32 @@ def create_live_controller(vm: GuanceViewModel, paths: dict[str, Path], *, model
     )
 
 
-def _install_peer_sync(vm: GuanceViewModel, paths: dict[str, Path], controller: Any) -> Any | None:
+def _install_peer_sync(
+    vm: GuanceViewModel,
+    paths: dict[str, Path],
+    controller: Any,
+    *,
+    env: Mapping[str, str] | None = None,
+    mqtt_client_factory: Any | None = None,
+) -> Any | None:
     """Start 0-config EMQX E2EE transport quietly if an untracked preset file is present."""
     import threading
+    from .application.offline_eval_sync import OfflineEvalSyncCoordinator
     from .application.peer_sync_service import PeerSyncService
     from .infrastructure.storage.device import load_or_create_device_identity
     from .infrastructure.sync.emqx_mqtt import EmqxMqttTransport
     from .infrastructure.sync.preset_store import load_peer_sync_preset, redact_peer_sync_config
+    from .ports.peer_sync import (
+        FORBIDDEN_PAYLOAD_KEYS,
+        OFFLINE_EVAL_MESSAGE_TYPES,
+        OFFLINE_EVAL_SYNC_ENV_VAR,
+        SECRET_FORBIDDEN_PAYLOAD_KEYS,
+        TRANSPORT_MESSAGE_TYPES,
+    )
 
+    env_map = os.environ if env is None else env
     try:
-        preset = load_peer_sync_preset(paths, app_base_dir=app_base_dir())
+        preset = load_peer_sync_preset(paths, env=env_map, app_base_dir=app_base_dir())
     except Exception as exc:
         controller.log.write("peer_sync_preset_invalid", level="WARNING", message=type(exc).__name__)
         return None
@@ -504,16 +553,40 @@ def _install_peer_sync(vm: GuanceViewModel, paths: dict[str, Path], controller: 
     except Exception:
         _guance_version = "0.1.0"
     identity = load_or_create_device_identity(paths["config_dir"])
+
+    offline_eval_requested = str(env_map.get(OFFLINE_EVAL_SYNC_ENV_VAR, "") or "").strip() == "1"
+    offline_eval_enabled = _is_offline_eval_sync_enabled(controller, env=env_map)
+    if offline_eval_requested and not offline_eval_enabled:
+        controller.log.write(
+            "peer_sync_offline_eval_blocked",
+            level="WARNING",
+            message="GUANCE_OFFLINE_EVAL_SYNC=1 ignored because controller is not configured for an offline eval host",
+        )
+
+    allowed_types = (
+        OFFLINE_EVAL_MESSAGE_TYPES if offline_eval_enabled else TRANSPORT_MESSAGE_TYPES
+    )
+    forbidden_keys = (
+        SECRET_FORBIDDEN_PAYLOAD_KEYS if offline_eval_enabled else FORBIDDEN_PAYLOAD_KEYS
+    )
     transport = EmqxMqttTransport(
         preset,
         device_id=identity.device_id,
         device_name=identity.device_name,
         app_version=str(_guance_version),
+        allowed_types=allowed_types,
+        forbidden_keys=forbidden_keys,
+        mqtt_client_factory=mqtt_client_factory,
     )
     service = PeerSyncService(
         transport,
         on_snapshot=lambda snap: vm.apply_peer_sync(snap.to_dict()),
     )
+    if offline_eval_enabled:
+        coordinator = OfflineEvalSyncCoordinator(service)
+        attach_fn = getattr(controller, "attach_offline_eval_sync", None)
+        if callable(attach_fn):
+            attach_fn(coordinator)
     ping_lock = threading.Lock()
 
     def _run_ping() -> None:
@@ -524,14 +597,16 @@ def _install_peer_sync(vm: GuanceViewModel, paths: dict[str, Path], controller: 
         finally:
             ping_lock.release()
 
-    vm.peerSyncPingRequested.connect(
-        lambda: threading.Thread(target=_run_ping, name="guance-peer-ping", daemon=True).start()
-    )
+    if hasattr(vm, "peerSyncPingRequested"):
+        vm.peerSyncPingRequested.connect(
+            lambda: threading.Thread(target=_run_ping, name="guance-peer-ping", daemon=True).start()
+        )
     service.start()
     meta = redact_peer_sync_config(preset)
     controller.log.write(
         "peer_sync_started",
         message=f"room={meta.get('room_id', '')} source={meta.get('source', '')}",
+        offline_eval_sync=offline_eval_enabled,
     )
     return service
 

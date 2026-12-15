@@ -125,6 +125,22 @@ def _boxes_close(first: Box | None, second: Box | None, tol: int = 4) -> bool:
     return all(abs(a - b) <= tol for a, b in zip(first, second, strict=True))
 
 
+def _settlement_target_and_label(scene: Scene) -> tuple[Box | None, str, bool]:
+    """Choose the verified settlement CTA box, display label, and duo-team flag.
+
+    In duo team-play (``verified_team_settlement``), only the captain can trigger
+    the left blue 「换对手」 button (non-captain teammates only see a toast and
+    stay on the settlement sheet), so both captain and teammate uniformly click
+    the verified right orange 「再来一局」 button (``scene.button``). Solo
+    classic-room settlement (``verified_again``) keeps clicking 「换桌」.
+    """
+    if scene.reason == "verified_team_settlement":
+        return (scene.button, "再来一局", True)
+    if scene.switch_button is not None:
+        return (scene.switch_button, "换桌", False)
+    return (scene.button, "再来一局", False)
+
+
 class AutoPlayEngine:
     """Coordinate pre-play no-double, card selection, turn submission, and continuous rematch."""
 
@@ -226,11 +242,11 @@ class AutoPlayEngine:
 
     def _settlement_wait_message(self) -> str:
         suffix = self._mode_suffix()
-        return f"本局已结束{suffix} · 等待「换桌 / 换对手」按钮"
+        return f"本局已结束{suffix} · 等待「换桌 / 再来一局」按钮"
 
     def _awaiting_new_game_message(self) -> str:
         if self._awaiting_rematch_is_team:
-            return "已点击「换对手」，等待队友准备与新局发牌"
+            return "已点击「再来一局」，等待队友准备与新局发牌"
         return "已点击「换桌」，等待下一局发牌"
 
     def set_double_mode(self, mode: str) -> None:
@@ -878,7 +894,7 @@ class AutoPlayEngine:
                 )
                 if now - self._awaiting_rematch_since >= timeout_s:
                     timeout_detail = (
-                        "已点击「换对手」但超时未收到新局发牌（可能队友未准备），已暂停"
+                        "已点击「再来一局」但超时未收到新局发牌（可能队友未准备），已暂停"
                         if self._awaiting_rematch_is_team
                         else ""
                     )
@@ -1130,9 +1146,7 @@ class AutoPlayEngine:
         ):
             return self._maybe_dismiss_popup(obs)
         self._last_popup_close_box = None
-        target_box = (
-            scene.switch_button if scene.switch_button is not None else scene.button
-        )
+        target_box, btn_label, is_team = _settlement_target_and_label(scene)
         if (
             scene.kind != "settlement"
             or scene.reason not in _VERIFIED_SETTLEMENT_REASONS
@@ -1143,12 +1157,6 @@ class AutoPlayEngine:
             return None
         prev = self._last_rematch_box
         self._last_rematch_box = target_box
-        is_team = scene.reason == "verified_team_settlement"
-        btn_label = (
-            ("换对手" if is_team else "换桌")
-            if scene.switch_button is not None
-            else "再来一局"
-        )
         now = self._clock()
         if not _boxes_close(prev, target_box):
             self._last_rematch_since = now
@@ -1192,9 +1200,7 @@ class AutoPlayEngine:
             return self._maybe_dismiss_popup(obs)
         self._last_popup_close_box = None
         now = self._clock()
-        target_box = (
-            scene.switch_button if scene.switch_button is not None else scene.button
-        )
+        target_box, btn_label, is_team = _settlement_target_and_label(scene)
         if (
             self._awaiting_rematch_from == self._game_key
             and self._game_phase in _TERMINAL_PHASES
@@ -1206,12 +1212,6 @@ class AutoPlayEngine:
         ):
             prev = self._last_rematch_box
             self._last_rematch_box = target_box
-            is_team = scene.reason == "verified_team_settlement"
-            btn_label = (
-                ("换对手" if is_team else "换桌")
-                if scene.switch_button is not None
-                else "再来一局"
-            )
             if not _boxes_close(prev, target_box):
                 self._last_rematch_since = now
                 self._phase = "confirming_settlement"
@@ -1444,7 +1444,7 @@ class AutoPlayEngine:
                     self._phase = "awaiting_new_game"
                     action_word = "已补点" if is_retry else "已点击"
                     if self._awaiting_rematch_is_team:
-                        self._message = f"{action_word}「{plan.label or '换对手'}」，等待队友准备与新局发牌"
+                        self._message = f"{action_word}「{plan.label or '再来一局'}」，等待队友准备与新局发牌"
                     else:
                         self._message = f"{action_word}「{plan.label or '换桌'}」，等待下一局发牌"
             else:

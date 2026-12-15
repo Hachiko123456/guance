@@ -24,6 +24,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from guance.ports.peer_sync import (
+    FORBIDDEN_PAYLOAD_KEYS,
     MIN_E2EE_SECRET_LENGTH,
     PEER_PROTOCOL_VERSION,
     PeerCryptoError,
@@ -79,6 +80,7 @@ class E2EECodec:
         *,
         boot_id: str | None = None,
         allowed_types: frozenset[str] = TRANSPORT_MESSAGE_TYPES,
+        forbidden_keys: frozenset[str] = FORBIDDEN_PAYLOAD_KEYS,
         replay_window_s: float = REPLAY_WINDOW_SECONDS,
         clock: Callable[[], float] = time.time,
     ) -> None:
@@ -89,6 +91,9 @@ class E2EECodec:
         self._aead = AESGCM(self._key)
         self._boot_id = (boot_id or uuid4().hex[:12]).strip()
         self._allowed_types = frozenset(allowed_types)
+        self._forbidden_keys = frozenset(
+            FORBIDDEN_PAYLOAD_KEYS if forbidden_keys is None else forbidden_keys
+        )
         self._replay_window_s = max(5.0, float(replay_window_s))
         self._clock = clock
         self._lock = threading.Lock()
@@ -104,6 +109,14 @@ class E2EECodec:
     @property
     def boot_id(self) -> str:
         return self._boot_id
+
+    @property
+    def allowed_types(self) -> frozenset[str]:
+        return self._allowed_types
+
+    @property
+    def forbidden_keys(self) -> frozenset[str]:
+        return self._forbidden_keys
 
     def encrypt(
         self,
@@ -121,7 +134,12 @@ class E2EECodec:
         if not clean_topic:
             raise PeerCryptoError("topic must be non-empty")
         clean_sender = validate_device_id(sender_id)
-        clean_body = validate_peer_payload(msg_type, payload, allowed_types=self._allowed_types)
+        clean_body = validate_peer_payload(
+            msg_type,
+            payload,
+            allowed_types=self._allowed_types,
+            forbidden_keys=self._forbidden_keys,
+        )
         wire_id = str(msg_id or uuid4().hex)
         now = float(self._clock() if timestamp is None else timestamp)
 
@@ -241,7 +259,10 @@ class E2EECodec:
             raise PeerCryptoError("sequence number must be positive")
 
         body = validate_peer_payload(
-            outer_type, envelope.get("body"), allowed_types=self._allowed_types
+            outer_type,
+            envelope.get("body"),
+            allowed_types=self._allowed_types,
+            forbidden_keys=self._forbidden_keys,
         )
 
         if enforce_replay:

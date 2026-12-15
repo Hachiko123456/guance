@@ -1272,18 +1272,51 @@ def test_single_row_overlapped_hand_combat_counter_and_zero_scroll_layout(split_
     assert float(viewport.property("contentHeight")) == base_content_h
     page.setProperty("historyExpanded", False)
 
-    # 2. Combat-order CardCounter (大王 -> 小王 -> 2 -> A -> K ... -> 3) in 1 row of 15 columns.
+    # 2. Guandan-strength-order CardCounter (大王 -> 小王 -> 级牌(5) -> A -> K ... -> 2) in 1 row of 15 columns.
     counter = _child(root, "mainCardCounter")
     grid = _child(counter, "cardCounterGrid")
     assert grid.property("columns") == 15
     cells = [item for item in grid.childItems() if item.objectName().startswith("cardCounterCell-")]
     cells_sorted = sorted(cells, key=lambda c: (round(c.y()), round(c.x())))
     labels = [str(_quick_named(cell, f"cardCounterRank-{cell.objectName().split('-')[1]}").property("text")) for cell in cells_sorted]
-    assert labels == ["大王", "小王", "2", "A", "K", "Q", "J", "10", "9", "8", "7", "6", "5", "4", "3"]
+    assert labels == ["大王", "小王", "5", "A", "K", "Q", "J", "10", "9", "8", "7", "6", "4", "3", "2"]
     zero_cell = _quick_named(counter, "cardCounterCell-1")
-    live_cell = _quick_named(counter, "cardCounterCell-2")
+    live_cell = _quick_named(counter, "cardCounterCell-5")
     assert float(zero_cell.property("opacity")) < 0.5
     assert float(live_cell.property("opacity")) == 1.0
+
+    # Verify level promotion updates dynamically when the level card changes (e.g. 打 2 / 打 A).
+    for next_lvl, expected_labels in (
+        (2, ["大王", "小王", "2", "A", "K", "Q", "J", "10", "9", "8", "7", "6", "5", "4", "3"]),
+        (1, ["大王", "小王", "A", "K", "Q", "J", "10", "9", "8", "7", "6", "5", "4", "3", "2"]),
+    ):
+        lvl_table = _table_fixture(6)
+        lvl_table["level"] = next_lvl
+        lvl_table["card_counter"] = [
+            {**row, "is_level": row["rank"] == next_lvl}
+            for row in lvl_table["card_counter"]
+        ]
+        vm.apply_table_state(lvl_table)
+        _settle(app, 60)
+        dyn_cells = sorted(
+            [item for item in grid.childItems() if item.objectName().startswith("cardCounterCell-")],
+            key=lambda c: (round(c.y()), round(c.x())),
+        )
+        dyn_labels = [str(_quick_named(cell, f"cardCounterRank-{cell.objectName().split('-')[1]}").property("text")) for cell in dyn_cells]
+        assert dyn_labels == expected_labels
+
+    # Restore level-6 fixture for the hand-strip assertions below.
+    vm.apply_table_state(table)
+    vm.apply_observation(table)
+    vm.apply_advice({
+        **table,
+        "status": "ready",
+        "elapsed_ms": 35,
+        "candidates": [
+            {"kind": "play", "cards": table["hand"][i:i + 5]} for i in range(5)
+        ],
+    })
+    _settle(app, 120)
 
     # 3. Tencent Daguandan single-row overlapped hand strip: all 27 cards on 1 line, highlighted pop up.
     hand = _child(root, "displayHandFlow")

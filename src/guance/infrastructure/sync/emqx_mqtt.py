@@ -27,6 +27,7 @@ from uuid import uuid4
 from guance.ports.peer_sync import (
     BlobCallback,
     CommandCallback,
+    FORBIDDEN_PAYLOAD_KEYS,
     MAX_ACTIVE_ROOM_PEERS,
     MAX_BLOB_BYTES,
     MAX_CHUNK_RAW_BYTES,
@@ -268,6 +269,7 @@ class EmqxMqttTransport:
         device_name: str,
         app_version: str = "",
         allowed_types: frozenset[str] = TRANSPORT_MESSAGE_TYPES,
+        forbidden_keys: frozenset[str] = FORBIDDEN_PAYLOAD_KEYS,
         mqtt_client_factory: Callable[[str, PeerSyncConfig, str, bytes], Any] | None = None,
         clock: Callable[[], float] = time.time,
         mono_clock: Callable[[], float] = time.monotonic,
@@ -285,6 +287,7 @@ class EmqxMqttTransport:
             config.e2ee_secret,
             self._room_id,
             allowed_types=allowed_types,
+            forbidden_keys=forbidden_keys,
             clock=clock,
         )
         self._client_factory = mqtt_client_factory or _create_default_paho_client
@@ -316,6 +319,14 @@ class EmqxMqttTransport:
     @property
     def client_id(self) -> str:
         return self._client_id
+
+    @property
+    def allowed_types(self) -> frozenset[str]:
+        return self._codec.allowed_types
+
+    @property
+    def forbidden_keys(self) -> frozenset[str]:
+        return self._codec.forbidden_keys
 
     def set_callbacks(
         self,

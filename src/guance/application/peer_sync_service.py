@@ -36,6 +36,7 @@ class PeerSyncService:
         self._transport = transport
         self._lock = threading.Lock()
         self._on_snapshot = on_snapshot
+        self._snapshot_listeners: list[SnapshotCallback] = []
         self._command_handlers: dict[str, CommandCallback] = {}
         self._blob_handlers: dict[str, BlobCallback] = {}
         self._closed = False
@@ -53,6 +54,18 @@ class PeerSyncService:
     def set_snapshot_callback(self, callback: SnapshotCallback | None) -> None:
         with self._lock:
             self._on_snapshot = callback
+
+    def add_snapshot_listener(self, callback: SnapshotCallback) -> None:
+        with self._lock:
+            if callback not in self._snapshot_listeners:
+                self._snapshot_listeners.append(callback)
+
+    def remove_snapshot_listener(self, callback: SnapshotCallback) -> None:
+        with self._lock:
+            try:
+                self._snapshot_listeners.remove(callback)
+            except ValueError:
+                pass
 
     def register_command_handler(self, msg_type: str, handler: CommandCallback) -> None:
         clean = str(msg_type or "").strip()
@@ -152,9 +165,15 @@ class PeerSyncService:
     def _handle_snapshot(self, snap: PeerSyncSnapshot) -> None:
         with self._lock:
             cb = self._on_snapshot
+            listeners = list(self._snapshot_listeners)
         if cb is not None:
             try:
                 cb(snap)
+            except Exception:
+                pass
+        for listener in listeners:
+            try:
+                listener(snap)
             except Exception:
                 pass
 

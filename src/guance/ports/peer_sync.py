@@ -7,6 +7,7 @@ privacy guardrail without violating architectural boundaries.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import ipaddress
 import re
 from typing import Any, Callable, Mapping, Protocol
 
@@ -27,6 +28,27 @@ TRANSPORT_MESSAGE_TYPES = frozenset({
     "chunk_meta",
     "chunk_data",
     "chunk_ack",
+})
+
+# Explicit offline rlcard-guandan evaluation exception (opt-in only; never live mode).
+EVAL_OBS_MSG_TYPE = "eval_obs"
+OFFLINE_EVAL_SYNC_ENV_VAR = "GUANCE_OFFLINE_EVAL_SYNC"
+OFFLINE_EVAL_HOST_ENV_VAR = "GUANCE_OFFLINE_EVAL_HOST"
+OFFLINE_EVAL_MESSAGE_TYPES = TRANSPORT_MESSAGE_TYPES | frozenset({
+    EVAL_OBS_MSG_TYPE,
+})
+
+# Credential/secret denylist always enforced even in explicit offline evaluation mode.
+SECRET_FORBIDDEN_PAYLOAD_KEYS = frozenset({
+    "cookie",
+    "cookies",
+    "authorization",
+    "password",
+    "e2ee_secret",
+    "secret",
+    "private_key",
+    "ca_key",
+    "hand_case_key",
 })
 
 # Hard privacy & fair-play denylist enforced before encrypt AND after decrypt.
@@ -53,6 +75,28 @@ FORBIDDEN_PAYLOAD_KEYS = frozenset({
 _HOST_RE = re.compile(r"^[A-Za-z0-9._-]{1,253}\Z")
 _ROOM_TAG_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}\Z")
 _DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}\Z")
+_LIVE_GAME_HOSTS = frozenset({
+    "qq.com",
+    "tencent.com",
+    "wechat.com",
+    "hlxyxws.huanle.qq.com",
+    "hlsjwshall.huanle.qq.com",
+    "long.wxagame.weixin.qq.com",
+    "guandangamelog.huanle.qq.com",
+})
+
+
+def is_offline_eval_host(host: str | None) -> bool:
+    """Validate that host is a non-empty hostname or IP address for opt-in eval sync."""
+    clean = str(host or "").strip().lower().rstrip(".")
+    if not clean:
+        return False
+    try:
+        ipaddress.ip_address(clean)
+        return True
+    except ValueError:
+        pass
+    return bool(_HOST_RE.match(clean))
 
 
 class PeerSyncError(RuntimeError):
@@ -68,12 +112,13 @@ class PeerCryptoError(PeerSyncError):
 
 
 def validate_peer_payload(
-    msg_type: str,
-    payload: Mapping[str, Any],
-    *,
-    allowed_types: frozenset[str] = TRANSPORT_MESSAGE_TYPES,
-    max_depth: int = 8,
-    max_nodes: int = 512,
+        msg_type: str,
+        payload: Mapping[str, Any],
+        *,
+        allowed_types: frozenset[str] = TRANSPORT_MESSAGE_TYPES,
+        forbidden_keys: frozenset[str] = FORBIDDEN_PAYLOAD_KEYS,
+        max_depth: int = 8,
+        max_nodes: int = 512,
 ) -> dict[str, Any]:
     """Fail-closed validation for outbound and inbound peer-sync payloads."""
     clean_type = str(msg_type or "").strip()
@@ -81,6 +126,15 @@ def validate_peer_payload(
         raise PeerPayloadRejectedError(f"disallowed peer message type: {clean_type!r}")
     if not isinstance(payload, Mapping):
         raise PeerPayloadRejectedError("peer payload must be a JSON object")
+    blocked_keys = (
+        FORBIDDEN_PAYLOAD_KEYS
+        if forbidden_keys is None
+        else (
+            forbidden_keys
+            if forbidden_keys is FORBIDDEN_PAYLOAD_KEYS
+            else frozenset(str(k).strip().lower() for k in forbidden_keys)
+        )
+    )
 
     visited = 0
 
@@ -95,7 +149,7 @@ def validate_peer_payload(
             out: dict[str, Any] = {}
             for raw_k, raw_v in value.items():
                 key = str(raw_k)
-                if key.strip().lower() in FORBIDDEN_PAYLOAD_KEYS:
+                if key.strip().lower() in blocked_keys:
                     raise PeerPayloadRejectedError(f"forbidden payload key: {key!r}")
                 out[key] = _walk(raw_v, depth + 1)
             return out
@@ -260,11 +314,11 @@ class PeerSyncTransport(Protocol):
     """Transport abstraction implemented by ``EmqxMqttTransport``."""
 
     def set_callbacks(
-        self,
-        *,
-        on_snapshot: SnapshotCallback | None = None,
-        on_command: CommandCallback | None = None,
-        on_blob: BlobCallback | None = None,
+            self,
+            *,
+            on_snapshot: SnapshotCallback | None = None,
+            on_command: CommandCallback | None = None,
+            on_blob: BlobCallback | None = None,
     ) -> None:
         ...
 
@@ -278,13 +332,13 @@ class PeerSyncTransport(Protocol):
         ...
 
     def send_command(
-        self,
-        msg_type: str,
-        payload: Mapping[str, Any] | None = None,
-        *,
-        target_device_id: str | None = None,
-        wait_ack: bool = False,
-        timeout_s: float = 5.0,
+            self,
+            msg_type: str,
+            payload: Mapping[str, Any] | None = None,
+            *,
+            target_device_id: str | None = None,
+            wait_ack: bool = False,
+            timeout_s: float = 5.0,
     ) -> PeerAck | None:
         ...
 
@@ -292,13 +346,13 @@ class PeerSyncTransport(Protocol):
         ...
 
     def send_blob(
-        self,
-        kind: str,
-        data: bytes,
-        *,
-        target_device_id: str | None = None,
-        wait_ack: bool = True,
-        timeout_s: float = 15.0,
+            self,
+            kind: str,
+            data: bytes,
+            *,
+            target_device_id: str | None = None,
+            wait_ack: bool = True,
+            timeout_s: float = 15.0,
     ) -> PeerAck | None:
         ...
 
@@ -307,11 +361,15 @@ __all__ = [
     "BlobCallback",
     "CommandCallback",
     "DEFAULT_MQTT_TLS_PORT",
+    "EVAL_OBS_MSG_TYPE",
     "FORBIDDEN_PAYLOAD_KEYS",
     "MAX_ACTIVE_ROOM_PEERS",
     "MAX_BLOB_BYTES",
     "MAX_CHUNK_RAW_BYTES",
     "MIN_E2EE_SECRET_LENGTH",
+    "OFFLINE_EVAL_HOST_ENV_VAR",
+    "OFFLINE_EVAL_MESSAGE_TYPES",
+    "OFFLINE_EVAL_SYNC_ENV_VAR",
     "PEER_PROTOCOL_VERSION",
     "PeerAck",
     "PeerBlob",
@@ -324,8 +382,10 @@ __all__ = [
     "PeerSyncSnapshot",
     "PeerSyncTransport",
     "REPLAY_WINDOW_SECONDS",
+    "SECRET_FORBIDDEN_PAYLOAD_KEYS",
     "SnapshotCallback",
     "TRANSPORT_MESSAGE_TYPES",
+    "is_offline_eval_host",
     "validate_device_id",
     "validate_peer_payload",
 ]

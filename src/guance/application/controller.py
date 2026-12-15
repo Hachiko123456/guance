@@ -27,6 +27,7 @@ from guance.contracts import (
 )
 from guance.domain.cards import CardCodecError, card_label
 from guance.domain.session import AggregateParser, SessionEngine
+from guance.domain.state import OfflineEvalPeerObservation, StateError
 from guance.domain.win_stats import MatchRecord
 from guance.diagnostics import DiagnosticLog
 from guance.application.debug_capture import DebugCaptureError, DebugFrameRecorder
@@ -48,6 +49,7 @@ from guance.application.trusted_replay import project_trusted_replay_facts
 from guance.application.runtime.service import RuntimeOptions
 from guance.ports.capture import RuntimePaths
 from guance.ports.model import ActiveSelectionDTO, DANKS_PROVIDERS, ModelBackendError, ModelCatalogPort, ModelClientFactory
+from guance.ports.peer_sync import is_offline_eval_host
 
 # Test/embedding compatibility hook; production supplies factories from bootstrap.
 TrainingDataRecorder = None
@@ -105,9 +107,11 @@ class GuanceController:
                  recover_paused_on_next_deal: bool = False,
                  session_id: str = "desktop",
                  screen_info: str = "",
-                 strategy_metadata_provider: Callable[[], Mapping[str, Any]] | None = None):
+                 strategy_metadata_provider: Callable[[], Mapping[str, Any]] | None = None,
+                 offline_eval_sync: Any | None = None):
         self.viewmodel = viewmodel
         self._rematch = None
+        self._accepted_host = accepted_host
         self._rematch_host = accepted_host
         self._rematch_connection: str | None = None
         self._rematch_generation = 0
@@ -226,6 +230,10 @@ class GuanceController:
         self._ready_generation = -1
         self._controller_closed = False
         self._stop_after_game = False
+        # Offline evaluation ONLY: opt-in peer observation sync coordinator & pre-deal buffer.
+        self._offline_eval_sync: Any | None = None
+        self._offline_eval_peer_cache: dict[str, dict[str, OfflineEvalPeerObservation]] = {}
+        self._offline_eval_closed_matches: list[str] = []
         if self._selection_failed:
             self._requested_source = self.preferences.get('requested_model_path', '')
         else:
@@ -261,6 +269,8 @@ class GuanceController:
         saved_main_layout = self.preferences.get("main_layout", {})
         if isinstance(saved_main_layout, dict) and hasattr(self.viewmodel, "restore_main_layout"):
             self.viewmodel.restore_main_layout(saved_main_layout)
+        if offline_eval_sync is not None:
+            self.attach_offline_eval_sync(offline_eval_sync)
 
     def _resolve_startup_source(self, initial_packaged_model: Path | None) -> Path | None:
         """Honor the explicit selection before using the full package's initial model."""
@@ -1228,10 +1238,24 @@ class GuanceController:
                 helper = Path(r"C:\Program Files\mitmproxy\bin\mitmdump.exe")
             if not addon.is_file():
                 addon = Path(__file__).resolve().parents[1] / "infrastructure" / "capture" / "addon.py"
+        default_hosts = (
+            "hlxyxws.huanle.qq.com",
+            "hlsjwshall.huanle.qq.com",
+            "long.wxagame.weixin.qq.com",
+            "guandangamelog.huanle.qq.com",
+        )
+        if (
+                self._offline_eval_sync is not None
+                and isinstance(self._accepted_host, str)
+                and is_offline_eval_host(self._accepted_host)
+                and self._accepted_host not in default_hosts
+        ):
+            allowed_hosts = (self._accepted_host,)
+        else:
+            allowed_hosts = default_hosts
         return RuntimeOptions(
             helper_path=helper, addon_path=addon, scoped_proxy=True,
-            allowed_hosts=("hlxyxws.huanle.qq.com", "hlsjwshall.huanle.qq.com",
-                           "long.wxagame.weixin.qq.com", "guandangamelog.huanle.qq.com"),
+            allowed_hosts=allowed_hosts,
             require_certificate=True,
         )
 
@@ -1382,8 +1406,289 @@ class GuanceController:
         except Exception as exc:
             self.log.write("certificate_prepare_failed", level="ERROR", message=type(exc).__name__)
             self._status({"phase":"error","busy":False,"error_message":"网络组件初始化失败","detail":"请打开诊断查看处理建议。"})
+    @property
+    def accepted_host(self) -> str | None:
+        return self._accepted_host
+
     def attach_rematch(self, observer) -> None:
         self._rematch = observer
+
+    def attach_offline_eval_sync(self, coordinator: Any | None) -> None:
+        """Attach or detach the explicit offline-evaluation peer observation coordinator."""
+        with self._lock:
+            prev = self._offline_eval_sync
+            self._offline_eval_sync = coordinator
+            self._offline_eval_peer_cache.clear()
+            self._offline_eval_closed_matches.clear()
+        if prev is not None and prev is not coordinator:
+            set_obs = getattr(prev, "set_observation_callback", None)
+            if callable(set_obs):
+                set_obs(None)
+            set_del = getattr(prev, "set_delivery_callback", None)
+            if callable(set_del):
+                set_del(None)
+        if coordinator is not None:
+            set_obs = getattr(coordinator, "set_observation_callback", None)
+            if callable(set_obs):
+                set_obs(self._on_offline_eval_peer_observation)
+            set_del = getattr(coordinator, "set_delivery_callback", None)
+            if callable(set_del):
+                set_del(self._on_offline_eval_delivery)
+
+    def offline_eval_peer_observations(self) -> dict[str, OfflineEvalPeerObservation]:
+        """Return current game's isolated offline-eval peer observations (empty in live mode)."""
+        with self._lock:
+            state = self.session.state
+            if state is not None:
+                return state.offline_eval_peer_observations
+            if self._current_game_id and self._current_game_id in self._offline_eval_peer_cache:
+                return dict(self._offline_eval_peer_cache[self._current_game_id])
+            return {}
+
+    def _mark_offline_eval_match_closed_locked(self, match_id: str) -> None:
+        clean = str(match_id or "").strip()
+        if not clean:
+            return
+        if clean in self._offline_eval_closed_matches:
+            self._offline_eval_closed_matches.remove(clean)
+        self._offline_eval_closed_matches.append(clean)
+        while len(self._offline_eval_closed_matches) > 64:
+            self._offline_eval_closed_matches.pop(0)
+
+    def _reset_offline_eval_sync_locked(self) -> None:
+        self._offline_eval_peer_cache.clear()
+        self._offline_eval_closed_matches.clear()
+        state = self.session.state
+        if state is not None:
+            state.clear_offline_eval_peer_observations()
+        coord = self._offline_eval_sync
+        if coord is not None:
+            reset_fn = getattr(coord, "reset", None)
+            if callable(reset_fn):
+                reset_fn()
+
+    def _close_offline_eval_sync(self) -> None:
+        with self._lock:
+            coord = self._offline_eval_sync
+            self._offline_eval_sync = None
+            self._offline_eval_peer_cache.clear()
+            self._offline_eval_closed_matches.clear()
+        if coord is not None:
+            close_fn = getattr(coord, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
+    def _hydrate_offline_eval_peer_cache_locked(self, match_id: str) -> None:
+        state = self.session.state
+        if state is None or state.game_id != match_id:
+            return
+        cached = self._offline_eval_peer_cache.get(match_id)
+        if not cached:
+            return
+        for obs in cached.values():
+            try:
+                state.apply_offline_eval_peer_observation(
+                    match_id=obs.match_id,
+                    sender_id=obs.sender_id,
+                    seat=obs.seat,
+                    phase=obs.phase,
+                    rev=obs.rev,
+                    cards=obs.cards,
+                    received_at=obs.received_at,
+                )
+            except StateError:
+                continue
+
+    def _on_offline_eval_delivery(self, snap: Any, ok: bool, reason: str) -> None:
+        # Card-free metadata only so diagnostics exports remain strictly free of hands.
+        self.log.write(
+            "offline_eval_obs_tx",
+            level="INFO" if ok else "WARNING",
+            match_id=str(getattr(snap, "match_id", "")),
+            seat=int(getattr(snap, "seat", -1)),
+            phase=str(getattr(snap, "phase", "")),
+            rev=int(getattr(snap, "rev", 0)),
+            card_count=len(getattr(snap, "cards", ()) or ()),
+            ok=bool(ok),
+            reason=str(reason or "")[:96],
+        )
+
+    def _on_offline_eval_peer_observation(self, obs: Any) -> None:
+        """Apply parsed inbound peer seat observation to isolated offline-eval state."""
+        match_id = str(getattr(obs, "match_id", "") or "").strip()
+        sender_id = str(getattr(obs, "sender_id", "") or "").strip()
+        phase = str(getattr(obs, "phase", "") or "").strip().lower()
+        seat = int(getattr(obs, "seat", -1))
+        rev = int(getattr(obs, "rev", 0))
+        cards = tuple(getattr(obs, "cards", ()) or ())
+        received_at = float(getattr(obs, "received_at", 0.0) or 0.0)
+        if not match_id or not sender_id or rev < 1:
+            return
+
+        applied_to_state = False
+        buffered = False
+        ignored_closed = False
+        with self._lock:
+            if self._controller_closed or self._offline_eval_sync is None:
+                return
+            if match_id in self._offline_eval_closed_matches:
+                ignored_closed = True
+            else:
+                state = self.session.state
+                if phase == "ended":
+                    per_match = self._offline_eval_peer_cache.get(match_id)
+                    if per_match is not None:
+                        per_match.pop(sender_id, None)
+                        if not per_match:
+                            self._offline_eval_peer_cache.pop(match_id, None)
+                    if state is not None and state.game_id == match_id:
+                        try:
+                            applied_to_state = state.apply_offline_eval_peer_observation(
+                                match_id=match_id,
+                                sender_id=sender_id,
+                                seat=seat,
+                                phase="ended",
+                                rev=rev,
+                                cards=(),
+                                received_at=received_at,
+                            )
+                        except StateError:
+                            applied_to_state = False
+                else:
+                    peer_obs = OfflineEvalPeerObservation(
+                        match_id=match_id,
+                        sender_id=sender_id,
+                        seat=seat,
+                        phase=phase,
+                        rev=rev,
+                        cards=cards,
+                        received_at=received_at,
+                    )
+                    per_match = self._offline_eval_peer_cache.setdefault(match_id, {})
+                    existing = per_match.get(sender_id)
+                    if existing is None or rev > existing.rev:
+                        per_match[sender_id] = peer_obs
+                    while len(self._offline_eval_peer_cache) > 8:
+                        oldest_key = next(iter(self._offline_eval_peer_cache))
+                        if oldest_key == match_id:
+                            break
+                        self._offline_eval_peer_cache.pop(oldest_key, None)
+                    if (
+                        state is not None
+                        and state.game_id == match_id
+                        and state.phase not in {"ended", "settled"}
+                    ):
+                        try:
+                            applied_to_state = state.apply_offline_eval_peer_observation(
+                                match_id=match_id,
+                                sender_id=sender_id,
+                                seat=seat,
+                                phase=phase,
+                                rev=rev,
+                                cards=cards,
+                                received_at=received_at,
+                            )
+                        except StateError:
+                            applied_to_state = False
+                    else:
+                        buffered = True
+
+        # Card-free structured metadata in DiagnosticLog; detailed cards stay in
+        # the isolated guance.offline_eval_sync Python debug logger.
+        self.log.write(
+            "offline_eval_obs_rx",
+            match_id=match_id,
+            sender_id=sender_id[:8],
+            seat=seat,
+            phase=phase,
+            rev=rev,
+            card_count=len(cards),
+            applied=applied_to_state,
+            buffered=buffered,
+            ignored_closed=ignored_closed,
+        )
+
+    def _sync_offline_eval_state_update(
+        self,
+        *,
+        game_id: str,
+        prev_game_id: str,
+        state_phase: str,
+        update: EngineUpdate,
+        table: dict[str, Any] | None,
+    ) -> None:
+        coord = self._offline_eval_sync
+        if coord is None or getattr(self.viewmodel, "demoMode", False) or not game_id:
+            return
+        if update.message == "information":
+            return
+
+        with self._lock:
+            if prev_game_id and prev_game_id != game_id:
+                self._mark_offline_eval_match_closed_locked(prev_game_id)
+                self._offline_eval_peer_cache.pop(prev_game_id, None)
+                # Drop any stale buffered observations from older matches, keeping
+                # any already-arrived observation for this new game_id.
+                for stale_id in [k for k in self._offline_eval_peer_cache if k != game_id]:
+                    self._offline_eval_peer_cache.pop(stale_id, None)
+                if game_id in self._offline_eval_closed_matches:
+                    self._offline_eval_closed_matches.remove(game_id)
+
+            if state_phase in {"ended", "settled"}:
+                self._mark_offline_eval_match_closed_locked(game_id)
+                self._offline_eval_peer_cache.pop(game_id, None)
+                state = self.session.state
+                if state is not None and state.game_id == game_id:
+                    state.clear_offline_eval_peer_observations()
+                try:
+                    seat_end = int(update.data.get("my_seat", -1))
+                except (TypeError, ValueError):
+                    seat_end = -1
+                level_end = int(update.data.get("level", 0) or 0)
+                sv_end = int(update.data.get("state_version", 0) or 0)
+                coord.end_match(
+                    game_id,
+                    seat=seat_end,
+                    level=level_end,
+                    state_version=sv_end,
+                )
+                return
+
+            if state_phase not in {"waiting_start", "active"}:
+                return
+
+            if prev_game_id != game_id:
+                self._hydrate_offline_eval_peer_cache_locked(game_id)
+
+            cards: list[int] | None = None
+            if isinstance(table, dict) and isinstance(table.get("hand"), (list, tuple)):
+                cards = list(table["hand"])
+            else:
+                state = self.session.state
+                if state is not None and state.game_id == game_id:
+                    cards = sorted(state.hand)
+            if cards is None:
+                return
+            try:
+                seat = int(update.data.get("my_seat", -1))
+            except (TypeError, ValueError):
+                seat = -1
+            level = int(update.data.get("level", 0) or 0)
+            state_version = int(update.data.get("state_version", 0) or 0)
+            remaining = update.data.get("remaining")
+            eval_phase = "deal" if state_phase == "waiting_start" else "playing"
+            coord.publish_snapshot(
+                match_id=game_id,
+                seat=seat,
+                phase=eval_phase,
+                cards=cards,
+                level=level,
+                state_version=state_version,
+                remaining=remaining if isinstance(remaining, (list, tuple)) else None,
+            )
 
     def _rematch_capture(self, running: bool) -> None:
         if self._rematch is not None:
@@ -1411,6 +1716,7 @@ class GuanceController:
                 self._training_failed = False
                 self._training_stopped = False
                 self.session.reset()
+                self._reset_offline_eval_sync_locked()
                 self._rematch_connection = None
                 self._last_frame_received_at = None
                 self._clear_recommendation_state_locked()
@@ -1511,6 +1817,7 @@ class GuanceController:
             self._training_stopped = True
             self._close_debug_recorder()
             self.session.reset()
+            self._reset_offline_eval_sync_locked()
             self._last_frame_received_at = None
             self._clear_recommendation_state_locked()
             self._table_game_key = None
@@ -2120,6 +2427,7 @@ class GuanceController:
             game_id = str(update.data.get("game_id", ""))
             source_sequence = int(update.data.get("source_sequence", update.data.get("state_version", 0)) or 0)
             is_information = update.message == "information"
+            prev_game_id = self._current_game_id
             if game_id and game_id != self._current_game_id:
                 self._current_game_id = game_id
                 if state_phase not in {"ended", "settled"}:
@@ -2147,6 +2455,13 @@ class GuanceController:
                 self.viewmodel.clear_advice("局面已切换，等待新局推荐。")
             elif self._autoplay_currently_enabled():
                 self._current_game_autoplay_used = True
+            self._sync_offline_eval_state_update(
+                game_id=game_id,
+                prev_game_id=prev_game_id,
+                state_phase=state_phase,
+                update=update,
+                table=table if isinstance(table, dict) else None,
+            )
             if isinstance(table, dict):
                 rec = getattr(self, "_replay_recorder", None)
                 if rec is not None and not getattr(self.viewmodel, "demoMode", False):
@@ -2845,6 +3160,7 @@ class GuanceController:
         try:
             self._stop_impl()
         finally:
+            self._close_offline_eval_sync()
             self._close_training_recorder()
             finish_fn = getattr(self._win_stats, "finish_session", None)
             if callable(finish_fn):

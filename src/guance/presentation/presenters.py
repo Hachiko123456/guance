@@ -11,6 +11,7 @@ import math
 from typing import Any
 
 from .formatting import (
+    counter_rank_order,
     display_card,
     kind_name,
     public_play_display_order,
@@ -269,7 +270,24 @@ def build_card_counter(data: Mapping[str, Any]) -> tuple[list[dict[str, Any]], i
     for item in raw if isinstance(raw, (list, tuple)) else ():
         if isinstance(item, Mapping):
             by_rank[str(item.get("rank", ""))] = item
-    rank_values = list(range(1, 14)) + [14, 15]
+    active_level = 0
+    for rank_str, item in by_rank.items():
+        if bool(item.get("is_level", False)):
+            try:
+                parsed = int(rank_str)
+            except (TypeError, ValueError):
+                parsed = 0
+            if 1 <= parsed <= 13:
+                active_level = parsed
+                break
+    if active_level == 0:
+        try:
+            raw_lvl = int(data.get("level", 0) or 0)
+        except (TypeError, ValueError):
+            raw_lvl = 0
+        if 1 <= raw_lvl <= 13:
+            active_level = raw_lvl
+    rank_values = counter_rank_order(active_level)
     result: list[dict[str, Any]] = []
     for rank in rank_values:
         item = by_rank.get(str(rank), {})

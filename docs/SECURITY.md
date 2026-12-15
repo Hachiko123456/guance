@@ -17,7 +17,9 @@
 
 ## 3. 数据最小化与隐私红线
 
-实时 `GameObservation` / `CanonicalPublicGameView` 仅包含本人手牌与已确认公开动作；结算报文中的对手手牌仅允许在离线一致性核验中短暂读取，绝不进入实时模型、ViewModel、SQLite 战绩库（`guance.db`）、手牌案例包或诊断日志。
+在默认运行模式下，实时 `GameObservation` / `CanonicalPublicGameView` 仅包含本人手牌与已确认公开动作；结算报文中的对手手牌仅允许在离线一致性核验中短暂读取，绝不进入实时模型、ViewModel、SQLite 战绩库（`guance.db`）、手牌案例包或诊断日志。
+
+**授权评测同步例外（Opt-In Evaluation Sync Exception）：** 仅当开发者在授权评测环境中显式开启环境变量 `GUANCE_OFFLINE_EVAL_SYNC=1`，且目标主机通过 `is_offline_eval_host` 合法主机名/IP 校验时（不按特定厂商域名硬编码黑名单），`PeerSyncService` 与 `OfflineEvalSyncCoordinator` 允许在已配对的评测实例间通过端到端加密（E2EE）交换 `eval_obs` 座位观测状态，用于多智能体协同配合度对照实验。默认未开启该开关时，原有白名单/黑名单校验（`TRANSPORT_MESSAGE_TYPES` / `FORBIDDEN_PAYLOAD_KEYS`）、敏感凭证禁令（`SECRET_FORBIDDEN_PAYLOAD_KEYS`）及单元测试保持严格不变；同步的对端观测状态仅保留在隔离内存字段中，绝不写入 `guance.db`、公开回放或脱敏诊断导出包。
 
 **严禁记录、导出或提交至 Git：**
 
@@ -25,7 +27,7 @@
 - `local_data/config/mitmproxy/` 中的 CA 私钥与私密材料；
 - 原始二进制 payload、完整 `.mitm` 或 `debug/captures/` 原始调试帧；
 - 模型权重文件（`.npz` / `.pt` / `.ckpt`）；
-- 对手隐藏手牌或未脱敏的个人窗口原图。
+- 隐藏对手手牌（含评测同步的对端手牌）或未脱敏的个人窗口原图。
 
 手牌诊断案例归档（`local_data/hand-cases/`）对裁剪图像执行严格 PNG chunk 白名单清洗（剥离 EXIF/文本/扩展块，仅重绘授权牌角区域）并使用本机 HMAC 校验防篡改。
 

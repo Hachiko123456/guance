@@ -49,6 +49,24 @@ def test_card_counter_flags_bomb_risk_and_builds_lead_and_history_summaries() ->
     assert by_rank[5]["bombRisk"] is False
     assert by_rank[5]["isLevel"] is True
     assert by_rank[14]["bombRisk"] is False
+    assert [row["rank"] for row in counter] == [15, 14, 5, 1, 13, 12, 11, 10, 9, 8, 7, 6, 4, 3, 2]
+
+    # Verify Guandan descending strength order across representative levels (idle, 2, 6, A, K).
+    for lvl, expected in (
+        (0, [15, 14, 1, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2]),
+        (2, [15, 14, 2, 1, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3]),
+        (6, [15, 14, 6, 1, 13, 12, 11, 10, 9, 8, 7, 5, 4, 3, 2]),
+        (1, [15, 14, 1, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2]),
+        (13, [15, 14, 13, 1, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2]),
+    ):
+        ordered_rows, _ = build_card_counter({
+            "level": lvl,
+            "card_counter": [
+                {"rank": r, "total": 2 if r >= 14 else 8, "played": 0, "in_hand": 0, "remaining": 2 if r >= 14 else 8, "is_level": (r == lvl and 1 <= lvl <= 13)}
+                for r in range(1, 16)
+            ],
+        })
+        assert [row["rank"] for row in ordered_rows] == expected
 
     table = {
         "free_lead": False,

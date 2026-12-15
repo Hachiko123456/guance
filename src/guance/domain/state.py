@@ -68,6 +68,23 @@ def source_evidence(meta: SourceMeta, source: str, derivation: str = "") -> Evid
 
 
 @dataclass(frozen=True, slots=True)
+class OfflineEvalPeerObservation:
+    """Isolated peer seat observation stored ONLY in explicit offline evaluation mode.
+
+    Never included in ``StateSnapshot``, ``GameObservation``, ``table_snapshot``,
+    ``public_state_v2``, SQLite win-stats, public replays, or diagnostic exports.
+    """
+
+    match_id: str
+    sender_id: str
+    seat: int
+    phase: str
+    rev: int
+    cards: tuple[int, ...]
+    received_at: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
 class StateSnapshot:
     game_id: str
     level: int
@@ -143,6 +160,10 @@ class GameState:
         self._exchange_active_seat: int | None = None
         # Publicly resolved location only. This never tracks hidden hands.
         self._exchange_card_locations: dict[int, int] = {}
+        # Offline evaluation ONLY: isolated peer seat observations.
+        # Never populated in live/online mode and never serialized by
+        # snapshot(), table_snapshot(), observation(), or public_state_v2().
+        self._offline_eval_peer_observations: dict[str, OfflineEvalPeerObservation] = {}
 
     def clone(self) -> GameState:
         """Bounded cheap transaction: immutable actions are shared, not deep-copied."""
@@ -165,6 +186,7 @@ class GameState:
         other._settlement_metrics = (
             dict(self._settlement_metrics) if self._settlement_metrics is not None else None
         )
+        other._offline_eval_peer_observations = self._offline_eval_peer_observations.copy()
         return other
 
     def set_room_terms(
@@ -1037,3 +1059,76 @@ class GameState:
     @property
     def finished(self) -> tuple[int, ...]:
         return tuple(self._finished)
+
+    def apply_offline_eval_peer_observation(
+        self,
+        *,
+        match_id: str,
+        sender_id: str,
+        seat: int,
+        phase: str,
+        rev: int,
+        cards: tuple[int, ...] | list[int],
+        received_at: float = 0.0,
+    ) -> bool:
+        """Store or clear an isolated peer seat observation (offline eval mode ONLY).
+
+        Never mutates ``state_version``, ``public_state_revision``, own hand,
+        remaining counts, history, or any live/public view.
+        """
+        clean_match = str(match_id or "").strip()
+        clean_sender = str(sender_id or "").strip()
+        clean_phase = str(phase or "").strip().lower()
+        require(bool(clean_match) and clean_match == self.game_id, "offline eval match_id mismatch")
+        require(bool(clean_sender), "offline eval sender_id required")
+        require(type(seat) is int and seat in (-1, 0, 1, 2, 3), "invalid offline eval seat")
+        require(clean_phase in {"deal", "playing", "ended"}, "invalid offline eval phase")
+        require(type(rev) is int and rev >= 1, "invalid offline eval rev")
+        cards_tuple = tuple(sorted(cards))
+        require(len(cards_tuple) <= 28, "offline eval card count out of bounds")
+        checked_cards(cards_tuple)
+
+        existing = self._offline_eval_peer_observations.get(clean_sender)
+        if existing is not None and rev <= existing.rev:
+            return False
+        if clean_phase == "ended":
+            self._offline_eval_peer_observations.pop(clean_sender, None)
+            return True
+        self._offline_eval_peer_observations[clean_sender] = OfflineEvalPeerObservation(
+            match_id=clean_match,
+            sender_id=clean_sender,
+            seat=seat,
+            phase=clean_phase,
+            rev=rev,
+            cards=cards_tuple,
+            received_at=float(received_at),
+        )
+        return True
+
+    def clear_offline_eval_peer_observations(self) -> None:
+        """Clear all isolated offline-eval peer seat observations for this game."""
+        self._offline_eval_peer_observations.clear()
+
+    @property
+    def offline_eval_peer_observations(self) -> dict[str, OfflineEvalPeerObservation]:
+        """Return a shallow copy of isolated offline-eval peer observations keyed by sender_id."""
+        return dict(self._offline_eval_peer_observations)
+
+    @property
+    def offline_eval_peer_hands_by_seat(self) -> dict[int, tuple[int, ...]]:
+        """Return confirmed peer hands keyed by seat (offline eval mode ONLY)."""
+        return {
+            obs.seat: obs.cards
+            for obs in self._offline_eval_peer_observations.values()
+            if obs.seat in range(4)
+        }
+
+    @property
+    def latest_offline_eval_peer_observation(self) -> OfflineEvalPeerObservation | None:
+        """Return the most recently updated offline-eval peer observation, if any."""
+        if not self._offline_eval_peer_observations:
+            return None
+        return max(
+            self._offline_eval_peer_observations.values(),
+            key=lambda obs: (obs.rev, obs.received_at, obs.sender_id),
+        )

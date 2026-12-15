@@ -1243,3 +1243,90 @@ def test_defer_plan_for_refocus_rolls_back_and_enforces_fresh_frame_floor() -> N
     engine.complete_plan(retry, ok=True)
     assert engine.snapshot()["phase"] == "awaiting_ack"
 
+
+def test_duo_team_settlement_uniformly_clicks_play_again_on_initial_and_retry_while_solo_clicks_switch() -> None:
+    """Route 1: duo team settlement clicks '再来一局' (button) for both captain & teammate; solo still clicks '换桌'."""
+    from guance.application.autoplay import (
+        REMATCH_STALE_RETRY_SECONDS,
+        TEAM_REMATCH_NEW_GAME_TIMEOUT_SECONDS,
+    )
+    from guance.ports.vision import Scene
+
+    clock = FakeClock()
+    engine = AutoPlayEngine(clock=clock)
+    engine.set_running(True)
+    engine.set_continue_mode("continuous", 0)
+    engine.set_game_state("s-team", "g-team-1", "active", history_len=4)
+    engine.set_enabled(True)
+
+    again_box = (488, 416, 605, 449)
+    switch_box = (231, 418, 349, 451)
+    team_scene = Scene(
+        "settlement",
+        button=again_box,
+        switch_button=switch_box,
+        reason="verified_team_settlement",
+    )
+
+    # 1. Duo settlement initial click must land on '再来一局' (again_box), NOT '换对手' (switch_box).
+    engine.set_game_state("s-team", "g-team-1", "settled", history_len=80)
+    assert engine.observe(AutoPlayObservation(WIN, 1, clock(), HandReading(), None, ActionButtons(), team_scene)) is None
+    clock.advance(SETTLEMENT_SETTLE_SECONDS)
+    plan1 = engine.observe(AutoPlayObservation(WIN, 2, clock(), HandReading(), None, ActionButtons(), team_scene))
+    assert plan1 is not None and plan1.kind == "rematch"
+    assert plan1.is_team_rematch is True
+    assert plan1.label == "再来一局"
+    px1, py1 = plan1.points[0]
+    assert WIN[0] + again_box[0] <= px1 <= WIN[0] + again_box[2]
+    assert WIN[1] + again_box[1] <= py1 <= WIN[1] + again_box[3]
+    engine.complete_plan(plan1, ok=True)
+    assert engine.snapshot()["phase"] == "awaiting_new_game"
+    assert "再来一局" in str(engine.snapshot()["message"])
+    assert "换对手" not in str(engine.snapshot()["message"])
+
+    # 2. Bounded stale-settlement retry after >=5s also clicks '再来一局' (at most once).
+    clock.advance(REMATCH_STALE_RETRY_SECONDS + 0.1)
+    assert engine.observe(AutoPlayObservation(WIN, 3, clock(), HandReading(), None, ActionButtons(), team_scene)) is None
+    clock.advance(SETTLEMENT_SETTLE_SECONDS)
+    plan2 = engine.observe(AutoPlayObservation(WIN, 4, clock(), HandReading(), None, ActionButtons(), team_scene))
+    assert plan2 is not None and plan2.kind == "rematch"
+    assert plan2.request_key[-1] == "rematch_retry"
+    assert plan2.is_team_rematch is True
+    assert plan2.label == "再来一局"
+    px2, py2 = plan2.points[0]
+    assert WIN[0] + again_box[0] <= px2 <= WIN[0] + again_box[2]
+    assert WIN[1] + again_box[1] <= py2 <= WIN[1] + again_box[3]
+    engine.complete_plan(plan2, ok=True)
+
+    # No third click even if still stuck on the same settlement sheet.
+    clock.advance(REMATCH_STALE_RETRY_SECONDS + 2.0)
+    assert engine.observe(AutoPlayObservation(WIN, 5, clock(), HandReading(), None, ActionButtons(), team_scene)) is None
+    clock.advance(SETTLEMENT_SETTLE_SECONDS)
+    assert engine.observe(AutoPlayObservation(WIN, 6, clock(), HandReading(), None, ActionButtons(), team_scene)) is None
+
+    # 3. Verify 65s teammate-ready timeout message references '再来一局', not '换对手'.
+    clock.advance(TEAM_REMATCH_NEW_GAME_TIMEOUT_SECONDS)
+    engine.tick()
+    assert engine.snapshot()["phase"] == "paused"
+    assert engine.snapshot()["last_pause_reason"] == "rematch_timeout"
+    assert "再来一局" in str(engine.snapshot()["message"])
+    assert "换对手" not in str(engine.snapshot()["message"])
+
+    # 4. Solo classic settlement (verified_again) MUST still click '换桌' (switch_button).
+    engine2 = AutoPlayEngine(clock=clock)
+    engine2.set_running(True)
+    engine2.set_continue_mode("continuous", 0)
+    engine2.set_game_state("s-solo", "g-solo-1", "active", history_len=4)
+    engine2.set_enabled(True)
+    engine2.set_game_state("s-solo", "g-solo-1", "settled", history_len=80)
+    solo_scene = Scene("settlement", button=again_box, switch_button=switch_box, reason="verified_again")
+    assert engine2.observe(AutoPlayObservation(WIN, 1, clock(), HandReading(), None, ActionButtons(), solo_scene)) is None
+    clock.advance(SETTLEMENT_SETTLE_SECONDS)
+    solo_plan = engine2.observe(AutoPlayObservation(WIN, 2, clock(), HandReading(), None, ActionButtons(), solo_scene))
+    assert solo_plan is not None and solo_plan.kind == "rematch"
+    assert solo_plan.is_team_rematch is False
+    assert solo_plan.label == "换桌"
+    sx, sy = solo_plan.points[0]
+    assert WIN[0] + switch_box[0] <= sx <= WIN[0] + switch_box[2]
+    assert WIN[1] + switch_box[1] <= sy <= WIN[1] + switch_box[3]
+

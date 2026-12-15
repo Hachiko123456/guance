@@ -10,7 +10,7 @@ Rectangle {
     property bool split: false
     property string roundSummary: ""
     property bool activeTurn: false
-    readonly property var combatRanks: [15, 14, 2, 1, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3]
+    readonly property var guandanBaseRanks: [1, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2]
     readonly property var fallbackLabels: ({
         1: "A", 2: "2", 3: "3", 4: "4", 5: "5", 6: "6", 7: "7",
         8: "8", 9: "9", 10: "10", 11: "J", 12: "Q", 13: "K", 14: "小王", 15: "大王"
@@ -20,13 +20,26 @@ Rectangle {
             return []
         const byRank = {}
         const src = entries || []
+        let levelRank = 0
         for (let i = 0; i < src.length; ++i) {
             const item = src[i]
-            if (item && item.rank !== undefined)
-                byRank[Number(item.rank)] = item
+            if (item && item.rank !== undefined) {
+                const r = Number(item.rank)
+                byRank[r] = item
+                if (levelRank === 0 && !!item.isLevel && r >= 1 && r <= 13)
+                    levelRank = r
+            }
+        }
+        const orderedRanks = [15, 14]
+        if (levelRank >= 1 && levelRank <= 13)
+            orderedRanks.push(levelRank)
+        for (let i = 0; i < guandanBaseRanks.length; ++i) {
+            const r = guandanBaseRanks[i]
+            if (r !== levelRank)
+                orderedRanks.push(r)
         }
         const hasLive = src.length > 0
-        return combatRanks.map(function(r) {
+        return orderedRanks.map(function(r) {
             if (hasLive && byRank[r])
                 return byRank[r]
             return {

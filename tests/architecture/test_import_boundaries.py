@@ -73,6 +73,7 @@ def test_application_controller_does_not_import_infrastructure_adapters():
         "debug_capture.py",
         "diagnostics_service.py",
         "model_catalog_coordinator.py",
+        "offline_eval_sync.py",
         "peer_sync_service.py",
         "stats_telemetry_coordinator.py",
     ):

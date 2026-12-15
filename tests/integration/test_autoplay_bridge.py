@@ -2633,8 +2633,8 @@ def test_autoplay_transient_blur_grace_recovers_within_450ms_and_pauses_after_ti
         with closing(session):
             pass
 
-def test_autoplay_team_settlement_clicks_switch_opponent_and_uses_65s_timeout() -> None:
-    """Duo team settlement clicks '换对手' (switch_button) and allows 65s teammate-ready timeout."""
+def test_autoplay_team_settlement_clicks_play_again_and_uses_65s_timeout() -> None:
+    """Duo team settlement uniformly clicks '再来一局' (button) and allows 65s teammate-ready timeout."""
     from guance.application.autoplay import (
         REMATCH_NEW_GAME_TIMEOUT_SECONDS,
         TEAM_REMATCH_NEW_GAME_TIMEOUT_SECONDS,
@@ -2689,7 +2689,7 @@ def test_autoplay_team_settlement_clicks_switch_opponent_and_uses_65s_timeout() 
         session.set_continue_mode("continuous", 0)
         session.set_enabled(True)
 
-        # Game settles -> continuous mode watches for team settlement '换对手'
+        # Game settles -> continuous mode clicks verified '再来一局' (button) for both captain and teammate
         vm.apply_table_state({
             "session_id": "s-team", "game_id": "g-team-1", "state_version": 2,
             "phase": "settled", "level": 2, "my_seat": 0,
@@ -2703,11 +2703,12 @@ def test_autoplay_team_settlement_clicks_switch_opponent_and_uses_65s_timeout() 
         source.captured.emit((555, 1, 2, clock_now[0], rgb))
         assert _wait_until(lambda: session.snapshot["rematches"] == 1)
         assert len(clicks) == 1
-        # Clicked center of switch_button (231..349, 418..451) + window origin (100, 50)
+        # Clicked center of button ('再来一局': 488..605, 416..449) + window origin (100, 50)
         cx, cy = clicks[0][0]
-        assert 100 + 231 <= cx <= 100 + 349
-        assert 50 + 418 <= cy <= 50 + 451
-        assert "换对手" in str(session.snapshot["message"])
+        assert 100 + 488 <= cx <= 100 + 605
+        assert 50 + 416 <= cy <= 50 + 449
+        assert "再来一局" in str(session.snapshot["message"])
+        assert "换对手" not in str(session.snapshot["message"])
 
         # Switch to '已准备，等待队友准备' waiting screen: still alive past solo 30s timeout!
         team_scene[0] = Scene("playing", room_name="经典初级场", base_score=1000, reason="team_waiting_ready")
@@ -2721,7 +2722,8 @@ def test_autoplay_team_settlement_clicks_switch_opponent_and_uses_65s_timeout() 
         clock_now[0] += (TEAM_REMATCH_NEW_GAME_TIMEOUT_SECONDS - REMATCH_NEW_GAME_TIMEOUT_SECONDS) + 1.0
         assert _wait_until(lambda: session.snapshot["phase"] == "paused")
         assert session.snapshot["last_pause_reason"] == "rematch_timeout"
-        assert "换对手" in str(session.snapshot["message"])
+        assert "再来一局" in str(session.snapshot["message"])
+        assert "换对手" not in str(session.snapshot["message"])
     finally:
         with closing(session):
             pass

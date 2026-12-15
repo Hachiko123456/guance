@@ -20,10 +20,16 @@ from guance.infrastructure.sync.preset_store import (
     write_portable_preset,
 )
 from guance.ports.peer_sync import (
+    EVAL_OBS_MSG_TYPE,
+    FORBIDDEN_PAYLOAD_KEYS,
+    OFFLINE_EVAL_MESSAGE_TYPES,
     PeerCryptoError,
     PeerPayloadRejectedError,
     PeerSyncConfig,
     PeerSyncError,
+    SECRET_FORBIDDEN_PAYLOAD_KEYS,
+    TRANSPORT_MESSAGE_TYPES,
+    is_offline_eval_host,
     validate_peer_payload,
 )
 
@@ -130,16 +136,16 @@ def test_payload_validator_blocks_forbidden_keys_and_disallowed_types() -> None:
 
     # Forbidden privacy/card/credential keys blocked even when deeply nested.
     for bad_key in (
-        "hand",
-        "cards",
-        "opening_hand",
-        "private_hand",
-        "candidates",
-        "cookie",
-        "authorization",
-        "password",
-        "e2ee_secret",
-        "private_key",
+            "hand",
+            "cards",
+            "opening_hand",
+            "private_hand",
+            "candidates",
+            "cookie",
+            "authorization",
+            "password",
+            "e2ee_secret",
+            "private_key",
     ):
         with pytest.raises(PeerPayloadRejectedError, match="forbidden payload key"):
             validate_peer_payload("ping", {"nested": [{"ok": 1, bad_key: [1, 2, 3]}]})
@@ -230,3 +236,104 @@ def test_preset_store_portable_dpapi_redaction_and_search_order(tmp_path: Path) 
     # 5. Data transfer credential firewall blocks preset filenames.
     assert "emqx_preset.json" in data_transfer._FORBIDDEN_PATH_TOKENS
     assert "peer_sync.json" in data_transfer._FORBIDDEN_PATH_TOKENS
+
+
+def test_default_policy_rejects_eval_obs_and_cards_while_offline_eval_policy_blocks_secrets() -> None:
+    # Default constants remain strictly unchanged.
+    assert EVAL_OBS_MSG_TYPE not in TRANSPORT_MESSAGE_TYPES
+    assert EVAL_OBS_MSG_TYPE in OFFLINE_EVAL_MESSAGE_TYPES
+    assert "cards" in FORBIDDEN_PAYLOAD_KEYS
+    assert "hand" in FORBIDDEN_PAYLOAD_KEYS
+    assert "cards" not in SECRET_FORBIDDEN_PAYLOAD_KEYS
+    assert SECRET_FORBIDDEN_PAYLOAD_KEYS <= FORBIDDEN_PAYLOAD_KEYS
+
+    sample_obs = {
+        "match_id": "game-0001",
+        "seat": 0,
+        "phase": "deal",
+        "rev": 1,
+        "cards": [0x11, 0x12, 0x13],
+    }
+
+    # 1. Default mode strictly rejects eval_obs AND hand/cards keys.
+    with pytest.raises(PeerPayloadRejectedError, match="disallowed peer message type"):
+        validate_peer_payload("eval_obs", sample_obs)
+    with pytest.raises(PeerPayloadRejectedError, match="forbidden payload key"):
+        validate_peer_payload("ping", {"cards": [0x11]})
+
+    room_id = derive_room_id(_SECRET_A, "eval-policy")
+    topic = f"guance/v1/{room_id}/cmd/{_DEV_B}"
+    default_tx = E2EECodec(_SECRET_A, room_id, boot_id="def-tx")
+    default_rx = E2EECodec(_SECRET_A, room_id, boot_id="def-rx")
+    with pytest.raises(PeerPayloadRejectedError, match="disallowed peer message type"):
+        default_tx.encrypt(topic, _DEV_A, "eval_obs", sample_obs)
+
+    # 2. Offline eval policy allows E2EE eval_obs with cards, hiding plaintext on the wire.
+    eval_tx = E2EECodec(
+        _SECRET_A,
+        room_id,
+        boot_id="eval-tx",
+        allowed_types=OFFLINE_EVAL_MESSAGE_TYPES,
+        forbidden_keys=SECRET_FORBIDDEN_PAYLOAD_KEYS,
+    )
+    eval_rx = E2EECodec(
+        _SECRET_A,
+        room_id,
+        boot_id="eval-rx",
+        allowed_types=OFFLINE_EVAL_MESSAGE_TYPES,
+        forbidden_keys=SECRET_FORBIDDEN_PAYLOAD_KEYS,
+    )
+    wire, msg_id = eval_tx.encrypt(topic, _DEV_A, "eval_obs", sample_obs)
+    assert b"game-0001" not in wire and b"cards" not in wire
+    dec = eval_rx.decrypt(topic, wire)
+    assert dec["id"] == msg_id
+    assert dec["type"] == "eval_obs"
+    assert dec["body"] == sample_obs
+
+    # A default-mode receiver MUST still reject eval_obs packets encrypted by an offline-eval sender.
+    with pytest.raises(PeerCryptoError, match="disallowed outer message type"):
+        default_rx.decrypt(topic, wire)
+
+    # 3. Offline eval policy STILL strictly blocks all secret/credential keys (even nested).
+    for secret_key in (
+            "cookie",
+            "cookies",
+            "authorization",
+            "password",
+            "e2ee_secret",
+            "secret",
+            "private_key",
+            "ca_key",
+            "hand_case_key",
+    ):
+        with pytest.raises(PeerPayloadRejectedError, match="forbidden payload key"):
+            validate_peer_payload(
+                "eval_obs",
+                {**sample_obs, "meta": {secret_key: "leaked"}},
+                allowed_types=OFFLINE_EVAL_MESSAGE_TYPES,
+                forbidden_keys=SECRET_FORBIDDEN_PAYLOAD_KEYS,
+            )
+        with pytest.raises(PeerPayloadRejectedError, match="forbidden payload key"):
+            eval_tx.encrypt(topic, _DEV_A, "eval_obs", {**sample_obs, secret_key: "leaked"})
+
+        # 4. Eval host validator accepts valid hostnames/IPs (including authorized test domains)
+        # and rejects empty or malformed host strings.
+        for ok_host in (
+                "127.0.0.1",
+                "localhost",
+                "::1",
+                "192.168.1.50",
+                "10.0.0.9",
+                "250930.xyz",
+                "hlxyxws.huanle.qq.com",
+                "rlcard-guandan.local",
+        ):
+            assert is_offline_eval_host(ok_host) is True, ok_host
+        for bad_host in (
+                "",
+                "   ",
+                "250930.xyz/guance/v1",
+                "bad host",
+                "https://250930.xyz",
+        ):
+            assert is_offline_eval_host(bad_host) is False, bad_host

@@ -175,6 +175,7 @@ TARGET_HIDDEN_IMPORTS = [
     "guance.infrastructure.storage.replays",
     "guance.infrastructure.storage.win_stats_repository",
     "guance.ports.peer_sync",
+    "guance.application.offline_eval_sync",
     "guance.application.peer_sync_service",
     "guance.infrastructure.sync",
     "guance.infrastructure.sync.e2ee",
