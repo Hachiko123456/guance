@@ -233,7 +233,12 @@ class GuanceController:
         # Offline evaluation ONLY: opt-in peer observation sync coordinator & pre-deal buffer.
         self._offline_eval_sync: Any | None = None
         self._offline_eval_peer_cache: dict[str, dict[str, OfflineEvalPeerObservation]] = {}
+        self._offline_eval_peer_meta: dict[tuple[str, str], tuple[int, int | None, float]] = {}
+        self._offline_eval_remote_to_local: dict[tuple[str, str, str], str] = {}
+        self._offline_eval_local_to_remotes: dict[str, set[tuple[str, str, str]]] = {}
         self._offline_eval_closed_matches: list[str] = []
+        self._offline_eval_closed_remotes: list[tuple[str, str, str]] = []
+        self._current_game_deal_wall_ts: float = 0.0
         if self._selection_failed:
             self._requested_source = self.preferences.get('requested_model_path', '')
         else:
@@ -1413,13 +1418,21 @@ class GuanceController:
     def attach_rematch(self, observer) -> None:
         self._rematch = observer
 
+    def _clear_offline_eval_tracking_locked(self) -> None:
+        self._offline_eval_peer_cache.clear()
+        self._offline_eval_peer_meta.clear()
+        self._offline_eval_remote_to_local.clear()
+        self._offline_eval_local_to_remotes.clear()
+        self._offline_eval_closed_matches.clear()
+        self._offline_eval_closed_remotes.clear()
+        self._current_game_deal_wall_ts = 0.0
+
     def attach_offline_eval_sync(self, coordinator: Any | None) -> None:
         """Attach or detach the explicit offline-evaluation peer observation coordinator."""
         with self._lock:
             prev = self._offline_eval_sync
             self._offline_eval_sync = coordinator
-            self._offline_eval_peer_cache.clear()
-            self._offline_eval_closed_matches.clear()
+            self._clear_offline_eval_tracking_locked()
         if prev is not None and prev is not coordinator:
             set_obs = getattr(prev, "set_observation_callback", None)
             if callable(set_obs):
@@ -1455,9 +1468,127 @@ class GuanceController:
         while len(self._offline_eval_closed_matches) > 64:
             self._offline_eval_closed_matches.pop(0)
 
+    def _mark_offline_eval_remote_closed_locked(
+        self, sender_id: str, sender_boot_id: str, remote_match_id: str
+    ) -> None:
+        clean_sender = str(sender_id or "").strip()
+        clean_boot = str(sender_boot_id or "").strip()
+        clean_match = str(remote_match_id or "").strip()
+        if not clean_sender or not clean_match:
+            return
+        key = (clean_sender, clean_boot, clean_match)
+        if key in self._offline_eval_closed_remotes:
+            self._offline_eval_closed_remotes.remove(key)
+        self._offline_eval_closed_remotes.append(key)
+        while len(self._offline_eval_closed_remotes) > 128:
+            self._offline_eval_closed_remotes.pop(0)
+
+    def _is_offline_eval_remote_closed_locked(
+        self, sender_id: str, sender_boot_id: str, remote_match_id: str
+    ) -> bool:
+        clean_sender = str(sender_id or "").strip()
+        clean_boot = str(sender_boot_id or "").strip()
+        clean_match = str(remote_match_id or "").strip()
+        if clean_boot:
+            return (clean_sender, clean_boot, clean_match) in self._offline_eval_closed_remotes
+        if clean_match in self._offline_eval_closed_matches:
+            return True
+        return any(
+            s == clean_sender and m == clean_match
+            for s, _b, m in self._offline_eval_closed_remotes
+        )
+
+    def _bind_offline_eval_remote_locked(
+        self, sender_id: str, sender_boot_id: str, remote_match_id: str, local_game_id: str
+    ) -> None:
+        key = (sender_id, sender_boot_id, remote_match_id)
+        self._offline_eval_remote_to_local[key] = local_game_id
+        self._offline_eval_local_to_remotes.setdefault(local_game_id, set()).add(key)
+
+    def _close_offline_eval_local_game_locked(self, local_game_id: str) -> None:
+        clean_local = str(local_game_id or "").strip()
+        if not clean_local:
+            return
+        self._mark_offline_eval_match_closed_locked(clean_local)
+        bound_remotes = self._offline_eval_local_to_remotes.pop(clean_local, set())
+        for remote_key in bound_remotes:
+            s_id, b_id, r_match = remote_key
+            self._mark_offline_eval_remote_closed_locked(s_id, b_id, r_match)
+            if self._offline_eval_remote_to_local.get(remote_key) == clean_local:
+                self._offline_eval_remote_to_local.pop(remote_key, None)
+            per_match = self._offline_eval_peer_cache.get(r_match)
+            if per_match is not None:
+                cached_obs = per_match.get(s_id)
+                if cached_obs is not None and (not b_id or cached_obs.sender_boot_id == b_id):
+                    per_match.pop(s_id, None)
+                    self._offline_eval_peer_meta.pop((r_match, s_id), None)
+                if not per_match:
+                    self._offline_eval_peer_cache.pop(r_match, None)
+        direct_cached = self._offline_eval_peer_cache.pop(clean_local, None)
+        if direct_cached:
+            for s_id, obs in direct_cached.items():
+                self._mark_offline_eval_remote_closed_locked(s_id, obs.sender_boot_id, clean_local)
+                self._offline_eval_peer_meta.pop((clean_local, s_id), None)
+        state = self.session.state
+        if state is not None and state.game_id == clean_local:
+            for obs in state.offline_eval_peer_observations.values():
+                self._mark_offline_eval_remote_closed_locked(
+                    obs.sender_id, obs.sender_boot_id, clean_local
+                )
+
+    def _can_align_offline_eval_remote_locked(
+        self,
+        *,
+        state: GameState,
+        sender_id: str,
+        sender_boot_id: str,
+        remote_match_id: str,
+        seat: int,
+        phase: str,
+        cards: tuple[int, ...],
+        level: int,
+        first_seat: int | None,
+        deal_ts: float,
+    ) -> bool:
+        """6-gate fail-closed cross-PC match_id alignment when local game counters are offset."""
+        # Gate 1: active/waiting local game with no existing bound observation from this sender.
+        if state.phase not in {"waiting_start", "active"}:
+            return False
+        if sender_id in state.offline_eval_peer_observations:
+            return False
+        # Gate 2: remote match must not have been closed previously.
+        if self._is_offline_eval_remote_closed_locked(sender_id, sender_boot_id, remote_match_id):
+            return False
+        # Gate 6: remote match must not already be bound to another local game.
+        alias_key = (sender_id, sender_boot_id, remote_match_id)
+        existing_local = self._offline_eval_remote_to_local.get(alias_key)
+        if existing_local is not None and existing_local != state.game_id:
+            return False
+        # Gate 3: public table level must match strictly.
+        if level <= 0 or level != state.level:
+            return False
+        # Gate 4: physical 108-card disjointness, distinct confirmed seats, consistent first_seat.
+        if seat in range(4) and state.my_seat in range(4) and seat == state.my_seat:
+            return False
+        if first_seat is not None and state.first_seat is not None and first_seat != state.first_seat:
+            return False
+        if cards:
+            card_set = set(cards)
+            if not card_set.isdisjoint(state.hand):
+                return False
+            if not card_set.isdisjoint(state._played_public):
+                return False
+        else:
+            if phase != "playing" or first_seat is None or state.first_seat != first_seat:
+                return False
+        # Gate 5: deal wall-clock timestamp must fall within ±60s of this local game's deal.
+        local_deal_ts = self._current_game_deal_wall_ts
+        if deal_ts <= 0.0 or local_deal_ts <= 0.0 or abs(deal_ts - local_deal_ts) > 60.0:
+            return False
+        return True
+
     def _reset_offline_eval_sync_locked(self) -> None:
-        self._offline_eval_peer_cache.clear()
-        self._offline_eval_closed_matches.clear()
+        self._clear_offline_eval_tracking_locked()
         state = self.session.state
         if state is not None:
             state.clear_offline_eval_peer_observations()
@@ -1467,12 +1598,33 @@ class GuanceController:
             if callable(reset_fn):
                 reset_fn()
 
+    def _invalidate_offline_eval_current_game_locked(self) -> None:
+        """Invalidate and notify peer when the current local game pauses on an engine error."""
+        coord = self._offline_eval_sync
+        if coord is None or getattr(self.viewmodel, "demoMode", False):
+            return
+        state = self.session.state
+        gid = self._current_game_id or (state.game_id if state is not None else "")
+        if not gid:
+            return
+        self._close_offline_eval_local_game_locked(gid)
+        if state is not None:
+            state.clear_offline_eval_peer_observations()
+        seat_end = int(state.my_seat) if state is not None else -1
+        level_end = int(state.level) if state is not None else 0
+        sv_end = int(state.state_version) if state is not None else 0
+        coord.end_match(
+            gid,
+            seat=seat_end,
+            level=level_end,
+            state_version=sv_end,
+        )
+
     def _close_offline_eval_sync(self) -> None:
         with self._lock:
             coord = self._offline_eval_sync
             self._offline_eval_sync = None
-            self._offline_eval_peer_cache.clear()
-            self._offline_eval_closed_matches.clear()
+            self._clear_offline_eval_tracking_locked()
         if coord is not None:
             close_fn = getattr(coord, "close", None)
             if callable(close_fn):
@@ -1481,26 +1633,76 @@ class GuanceController:
                 except Exception:
                     pass
 
-    def _hydrate_offline_eval_peer_cache_locked(self, match_id: str) -> None:
+    def _hydrate_offline_eval_peer_cache_locked(self, match_id: str) -> list[tuple[str, str, str, int]]:
         state = self.session.state
         if state is None or state.game_id != match_id:
-            return
+            return []
+        aligned_events: list[tuple[str, str, str, int]] = []
+        # Pass 1: exact match_id fast path.
         cached = self._offline_eval_peer_cache.get(match_id)
-        if not cached:
-            return
-        for obs in cached.values():
-            try:
-                state.apply_offline_eval_peer_observation(
-                    match_id=obs.match_id,
-                    sender_id=obs.sender_id,
+        if cached:
+            for obs in cached.values():
+                if self._is_offline_eval_remote_closed_locked(
+                    obs.sender_id, obs.sender_boot_id, match_id
+                ):
+                    continue
+                try:
+                    applied = state.apply_offline_eval_peer_observation(
+                        match_id=match_id,
+                        sender_id=obs.sender_id,
+                        seat=obs.seat,
+                        phase=obs.phase,
+                        rev=obs.rev,
+                        cards=obs.cards,
+                        received_at=obs.received_at,
+                        sender_boot_id=obs.sender_boot_id,
+                    )
+                    if applied:
+                        self._bind_offline_eval_remote_locked(
+                            obs.sender_id, obs.sender_boot_id, match_id, match_id
+                        )
+                except StateError:
+                    continue
+        # Pass 2: cross-PC match_id offset auto-alignment for any unbound sender.
+        for remote_match_id, per_match in reversed(list(self._offline_eval_peer_cache.items())):
+            if remote_match_id == match_id:
+                continue
+            for sender_id, obs in per_match.items():
+                level, first_seat, deal_ts = self._offline_eval_peer_meta.get(
+                    (remote_match_id, sender_id), (0, None, 0.0)
+                )
+                if not self._can_align_offline_eval_remote_locked(
+                    state=state,
+                    sender_id=sender_id,
+                    sender_boot_id=obs.sender_boot_id,
+                    remote_match_id=remote_match_id,
                     seat=obs.seat,
                     phase=obs.phase,
-                    rev=obs.rev,
                     cards=obs.cards,
-                    received_at=obs.received_at,
-                )
-            except StateError:
-                continue
+                    level=level,
+                    first_seat=first_seat,
+                    deal_ts=deal_ts,
+                ):
+                    continue
+                try:
+                    applied = state.apply_offline_eval_peer_observation(
+                        match_id=match_id,
+                        sender_id=obs.sender_id,
+                        seat=obs.seat,
+                        phase=obs.phase,
+                        rev=obs.rev,
+                        cards=obs.cards,
+                        received_at=obs.received_at,
+                        sender_boot_id=obs.sender_boot_id,
+                    )
+                except StateError:
+                    continue
+                if applied:
+                    self._bind_offline_eval_remote_locked(
+                        obs.sender_id, obs.sender_boot_id, remote_match_id, match_id
+                    )
+                    aligned_events.append((sender_id[:8], remote_match_id, match_id, level))
+        return aligned_events
 
     def _on_offline_eval_delivery(self, snap: Any, ok: bool, reason: str) -> None:
         # Card-free metadata only so diagnostics exports remain strictly free of hands.
@@ -1520,40 +1722,58 @@ class GuanceController:
         """Apply parsed inbound peer seat observation to isolated offline-eval state."""
         match_id = str(getattr(obs, "match_id", "") or "").strip()
         sender_id = str(getattr(obs, "sender_id", "") or "").strip()
+        sender_boot_id = str(getattr(obs, "sender_boot_id", "") or "").strip()
         phase = str(getattr(obs, "phase", "") or "").strip().lower()
         seat = int(getattr(obs, "seat", -1))
         rev = int(getattr(obs, "rev", 0))
         cards = tuple(getattr(obs, "cards", ()) or ())
         received_at = float(getattr(obs, "received_at", 0.0) or 0.0)
+        level = int(getattr(obs, "level", 0) or 0)
+        raw_first = getattr(obs, "first_seat", None)
+        first_seat = int(raw_first) if type(raw_first) is int and 0 <= raw_first <= 3 else None
+        deal_ts = float(getattr(obs, "deal_ts", 0.0) or 0.0)
         if not match_id or not sender_id or rev < 1:
             return
 
         applied_to_state = False
         buffered = False
         ignored_closed = False
+        aligned_local_id = ""
+        alias_conflict_revoked = False
         with self._lock:
             if self._controller_closed or self._offline_eval_sync is None:
                 return
-            if match_id in self._offline_eval_closed_matches:
+            if self._is_offline_eval_remote_closed_locked(sender_id, sender_boot_id, match_id):
                 ignored_closed = True
             else:
                 state = self.session.state
+                alias_key = (sender_id, sender_boot_id, match_id)
+                target_local_id = self._offline_eval_remote_to_local.get(alias_key)
                 if phase == "ended":
+                    self._mark_offline_eval_remote_closed_locked(sender_id, sender_boot_id, match_id)
+                    if target_local_id is not None:
+                        self._offline_eval_remote_to_local.pop(alias_key, None)
+                        rem_set = self._offline_eval_local_to_remotes.get(target_local_id)
+                        if rem_set is not None:
+                            rem_set.discard(alias_key)
                     per_match = self._offline_eval_peer_cache.get(match_id)
                     if per_match is not None:
                         per_match.pop(sender_id, None)
+                        self._offline_eval_peer_meta.pop((match_id, sender_id), None)
                         if not per_match:
                             self._offline_eval_peer_cache.pop(match_id, None)
-                    if state is not None and state.game_id == match_id:
+                    effective_local_id = target_local_id or match_id
+                    if state is not None and state.game_id == effective_local_id:
                         try:
                             applied_to_state = state.apply_offline_eval_peer_observation(
-                                match_id=match_id,
+                                match_id=effective_local_id,
                                 sender_id=sender_id,
                                 seat=seat,
                                 phase="ended",
                                 rev=rev,
                                 cards=(),
                                 received_at=received_at,
+                                sender_boot_id=sender_boot_id,
                             )
                         except StateError:
                             applied_to_state = False
@@ -1566,38 +1786,99 @@ class GuanceController:
                         rev=rev,
                         cards=cards,
                         received_at=received_at,
+                        sender_boot_id=sender_boot_id,
                     )
                     per_match = self._offline_eval_peer_cache.setdefault(match_id, {})
                     existing = per_match.get(sender_id)
-                    if existing is None or rev > existing.rev:
+                    same_boot = (
+                        existing is not None
+                        and (
+                            not sender_boot_id
+                            or not existing.sender_boot_id
+                            or sender_boot_id == existing.sender_boot_id
+                        )
+                    )
+                    if existing is None or not same_boot or rev > existing.rev:
                         per_match[sender_id] = peer_obs
+                        self._offline_eval_peer_meta[(match_id, sender_id)] = (
+                            level,
+                            first_seat,
+                            deal_ts,
+                        )
                     while len(self._offline_eval_peer_cache) > 8:
                         oldest_key = next(iter(self._offline_eval_peer_cache))
                         if oldest_key == match_id:
                             break
-                        self._offline_eval_peer_cache.pop(oldest_key, None)
+                        dropped = self._offline_eval_peer_cache.pop(oldest_key, None) or {}
+                        for dropped_sender in dropped:
+                            self._offline_eval_peer_meta.pop((oldest_key, dropped_sender), None)
+
+                    effective_local_id = ""
                     if (
                         state is not None
-                        and state.game_id == match_id
                         and state.phase not in {"ended", "settled"}
                     ):
+                        if state.game_id == match_id:
+                            effective_local_id = state.game_id
+                            self._bind_offline_eval_remote_locked(
+                                sender_id, sender_boot_id, match_id, state.game_id
+                            )
+                        elif target_local_id == state.game_id:
+                            if seat in range(4) and state.my_seat in range(4) and seat == state.my_seat:
+                                # Dynamic fail-closed: confirmed same seat invalidates cross-match alias.
+                                self._offline_eval_remote_to_local.pop(alias_key, None)
+                                rem_set = self._offline_eval_local_to_remotes.get(state.game_id)
+                                if rem_set is not None:
+                                    rem_set.discard(alias_key)
+                                state.clear_offline_eval_peer_observations()
+                                alias_conflict_revoked = True
+                            else:
+                                effective_local_id = state.game_id
+                        elif target_local_id is None and self._can_align_offline_eval_remote_locked(
+                            state=state,
+                            sender_id=sender_id,
+                            sender_boot_id=sender_boot_id,
+                            remote_match_id=match_id,
+                            seat=seat,
+                            phase=phase,
+                            cards=cards,
+                            level=level,
+                            first_seat=first_seat,
+                            deal_ts=deal_ts,
+                        ):
+                            effective_local_id = state.game_id
+                            self._bind_offline_eval_remote_locked(
+                                sender_id, sender_boot_id, match_id, state.game_id
+                            )
+                            aligned_local_id = state.game_id
+
+                    if effective_local_id and state is not None:
                         try:
                             applied_to_state = state.apply_offline_eval_peer_observation(
-                                match_id=match_id,
+                                match_id=effective_local_id,
                                 sender_id=sender_id,
                                 seat=seat,
                                 phase=phase,
                                 rev=rev,
                                 cards=cards,
                                 received_at=received_at,
+                                sender_boot_id=sender_boot_id,
                             )
                         except StateError:
                             applied_to_state = False
-                    else:
+                    elif not alias_conflict_revoked:
                         buffered = True
 
         # Card-free structured metadata in DiagnosticLog; detailed cards stay in
         # the isolated guance.offline_eval_sync Python debug logger.
+        if aligned_local_id:
+            self.log.write(
+                "offline_eval_match_aligned",
+                sender_id=sender_id[:8],
+                remote_match_id=match_id,
+                local_game_id=aligned_local_id,
+                game_level=level,
+            )
         self.log.write(
             "offline_eval_obs_rx",
             match_id=match_id,
@@ -1626,20 +1907,35 @@ class GuanceController:
         if update.message == "information":
             return
 
+        aligned_events: list[tuple[str, str, str, int]] = []
         with self._lock:
             if prev_game_id and prev_game_id != game_id:
-                self._mark_offline_eval_match_closed_locked(prev_game_id)
-                self._offline_eval_peer_cache.pop(prev_game_id, None)
-                # Drop any stale buffered observations from older matches, keeping
-                # any already-arrived observation for this new game_id.
-                for stale_id in [k for k in self._offline_eval_peer_cache if k != game_id]:
-                    self._offline_eval_peer_cache.pop(stale_id, None)
+                self._close_offline_eval_local_game_locked(prev_game_id)
+                now_wall = time.time()
+                for stale_id in list(self._offline_eval_peer_cache):
+                    if stale_id == game_id:
+                        continue
+                    per_match = self._offline_eval_peer_cache.get(stale_id) or {}
+                    keep_any = False
+                    for s_id, cached_obs in list(per_match.items()):
+                        _lvl, _fs, d_ts = self._offline_eval_peer_meta.get(
+                            (stale_id, s_id), (0, None, 0.0)
+                        )
+                        is_fresh = d_ts > 0.0 and abs(now_wall - d_ts) <= 60.0
+                        if is_fresh and not self._is_offline_eval_remote_closed_locked(
+                            s_id, cached_obs.sender_boot_id, stale_id
+                        ):
+                            keep_any = True
+                        else:
+                            per_match.pop(s_id, None)
+                            self._offline_eval_peer_meta.pop((stale_id, s_id), None)
+                    if not keep_any:
+                        self._offline_eval_peer_cache.pop(stale_id, None)
                 if game_id in self._offline_eval_closed_matches:
                     self._offline_eval_closed_matches.remove(game_id)
 
             if state_phase in {"ended", "settled"}:
-                self._mark_offline_eval_match_closed_locked(game_id)
-                self._offline_eval_peer_cache.pop(game_id, None)
+                self._close_offline_eval_local_game_locked(game_id)
                 state = self.session.state
                 if state is not None and state.game_id == game_id:
                     state.clear_offline_eval_peer_observations()
@@ -1660,14 +1956,33 @@ class GuanceController:
             if state_phase not in {"waiting_start", "active"}:
                 return
 
+            if prev_game_id != game_id or self._current_game_deal_wall_ts <= 0.0:
+                self._current_game_deal_wall_ts = time.time()
+
             if prev_game_id != game_id:
-                self._hydrate_offline_eval_peer_cache_locked(game_id)
+                aligned_events = self._hydrate_offline_eval_peer_cache_locked(game_id)
+
+            state = self.session.state
+            # Dynamic fail-closed: if local seat just confirmed and conflicts with an aliased remote seat, revoke it.
+            if state is not None and state.game_id == game_id and state.my_seat in range(4):
+                bound_remotes = self._offline_eval_local_to_remotes.get(game_id, set())
+                for s_id, peer_obs in list(state.offline_eval_peer_observations.items()):
+                    if peer_obs.seat == state.my_seat:
+                        is_aliased = any(
+                            rs == s_id and rm != game_id
+                            for rs, _rb, rm in bound_remotes
+                        )
+                        if is_aliased:
+                            for rk in [k for k in bound_remotes if k[0] == s_id and k[2] != game_id]:
+                                self._offline_eval_remote_to_local.pop(rk, None)
+                                bound_remotes.discard(rk)
+                            state.clear_offline_eval_peer_observations()
+                            break
 
             cards: list[int] | None = None
             if isinstance(table, dict) and isinstance(table.get("hand"), (list, tuple)):
                 cards = list(table["hand"])
             else:
-                state = self.session.state
                 if state is not None and state.game_id == game_id:
                     cards = sorted(state.hand)
             if cards is None:
@@ -1679,6 +1994,12 @@ class GuanceController:
             level = int(update.data.get("level", 0) or 0)
             state_version = int(update.data.get("state_version", 0) or 0)
             remaining = update.data.get("remaining")
+            raw_first = update.data.get("first_seat")
+            first_seat = (
+                int(raw_first)
+                if type(raw_first) is int and 0 <= raw_first <= 3
+                else (state.first_seat if state is not None else None)
+            )
             eval_phase = "deal" if state_phase == "waiting_start" else "playing"
             coord.publish_snapshot(
                 match_id=game_id,
@@ -1688,6 +2009,17 @@ class GuanceController:
                 level=level,
                 state_version=state_version,
                 remaining=remaining if isinstance(remaining, (list, tuple)) else None,
+                first_seat=first_seat,
+                deal_ts=self._current_game_deal_wall_ts,
+            )
+
+        for short_sender, remote_mid, local_gid, lvl in aligned_events:
+            self.log.write(
+                "offline_eval_match_aligned",
+                sender_id=short_sender,
+                remote_match_id=remote_mid,
+                local_game_id=local_gid,
+                game_level=lvl,
             )
 
     def _rematch_capture(self, running: bool) -> None:
@@ -2353,12 +2685,14 @@ class GuanceController:
             return
         self._training_update(update)
         if update.kind == "error":
-            with self._lock:
-                self._clear_recommendation_state_locked()
-            self._model.invalidate()
             recoverable = bool(update.data.get("recover_on_next_deal")) or (
                 update.data.get("scope") == "game"
             )
+            with self._lock:
+                self._clear_recommendation_state_locked()
+                if self.session.paused or recoverable:
+                    self._invalidate_offline_eval_current_game_locked()
+            self._model.invalidate()
             self.viewmodel.clear_advice(
                 "本局同步受限，等待下一局发牌自动恢复。"
                 if recoverable

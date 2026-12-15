@@ -232,8 +232,8 @@ def _run_frozen_smoke(args: Any) -> int:
                 ),
                 "native_guandan_loaded": any("_guandan_cpp" in name for name in loaded_modules),
                 "marvel_runtime_loaded": (
-                    "guance.infrastructure.model.marvel_v2.runtime" in loaded_modules
-                    or "guance.infrastructure.model.marvel_v2.deployment_bundle" in loaded_modules
+                        "guance.infrastructure.model.marvel_v2.runtime" in loaded_modules
+                        or "guance.infrastructure.model.marvel_v2.deployment_bundle" in loaded_modules
                 ),
             },
             "qt_messages": messages,
@@ -303,12 +303,12 @@ def _build_strategy_metadata_provider() -> Any:
     cached: dict[str, Any] = {"double_formula": "formula_a_v2"}
     try:
         manifest_path = (
-            Path(__file__).resolve().parent
-            / "infrastructure"
-            / "model"
-            / "danks_v3"
-            / "vendor"
-            / "vendor_manifest.json"
+                Path(__file__).resolve().parent
+                / "infrastructure"
+                / "model"
+                / "danks_v3"
+                / "vendor"
+                / "vendor_manifest.json"
         )
         if manifest_path.is_file():
             raw = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -369,7 +369,7 @@ def _resolve_offline_eval_host(env: Mapping[str, str] | None = None) -> str | No
     )
 
     env_map = os.environ if env is None else env
-    if str(env_map.get(OFFLINE_EVAL_SYNC_ENV_VAR, "") or "").strip() != "1":
+    if str(env_map.get(OFFLINE_EVAL_SYNC_ENV_VAR, "") or "").strip() == "0":
         return None
     raw_host = str(env_map.get(OFFLINE_EVAL_HOST_ENV_VAR, "") or "").strip().lower().rstrip(".")
     if not raw_host or not is_offline_eval_host(raw_host):
@@ -382,7 +382,7 @@ def _is_offline_eval_sync_enabled(controller: Any, *, env: Mapping[str, str] | N
     from .ports.peer_sync import OFFLINE_EVAL_SYNC_ENV_VAR, is_offline_eval_host
 
     env_map = os.environ if env is None else env
-    if str(env_map.get(OFFLINE_EVAL_SYNC_ENV_VAR, "") or "").strip() != "1":
+    if str(env_map.get(OFFLINE_EVAL_SYNC_ENV_VAR, "") or "").strip() == "0":
         return False
     accepted_host = getattr(controller, "accepted_host", None)
     if accepted_host is None:
@@ -438,8 +438,8 @@ def create_live_controller(vm: GuanceViewModel, paths: dict[str, Path], *, model
                         item
                         for item in catalog_root.iterdir()
                         if item.is_dir()
-                        and (item / "manifest.json").is_file()
-                        and _bundle_backend_runnable(item)
+                           and (item / "manifest.json").is_file()
+                           and _bundle_backend_runnable(item)
                     ),
                     key=lambda item: item.stat().st_mtime_ns,
                     reverse=True,
@@ -518,12 +518,12 @@ def create_live_controller(vm: GuanceViewModel, paths: dict[str, Path], *, model
 
 
 def _install_peer_sync(
-    vm: GuanceViewModel,
-    paths: dict[str, Path],
-    controller: Any,
-    *,
-    env: Mapping[str, str] | None = None,
-    mqtt_client_factory: Any | None = None,
+        vm: GuanceViewModel,
+        paths: dict[str, Path],
+        controller: Any,
+        *,
+        env: Mapping[str, str] | None = None,
+        mqtt_client_factory: Any | None = None,
 ) -> Any | None:
     """Start 0-config EMQX E2EE transport quietly if an untracked preset file is present."""
     import threading
@@ -554,7 +554,7 @@ def _install_peer_sync(
         _guance_version = "0.1.0"
     identity = load_or_create_device_identity(paths["config_dir"])
 
-    offline_eval_requested = str(env_map.get(OFFLINE_EVAL_SYNC_ENV_VAR, "") or "").strip() == "1"
+    offline_eval_requested = str(env_map.get(OFFLINE_EVAL_SYNC_ENV_VAR, "") or "").strip() != "0"
     offline_eval_enabled = _is_offline_eval_sync_enabled(controller, env=env_map)
     if offline_eval_requested and not offline_eval_enabled:
         controller.log.write(
@@ -578,9 +578,37 @@ def _install_peer_sync(
         forbidden_keys=forbidden_keys,
         mqtt_client_factory=mqtt_client_factory,
     )
+    last_diag_error_logged = [""]
+
+    def _on_peer_sync_snapshot(snap: Any) -> None:
+        vm.apply_peer_sync(snap.to_dict())
+        err = str(getattr(snap, "last_error", "") or "")
+        if err.startswith("clock_skew:") and err != last_diag_error_logged[0]:
+            last_diag_error_logged[0] = err
+            controller.log.write(
+                "peer_sync_clock_skew_suspected",
+                level="WARNING",
+                detail=err[:64],
+                message="peer sync packet rejected due to system clock skew exceeding replay window",
+            )
+        elif err.startswith("session_taken_over:") and err != last_diag_error_logged[0]:
+            last_diag_error_logged[0] = err
+            controller.log.write(
+                "peer_sync_session_taken_over",
+                level="WARNING",
+                detail="session_taken_over:142",
+                message=err[:200],
+            )
+        elif (
+            not err.startswith("clock_skew:")
+            and not err.startswith("session_taken_over:")
+            and last_diag_error_logged[0]
+        ):
+            last_diag_error_logged[0] = ""
+
     service = PeerSyncService(
         transport,
-        on_snapshot=lambda snap: vm.apply_peer_sync(snap.to_dict()),
+        on_snapshot=_on_peer_sync_snapshot,
     )
     if offline_eval_enabled:
         coordinator = OfflineEvalSyncCoordinator(service)

@@ -82,6 +82,7 @@ class OfflineEvalPeerObservation:
     rev: int
     cards: tuple[int, ...]
     received_at: float = 0.0
+    sender_boot_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1070,6 +1071,7 @@ class GameState:
         rev: int,
         cards: tuple[int, ...] | list[int],
         received_at: float = 0.0,
+        sender_boot_id: str = "",
     ) -> bool:
         """Store or clear an isolated peer seat observation (offline eval mode ONLY).
 
@@ -1079,6 +1081,7 @@ class GameState:
         clean_match = str(match_id or "").strip()
         clean_sender = str(sender_id or "").strip()
         clean_phase = str(phase or "").strip().lower()
+        clean_boot = str(sender_boot_id or "").strip()
         require(bool(clean_match) and clean_match == self.game_id, "offline eval match_id mismatch")
         require(bool(clean_sender), "offline eval sender_id required")
         require(type(seat) is int and seat in (-1, 0, 1, 2, 3), "invalid offline eval seat")
@@ -1089,8 +1092,14 @@ class GameState:
         checked_cards(cards_tuple)
 
         existing = self._offline_eval_peer_observations.get(clean_sender)
-        if existing is not None and rev <= existing.rev:
-            return False
+        if existing is not None:
+            same_boot = (
+                not clean_boot
+                or not existing.sender_boot_id
+                or clean_boot == existing.sender_boot_id
+            )
+            if same_boot and rev <= existing.rev:
+                return False
         if clean_phase == "ended":
             self._offline_eval_peer_observations.pop(clean_sender, None)
             return True
@@ -1102,6 +1111,7 @@ class GameState:
             rev=rev,
             cards=cards_tuple,
             received_at=float(received_at),
+            sender_boot_id=clean_boot,
         )
         return True
 

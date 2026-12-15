@@ -27,6 +27,7 @@ from guance.ports.peer_sync import (
     FORBIDDEN_PAYLOAD_KEYS,
     MIN_E2EE_SECRET_LENGTH,
     PEER_PROTOCOL_VERSION,
+    PeerClockSkewError,
     PeerCryptoError,
     PeerSyncError,
     REPLAY_WINDOW_SECONDS,
@@ -300,9 +301,11 @@ class E2EECodec:
     ) -> None:
         now = float(self._clock())
         if not allow_retained_age:
-            if abs(now - ts) > self._replay_window_s:
-                raise PeerCryptoError(
-                    f"message timestamp outside ±{int(self._replay_window_s)}s replay window"
+            skew_s = now - ts
+            if abs(skew_s) > self._replay_window_s:
+                raise PeerClockSkewError(
+                    f"message timestamp outside ±{int(self._replay_window_s)}s replay window",
+                    skew_seconds=skew_s,
                 )
         with self._lock:
             # Prune expired seen_ids opportunistically

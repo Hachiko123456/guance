@@ -18,6 +18,7 @@ from __future__ import annotations
 import base64
 from dataclasses import dataclass, field
 import hashlib
+import logging
 import ssl
 import threading
 import time
@@ -33,6 +34,7 @@ from guance.ports.peer_sync import (
     MAX_CHUNK_RAW_BYTES,
     PeerAck,
     PeerBlob,
+    PeerClockSkewError,
     PeerCommand,
     PeerCryptoError,
     PeerPayloadRejectedError,
@@ -51,6 +53,14 @@ _CLEAN_OFFLINE_SEQ = 1_000_000_001
 _MAX_INFLIGHT_TRANSFERS = 4
 _TRANSFER_IDLE_TTL_SECONDS = 120.0
 _MAX_PRESENCE_NAME_LEN = 48
+_CLOCK_SKEW_LOG_INTERVAL_SECONDS = 30.0
+_MQTT_RC_SESSION_TAKEN_OVER = 142
+_DUPLICATE_CLIENT_ID_HINT = (
+    "检测到同 ClientID 互踢（可能两台电脑复制了同一份 "
+    "local_data/config/device.json，请删除其中一台的 device.json 后重启）"
+)
+
+logger = logging.getLogger("guance.peer_sync")
 
 
 def _topic_root(room_id: str) -> str:
@@ -258,6 +268,21 @@ def _rc_is_success(reason_code: Any) -> bool:
         return str(reason_code).strip().lower() in {"0", "success", "normal disconnection"}
 
 
+def _rc_is_session_taken_over(reason_code: Any) -> bool:
+    if reason_code is None:
+        return False
+    val = getattr(reason_code, "value", None)
+    if isinstance(val, int) and val == _MQTT_RC_SESSION_TAKEN_OVER:
+        return True
+    try:
+        if int(reason_code) == _MQTT_RC_SESSION_TAKEN_OVER:
+            return True
+    except (TypeError, ValueError):
+        pass
+    text = str(reason_code).strip().lower()
+    return text == "142" or "session taken over" in text
+
+
 class EmqxMqttTransport:
     """Bidirectional E2EE MQTT transport with dynamic 2-slot discovery and chunking."""
 
@@ -294,14 +319,25 @@ class EmqxMqttTransport:
         self._reassembler = ChunkReassembler(clock=clock)
 
         self._lock = threading.Lock()
+        # Separate per-channel TX locks preserve strict per-topic seq ordering
+        # without introducing AB-BA lock cycles on synchronous in-process brokers
+        # (cmd_tx -> peer ack_tx -> self _lock forms a strict DAG).
+        self._cmd_tx_lock = threading.RLock()
+        self._ack_tx_lock = threading.RLock()
+        self._sync_tx_lock = threading.RLock()
         self._client: Any = None
         self._started = False
         self._broker_connected = False
         self._presence_seq = 0
         self._peers: dict[str, PeerPresence] = {}
         self._peer_versions: dict[str, tuple[str, int, float]] = {}
+        self._peer_last_online_seq: dict[str, tuple[str, int]] = {}
         self._last_rtt_ms: float | None = None
         self._last_error = ""
+        self._clock_skew_error = ""
+        self._last_clock_skew_log_mono = -_CLOCK_SKEW_LOG_INTERVAL_SECONDS
+        self._session_taken_over = False
+        self._last_taken_over_log_mono = -_CLOCK_SKEW_LOG_INTERVAL_SECONDS
         self._pending_acks: dict[str, tuple[threading.Event, float, list[PeerAck]]] = {}
 
         self._on_snapshot: SnapshotCallback | None = None
@@ -375,9 +411,14 @@ class EmqxMqttTransport:
             peer_id = ""
             peer_name = ""
         elif not self._broker_connected:
-            state = "offline" if self._last_error else "connecting"
-            status_text = "连接中…" if state == "connecting" else "离线重连中（不影响本机运行）"
-            tone = "info" if state == "connecting" else "warning"
+            if self._session_taken_over:
+                state = "offline"
+                status_text = _DUPLICATE_CLIENT_ID_HINT
+                tone = "warning"
+            else:
+                state = "offline" if self._last_error else "connecting"
+                status_text = "连接中…" if state == "connecting" else "离线重连中（不影响本机运行）"
+                tone = "info" if state == "connecting" else "warning"
             peer_id = ""
             peer_name = ""
         elif count >= MAX_ACTIVE_ROOM_PEERS:
@@ -391,9 +432,13 @@ class EmqxMqttTransport:
             state = "connected"
             peer_id = online_peers[0].device_id
             peer_name = online_peers[0].device_name
-            rtt_part = f" · {round(self._last_rtt_ms)} ms" if self._last_rtt_ms is not None else ""
-            status_text = f"队友在线：{peer_name}{rtt_part}"
-            tone = "success"
+            if self._clock_skew_error:
+                status_text = f"队友在线：{peer_name} · 系统时钟偏差（请校准时间）"
+                tone = "warning"
+            else:
+                rtt_part = f" · {round(self._last_rtt_ms)} ms" if self._last_rtt_ms is not None else ""
+                status_text = f"队友在线：{peer_name}{rtt_part}"
+                tone = "success"
         else:
             state = "waiting_peer"
             status_text = "已连云端 · 等待队友上线"
@@ -495,6 +540,7 @@ class EmqxMqttTransport:
             was_connected = self._broker_connected
             self._started = False
             self._broker_connected = False
+            self._session_taken_over = False
             self._client = None
             pending = list(self._pending_acks.values())
             self._pending_acks.clear()
@@ -550,6 +596,7 @@ class EmqxMqttTransport:
                 self._presence_seq += 1
                 seq = self._presence_seq
                 self._broker_connected = True
+                self._session_taken_over = False
                 self._last_error = ""
             online_bytes = self._build_presence_bytes(online=True, seq=seq)
             client.publish(
@@ -567,11 +614,27 @@ class EmqxMqttTransport:
     def _on_disconnect(self, _client: Any, _userdata: Any, *args: Any) -> None:
         # paho-mqtt v2 passes (disconnect_flags, reason_code, properties)
         reason_code = args[1] if len(args) >= 2 else (args[0] if args else None)
+        taken_over = _rc_is_session_taken_over(reason_code)
+        should_log_taken_over = False
+        now_mono = self._mono()
         with self._lock:
             was_started = self._started
             self._broker_connected = False
-            if was_started and not _rc_is_success(reason_code):
+            if was_started and taken_over:
+                self._session_taken_over = True
+                self._last_error = f"session_taken_over:142 {_DUPLICATE_CLIENT_ID_HINT}"
+                if now_mono - self._last_taken_over_log_mono >= _CLOCK_SKEW_LOG_INTERVAL_SECONDS:
+                    self._last_taken_over_log_mono = now_mono
+                    should_log_taken_over = True
+            elif was_started and not _rc_is_success(reason_code):
+                self._session_taken_over = False
                 self._last_error = f"disconnected:{reason_code}"
+        if should_log_taken_over:
+            logger.warning(
+                "[peer_sync] session_taken_over (rc=142, client=%s): %s",
+                self._client_id[:16],
+                _DUPLICATE_CLIENT_ID_HINT,
+            )
         self._emit_snapshot()
 
     def _on_message(self, _client: Any, _userdata: Any, msg: Any) -> None:
@@ -595,11 +658,49 @@ class EmqxMqttTransport:
                 self._handle_ack(topic, payload)
             elif channel == "sync" and len(parts) == 3 and parts[1] == self._device_id:
                 self._handle_sync(topic, parts[2], payload)
+        except PeerClockSkewError as exc:
+            # Fail-closed: still reject out-of-window packets, but surface a secret-free clock-skew warning.
+            self._record_clock_skew(channel, exc.skew_seconds)
+            return
         except (PeerCryptoError, PeerPayloadRejectedError, PeerSyncError):
             # Fail-closed: silently drop unauthenticated, tampered, or disallowed packets.
             return
         except Exception:
             return
+
+    def _record_clock_skew(self, channel: str, skew_s: float) -> None:
+        abs_skew = int(round(abs(float(skew_s))))
+        err_token = f"clock_skew:{abs_skew}s"
+        now_mono = self._mono()
+        should_log = False
+        changed = False
+        with self._lock:
+            if self._clock_skew_error != err_token or self._last_error != err_token:
+                self._clock_skew_error = err_token
+                self._last_error = err_token
+                changed = True
+            if now_mono - self._last_clock_skew_log_mono >= _CLOCK_SKEW_LOG_INTERVAL_SECONDS:
+                self._last_clock_skew_log_mono = now_mono
+                should_log = True
+        if should_log:
+            logger.warning(
+                "[peer_sync] clock_skew_suspected channel=%s skew_s=%+d (replay window exceeded; sync system clock)",
+                channel,
+                int(round(float(skew_s))),
+            )
+        if changed:
+            self._emit_snapshot()
+
+    def _clear_clock_skew(self) -> None:
+        changed = False
+        with self._lock:
+            if self._clock_skew_error:
+                self._clock_skew_error = ""
+                if self._last_error.startswith("clock_skew:"):
+                    self._last_error = ""
+                changed = True
+        if changed:
+            self._emit_snapshot()
 
     def _handle_presence(self, topic: str, topic_device_id: str, payload: bytes) -> None:
         env = self._codec.decrypt(
@@ -615,20 +716,42 @@ class EmqxMqttTransport:
         seq = int(env["seq"])
         ts = float(env["ts"])
 
+        online = bool(body.get("online", False))
+        is_normal_online = online and seq not in (_LWT_PRESENCE_SEQ, _CLEAN_OFFLINE_SEQ)
+
         changed = False
         with self._lock:
             prev = self._peer_versions.get(sender_id)
+            last_online_entry = self._peer_last_online_seq.get(sender_id)
+            last_online_seq = (
+                last_online_entry[1]
+                if last_online_entry is not None and last_online_entry[0] == boot_id
+                else 0
+            )
             if prev is not None:
                 prev_boot, prev_seq, prev_ts = prev
-                if boot_id == prev_boot and seq < prev_seq:
-                    return
-                if boot_id != prev_boot and ts + 5.0 < prev_ts:
+                if boot_id == prev_boot:
+                    if seq < prev_seq:
+                        allow_lwt_reconnect = (
+                            prev_seq == _LWT_PRESENCE_SEQ
+                            and is_normal_online
+                            and seq > last_online_seq
+                            and ts >= prev_ts
+                        )
+                        if not allow_lwt_reconnect:
+                            return
+                elif ts + 5.0 < prev_ts:
                     return
             self._peer_versions[sender_id] = (boot_id, seq, ts)
+            if is_normal_online:
+                if seq > last_online_seq:
+                    self._peer_last_online_seq[sender_id] = (boot_id, seq)
+            elif last_online_entry is not None and last_online_entry[0] != boot_id:
+                self._peer_last_online_seq.pop(sender_id, None)
             presence = PeerPresence(
                 device_id=sender_id,
                 device_name=str(body.get("device_name") or sender_id[:8]).strip()[:_MAX_PRESENCE_NAME_LEN],
-                online=bool(body.get("online", False)),
+                online=online,
                 app_version=str(body.get("app_version") or "").strip()[:32],
                 updated_at=ts,
                 boot_id=boot_id,
@@ -640,26 +763,28 @@ class EmqxMqttTransport:
             self._emit_snapshot()
 
     def _send_ack(self, target_device_id: str, ack_msg_id: str, *, ok: bool, reason: str) -> None:
-        with self._lock:
-            client = self._client
-            connected = self._broker_connected
-        if client is None or not connected:
-            return
         topic = ack_topic(self._room_id, target_device_id)
-        wire, _ = self._codec.encrypt(
-            topic,
-            self._device_id,
-            "ack",
-            {
-                "ack_msg_id": str(ack_msg_id),
-                "ok": bool(ok),
-                "reason": str(reason or "")[:96],
-            },
-        )
-        client.publish(topic, payload=wire, qos=1, retain=False)
+        with self._ack_tx_lock:
+            with self._lock:
+                client = self._client
+                connected = self._broker_connected
+            if client is None or not connected:
+                return
+            wire, _ = self._codec.encrypt(
+                topic,
+                self._device_id,
+                "ack",
+                {
+                    "ack_msg_id": str(ack_msg_id),
+                    "ok": bool(ok),
+                    "reason": str(reason or "")[:96],
+                },
+            )
+            client.publish(topic, payload=wire, qos=1, retain=False)
 
     def _handle_command(self, topic: str, payload: bytes) -> None:
         env = self._codec.decrypt(topic, payload, enforce_replay=True, allow_retained_age=False)
+        self._clear_clock_skew()
         sender_id = str(env["sender"])
         if sender_id == self._device_id:
             return
@@ -688,6 +813,7 @@ class EmqxMqttTransport:
             msg_type=msg_type,
             payload=body,
             sent_at=float(env["ts"]),
+            sender_boot_id=str(env.get("boot") or ""),
         )
         try:
             result = cb(cmd)
@@ -701,6 +827,7 @@ class EmqxMqttTransport:
 
     def _handle_ack(self, topic: str, payload: bytes) -> None:
         env = self._codec.decrypt(topic, payload, enforce_replay=True, allow_retained_age=False)
+        self._clear_clock_skew()
         sender_id = str(env["sender"])
         if sender_id == self._device_id or env["type"] != "ack":
             return
@@ -732,6 +859,7 @@ class EmqxMqttTransport:
 
     def _handle_sync(self, topic: str, transfer_id: str, payload: bytes) -> None:
         env = self._codec.decrypt(topic, payload, enforce_replay=True, allow_retained_age=False)
+        self._clear_clock_skew()
         sender_id = str(env["sender"])
         if sender_id == self._device_id:
             return
@@ -792,27 +920,28 @@ class EmqxMqttTransport:
         """Encrypt and publish one point-to-point command to the active peer."""
         target = self._resolve_active_target(target_device_id)
         topic = cmd_topic(self._room_id, target)
-        wire, msg_id = self._codec.encrypt(
-            topic, self._device_id, msg_type, dict(payload or {})
-        )
 
         ev: threading.Event | None = None
         holder: list[PeerAck] = []
-        with self._lock:
-            client = self._client
-            if client is None or not self._broker_connected:
-                raise PeerSyncError("transport_offline")
-            if wait_ack:
-                ev = threading.Event()
-                self._pending_acks[msg_id] = (ev, self._mono(), holder)
+        with self._cmd_tx_lock:
+            wire, msg_id = self._codec.encrypt(
+                topic, self._device_id, msg_type, dict(payload or {})
+            )
+            with self._lock:
+                client = self._client
+                if client is None or not self._broker_connected:
+                    raise PeerSyncError("transport_offline")
+                if wait_ack:
+                    ev = threading.Event()
+                    self._pending_acks[msg_id] = (ev, self._mono(), holder)
 
-        try:
-            client.publish(topic, payload=wire, qos=1, retain=False)
-        except Exception as exc:
-            if wait_ack:
-                with self._lock:
-                    self._pending_acks.pop(msg_id, None)
-            raise PeerSyncError(f"publish_failed:{type(exc).__name__}") from exc
+            try:
+                client.publish(topic, payload=wire, qos=1, retain=False)
+            except Exception as exc:
+                if wait_ack:
+                    with self._lock:
+                        self._pending_acks.pop(msg_id, None)
+                raise PeerSyncError(f"publish_failed:{type(exc).__name__}") from exc
 
         if not wait_ack or ev is None:
             return None
@@ -861,48 +990,49 @@ class EmqxMqttTransport:
 
         ev: threading.Event | None = None
         holder: list[PeerAck] = []
-        with self._lock:
-            client = self._client
-            if client is None or not self._broker_connected:
-                raise PeerSyncError("transport_offline")
-            if wait_ack:
-                ev = threading.Event()
-                self._pending_acks[transfer_id] = (ev, self._mono(), holder)
+        with self._sync_tx_lock:
+            with self._lock:
+                client = self._client
+                if client is None or not self._broker_connected:
+                    raise PeerSyncError("transport_offline")
+                if wait_ack:
+                    ev = threading.Event()
+                    self._pending_acks[transfer_id] = (ev, self._mono(), holder)
 
-        try:
-            meta_wire, _ = self._codec.encrypt(
-                topic,
-                self._device_id,
-                "chunk_meta",
-                {
-                    "transfer_id": transfer_id,
-                    "kind": clean_kind,
-                    "total_bytes": len(raw),
-                    "total_chunks": total_chunks,
-                    "chunk_size": MAX_CHUNK_RAW_BYTES,
-                    "sha256": digest,
-                },
-            )
-            client.publish(topic, payload=meta_wire, qos=1, retain=False)
-            for idx in range(total_chunks):
-                start = idx * MAX_CHUNK_RAW_BYTES
-                chunk = raw[start : start + MAX_CHUNK_RAW_BYTES]
-                chunk_wire, _ = self._codec.encrypt(
+            try:
+                meta_wire, _ = self._codec.encrypt(
                     topic,
                     self._device_id,
-                    "chunk_data",
+                    "chunk_meta",
                     {
                         "transfer_id": transfer_id,
-                        "index": idx,
-                        "b64": base64.b64encode(chunk).decode("ascii"),
+                        "kind": clean_kind,
+                        "total_bytes": len(raw),
+                        "total_chunks": total_chunks,
+                        "chunk_size": MAX_CHUNK_RAW_BYTES,
+                        "sha256": digest,
                     },
                 )
-                client.publish(topic, payload=chunk_wire, qos=1, retain=False)
-        except Exception as exc:
-            if wait_ack:
-                with self._lock:
-                    self._pending_acks.pop(transfer_id, None)
-            raise PeerSyncError(f"blob_publish_failed:{type(exc).__name__}") from exc
+                client.publish(topic, payload=meta_wire, qos=1, retain=False)
+                for idx in range(total_chunks):
+                    start = idx * MAX_CHUNK_RAW_BYTES
+                    chunk = raw[start : start + MAX_CHUNK_RAW_BYTES]
+                    chunk_wire, _ = self._codec.encrypt(
+                        topic,
+                        self._device_id,
+                        "chunk_data",
+                        {
+                            "transfer_id": transfer_id,
+                            "index": idx,
+                            "b64": base64.b64encode(chunk).decode("ascii"),
+                        },
+                    )
+                    client.publish(topic, payload=chunk_wire, qos=1, retain=False)
+            except Exception as exc:
+                if wait_ack:
+                    with self._lock:
+                        self._pending_acks.pop(transfer_id, None)
+                raise PeerSyncError(f"blob_publish_failed:{type(exc).__name__}") from exc
 
         if not wait_ack or ev is None:
             return None

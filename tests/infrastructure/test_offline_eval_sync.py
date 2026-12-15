@@ -222,18 +222,44 @@ def test_bootstrap_policy_gate_keeps_default_strict_and_enables_only_for_offline
     paths = _make_paths(tmp_path / "inst")
     save_peer_sync_preset(paths["config_dir"] / DEFAULT_PRESET_FILENAME, _make_config(), protection="plain")
 
-    # Case 1: Default startup (no GUANCE_OFFLINE_EVAL_SYNC) -> strictly original policy.
+    # Case 1: Explicit GUANCE_OFFLINE_EVAL_SYNC=0 keeps strictly original transport-only policy.
+    vm_disabled = _HeadlessViewModel()
+    ctrl_disabled = GuanceController(vm_disabled, paths=paths, accepted_host=GAME_HOST)
+    svc_disabled = bootstrap._install_peer_sync(
+        vm_disabled,
+        paths,
+        ctrl_disabled,
+        env={OFFLINE_EVAL_SYNC_ENV_VAR: "0"},
+        mqtt_client_factory=_cli_factory,
+    )
+    try:
+        assert svc_disabled is not None
+        transport = svc_disabled._transport
+        assert transport.allowed_types == TRANSPORT_MESSAGE_TYPES
+        assert transport.forbidden_keys == FORBIDDEN_PAYLOAD_KEYS
+        assert ctrl_disabled._offline_eval_sync is None
+        assert GAME_HOST in ctrl_disabled._mode_options().allowed_hosts
+    finally:
+        if svc_disabled is not None:
+            svc_disabled.close()
+        ctrl_disabled.close()
+
+    # Case 1b: Default startup (env unset) enables eval sync automatically when preset exists.
     vm_default = _HeadlessViewModel()
     ctrl_default = GuanceController(vm_default, paths=paths, accepted_host=GAME_HOST)
     svc_default = bootstrap._install_peer_sync(
-        vm_default, paths, ctrl_default, env={}, mqtt_client_factory=_cli_factory
+        vm_default,
+        paths,
+        ctrl_default,
+        env={},
+        mqtt_client_factory=_cli_factory,
     )
     try:
         assert svc_default is not None
         transport = svc_default._transport
-        assert transport.allowed_types == TRANSPORT_MESSAGE_TYPES
-        assert transport.forbidden_keys == FORBIDDEN_PAYLOAD_KEYS
-        assert ctrl_default._offline_eval_sync is None
+        assert transport.allowed_types == OFFLINE_EVAL_MESSAGE_TYPES
+        assert transport.forbidden_keys == SECRET_FORBIDDEN_PAYLOAD_KEYS
+        assert ctrl_default._offline_eval_sync is not None
         assert GAME_HOST in ctrl_default._mode_options().allowed_hosts
     finally:
         if svc_default is not None:
@@ -1010,3 +1036,507 @@ def test_real_mqtt_ack_drop_timeout_retry_idempotent_duplicate_and_local_disconn
         coord_a.close()
         svc_b.stop()
         svc_a.stop()
+
+
+def test_same_process_lwt_reconnect_restores_reverse_b_to_a_ping_and_eval_obs_repeatedly() -> None:
+    """Same-process LWT disconnect + reconnect must restore B->A ping and eval_obs across repeated cycles."""
+    broker = FakeMqttBroker()
+    clients: dict[str, FakeMqttClient] = {}
+    svc_a, _ = _make_eval_peer(broker, _DEV_A, "Eval-A", offline_eval=True, clients_out=clients)
+    svc_b, _ = _make_eval_peer(broker, _DEV_B, "Eval-B", offline_eval=True, clients_out=clients)
+
+    a_received: list[EvalObsSnapshot] = []
+    b_received: list[EvalObsSnapshot] = []
+    coord_a = OfflineEvalSyncCoordinator(
+        svc_a,
+        on_peer_observation=a_received.append,
+        ack_timeout_s=0.5,
+        initial_backoff_s=0.02,
+        max_backoff_s=0.1,
+    )
+    coord_b = OfflineEvalSyncCoordinator(
+        svc_b,
+        on_peer_observation=b_received.append,
+        ack_timeout_s=0.5,
+        initial_backoff_s=0.02,
+        max_backoff_s=0.1,
+    )
+    deck = full_deck()
+    try:
+        svc_a.start()
+        svc_b.start()
+        assert svc_a.snapshot().state == "connected"
+        assert svc_b.snapshot().state == "connected"
+
+        # Cycle 1: A hits transient disconnect (LWT) and reconnects in the same process.
+        clients[_DEV_A].crash_disconnect()
+        assert svc_a.snapshot().state == "offline"
+        assert svc_b.snapshot().state == "waiting_peer"
+
+        clients[_DEV_A].loop_start()
+        assert svc_a.snapshot().state == "connected"
+        assert svc_b.snapshot().state == "connected"
+        assert svc_b.snapshot().peer_device_id == _DEV_A
+
+        # Reverse B -> A ping and eval_obs must succeed immediately with ok ACK.
+        ping_1 = svc_b.ping_peer(timeout_s=2.0)
+        assert ping_1.ok is True and ping_1.reason == "pong"
+        hand_b_1 = tuple(sorted(deck[27:54]))
+        coord_b.publish_snapshot(match_id="m-lwt-bi", seat=2, phase="deal", cards=hand_b_1)
+        assert _wait_until(lambda: coord_b.stats()["last_acked"] == ("m-lwt-bi", 1), timeout_s=2.0)
+        assert len(a_received) == 1 and a_received[0].cards == hand_b_1
+
+        # Cycle 2: A hits a second LWT disconnect and reconnects again in the same process.
+        clients[_DEV_A].crash_disconnect()
+        assert svc_b.snapshot().state == "waiting_peer"
+
+        clients[_DEV_A].loop_start()
+        assert svc_a.snapshot().state == "connected"
+        assert svc_b.snapshot().state == "connected"
+
+        ping_2 = svc_b.ping_peer(timeout_s=2.0)
+        assert ping_2.ok is True and ping_2.reason == "pong"
+        hand_b_2 = tuple(sorted(deck[27:52]))
+        coord_b.publish_snapshot(match_id="m-lwt-bi", seat=2, phase="playing", cards=hand_b_2)
+        assert _wait_until(lambda: coord_b.stats()["last_acked"] == ("m-lwt-bi", 2), timeout_s=2.0)
+        assert len(a_received) == 2 and a_received[1].cards == hand_b_2 and a_received[1].phase == "playing"
+
+        # Forward A -> B eval_obs continues to work seamlessly as well.
+        hand_a_1 = tuple(sorted(deck[:25]))
+        coord_a.publish_snapshot(match_id="m-lwt-bi", seat=0, phase="playing", cards=hand_a_1)
+        assert _wait_until(lambda: coord_a.stats()["last_acked"] == ("m-lwt-bi", 1), timeout_s=2.0)
+        assert len(b_received) == 1 and b_received[0].cards == hand_a_1
+    finally:
+        coord_b.close()
+        coord_a.close()
+        svc_b.stop()
+        svc_a.stop()
+
+
+def test_peer_process_restart_new_boot_id_accepts_rev1_while_same_boot_rejects_stale(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Restarted peer with fresh boot_id must be accepted at rev=1 for the same match_id."""
+    monkeypatch.setenv("GUANCE_TRAINING_DATA", "0")
+    broker = FakeMqttBroker()
+    clients: dict[str, FakeMqttClient] = {}
+    svc_a1, _ = _make_eval_peer(broker, _DEV_A, "Eval-A-Boot1", offline_eval=True, clients_out=clients)
+    svc_b, _ = _make_eval_peer(broker, _DEV_B, "Eval-B", offline_eval=True, clients_out=clients)
+    coord_a1 = OfflineEvalSyncCoordinator(svc_a1, ack_timeout_s=0.5, initial_backoff_s=0.02, max_backoff_s=0.1)
+    coord_b = OfflineEvalSyncCoordinator(svc_b, ack_timeout_s=0.5, initial_backoff_s=0.02, max_backoff_s=0.1)
+    ev_b: dict[bytes, tuple[object, ...]] = {}
+    paths_b = _make_paths(tmp_path / "node_b")
+    ctrl_b = GuanceController(
+        _HeadlessViewModel(),
+        paths=paths_b,
+        aggregate_parser=lambda p, _m: ev_b[p],
+        accepted_host="127.0.0.1",
+        catalog=ModelCatalog(paths_b["models_dir"] / "catalog", paths_b["models_dir"] / "active.json",
+                             root=paths_b["models_dir"]),
+        offline_eval_sync=coord_b,
+    )
+    deck = full_deck()
+    hand_b = tuple(deck[54:81])
+    svc_a2: PeerSyncService | None = None
+    coord_a2: OfflineEvalSyncCoordinator | None = None
+    try:
+        svc_a1.start()
+        svc_b.start()
+        ev_b[b"b-deal"] = (DealEvent(my_seat=-1, level=4, hand=hand_b),)
+        ctrl_b._on_frame(SourceFrame("127.0.0.1", b"b-deal", 1_700_000_000.0, "c1", 0, "server"))
+
+        # Boot 1 sends rev=1, rev=2, rev=3.
+        hand_a_r1 = tuple(sorted(deck[:27]))
+        hand_a_r2 = tuple(sorted(deck[:26]))
+        hand_a_r3 = tuple(sorted(deck[:25]))
+        coord_a1.publish_snapshot(match_id="game-0001", seat=0, phase="deal", cards=hand_a_r1, level=4)
+        assert _wait_until(lambda: coord_a1.stats()["last_acked"] == ("game-0001", 1), timeout_s=2.0)
+        coord_a1.publish_snapshot(match_id="game-0001", seat=0, phase="playing", cards=hand_a_r2, level=4)
+        assert _wait_until(lambda: coord_a1.stats()["last_acked"] == ("game-0001", 2), timeout_s=2.0)
+        coord_a1.publish_snapshot(match_id="game-0001", seat=0, phase="playing", cards=hand_a_r3, level=4)
+        assert _wait_until(lambda: coord_a1.stats()["last_acked"] == ("game-0001", 3), timeout_s=2.0)
+        assert ctrl_b.session.state is not None
+        assert ctrl_b.session.state.offline_eval_peer_hands_by_seat[0] == hand_a_r3
+        boot1 = ctrl_b.session.state.offline_eval_peer_observations[_DEV_A].sender_boot_id
+        assert boot1 != ""
+
+        # Same boot_id stale rev=2 must still be ignored idempotently.
+        stale_cmd = PeerCommand(
+            "stale-b1", _DEV_A, _DEV_B, EVAL_OBS_MSG_TYPE,
+            {"match_id": "game-0001", "seat": 0, "phase": "playing", "rev": 2, "cards": list(hand_a_r2)},
+            time.time(),
+            sender_boot_id=boot1,
+        )
+        assert coord_b._handle_eval_obs(stale_cmd) == (True, "ok")
+        assert ctrl_b.session.state.offline_eval_peer_hands_by_seat[0] == hand_a_r3
+
+        # Simulate A process restart -> brand new transport/boot_id -> starts fresh at rev=1!
+        clients[_DEV_A].crash_disconnect()
+        coord_a1.close()
+        svc_a1.stop()
+
+        svc_a2, _ = _make_eval_peer(broker, _DEV_A, "Eval-A-Boot2", offline_eval=True, clients_out=clients)
+        coord_a2 = OfflineEvalSyncCoordinator(svc_a2, ack_timeout_s=0.5, initial_backoff_s=0.02, max_backoff_s=0.1)
+        svc_a2.start()
+        assert svc_b.snapshot().state == "connected"
+
+        hand_a_restarted = tuple(sorted(deck[:24]))
+        coord_a2.publish_snapshot(match_id="game-0001", seat=0, phase="playing", cards=hand_a_restarted, level=4)
+        assert _wait_until(lambda: coord_a2.stats()["last_acked"] == ("game-0001", 1), timeout_s=2.0)
+        assert _wait_until(
+            lambda: ctrl_b.session.state.offline_eval_peer_hands_by_seat.get(0) == hand_a_restarted,
+            timeout_s=2.0,
+        )
+        obs_after = ctrl_b.session.state.offline_eval_peer_observations[_DEV_A]
+        assert obs_after.rev == 1 and obs_after.sender_boot_id != boot1
+    finally:
+        ctrl_b.close()
+        if coord_a2 is not None:
+            coord_a2.close()
+        coord_a1.close()
+        coord_b.close()
+        if svc_a2 is not None:
+            svc_a2.stop()
+        svc_b.stop()
+        svc_a1.stop()
+
+
+def test_controller_error_pause_invalidates_offline_eval_snapshot_and_recovers_on_next_deal(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Game-scoped protocol/state error must clear peer hand, stop reconnect resend, and recover next deal."""
+    monkeypatch.setenv("GUANCE_TRAINING_DATA", "0")
+    broker = FakeMqttBroker()
+    clients: dict[str, FakeMqttClient] = {}
+    svc_a, _ = _make_eval_peer(broker, _DEV_A, "Eval-A", offline_eval=True, clients_out=clients)
+    svc_b, _ = _make_eval_peer(broker, _DEV_B, "Eval-B", offline_eval=True, clients_out=clients)
+    coord_a = OfflineEvalSyncCoordinator(svc_a, ack_timeout_s=0.5, initial_backoff_s=0.02, max_backoff_s=0.1)
+    coord_b = OfflineEvalSyncCoordinator(svc_b, ack_timeout_s=0.5, initial_backoff_s=0.02, max_backoff_s=0.1)
+    ev_a: dict[bytes, tuple[object, ...]] = {}
+    ev_b: dict[bytes, tuple[object, ...]] = {}
+
+    def _parse_a(payload: bytes, _meta: Any) -> tuple[object, ...]:
+        if payload == b"bad-frame":
+            raise ValueError("corrupted protocol payload")
+        return ev_a[payload]
+
+    paths_a = _make_paths(tmp_path / "node_a")
+    paths_b = _make_paths(tmp_path / "node_b")
+    ctrl_a = GuanceController(
+        _HeadlessViewModel(), paths=paths_a, aggregate_parser=_parse_a, accepted_host="127.0.0.1",
+        catalog=ModelCatalog(paths_a["models_dir"] / "catalog", paths_a["models_dir"] / "active.json",
+                             root=paths_a["models_dir"]),
+        recover_paused_on_next_deal=True, offline_eval_sync=coord_a,
+    )
+    ctrl_b = GuanceController(
+        _HeadlessViewModel(), paths=paths_b, aggregate_parser=lambda p, _m: ev_b[p], accepted_host="127.0.0.1",
+        catalog=ModelCatalog(paths_b["models_dir"] / "catalog", paths_b["models_dir"] / "active.json",
+                             root=paths_b["models_dir"]),
+        recover_paused_on_next_deal=True, offline_eval_sync=coord_b,
+    )
+    deck = full_deck()
+    hand_a1 = tuple(deck[0:27])
+    hand_b1 = tuple(deck[54:81])
+    hand_a2 = tuple(deck[27:54])
+    hand_b2 = tuple(deck[81:108])
+    try:
+        svc_a.start()
+        svc_b.start()
+
+        # Deal game-0001 on both sides.
+        ev_a[b"g1-deal-a"] = (
+            DealEvent(my_seat=-1, level=3, hand=hand_a1),
+            OwnSeatCandidateEvent(candidate_seat=0, candidate_seat_present=True, referenced_cards=hand_a1),
+        )
+        ev_b[b"g1-deal-b"] = (
+            DealEvent(my_seat=-1, level=3, hand=hand_b1),
+            OwnSeatCandidateEvent(candidate_seat=2, candidate_seat_present=True, referenced_cards=hand_b1),
+        )
+        ctrl_a._on_frame(SourceFrame("127.0.0.1", b"g1-deal-a", 1_700_000_001.0, "c1", 0, "server"))
+        ctrl_b._on_frame(SourceFrame("127.0.0.1", b"g1-deal-b", 1_700_000_001.0, "c1", 0, "server"))
+        assert _wait_until(
+            lambda: ctrl_b.session.state is not None
+                    and ctrl_b.session.state.offline_eval_peer_hands_by_seat.get(0) == tuple(sorted(hand_a1)),
+            timeout_s=2.0,
+        )
+
+        # Corrupt frame on A pauses game-0001 -> A must immediately invalidate active snapshot and clear B!
+        ctrl_a._on_frame(SourceFrame("127.0.0.1", b"bad-frame", 1_700_000_002.0, "c1", 1, "server"))
+        assert ctrl_a.session.paused is True
+        assert coord_a.stats()["active_match_id"] == ""
+        assert _wait_until(
+            lambda: ctrl_b.session.state is not None and ctrl_b.session.state.offline_eval_peer_observations == {},
+            timeout_s=2.0,
+        )
+
+        # Reconnecting MQTT while paused must NOT resend frozen broken game-0001 hand to B.
+        clients[_DEV_A].crash_disconnect()
+        clients[_DEV_A].loop_start()
+        time.sleep(0.12)
+        assert ctrl_b.session.state.offline_eval_peer_observations == {}
+
+        # Next fresh deal auto-recovers A (game-0002) and syncs cleanly with B (game-0002)!
+        ev_a[b"g2-deal-a"] = (
+            DealEvent(my_seat=-1, level=4, hand=hand_a2),
+            OwnSeatCandidateEvent(candidate_seat=0, candidate_seat_present=True, referenced_cards=hand_a2),
+        )
+        ctrl_a._on_frame(SourceFrame("127.0.0.1", b"g2-deal-a", 1_700_000_010.0, "c1", 2, "server"))
+
+        st_b = ctrl_b.session.state
+        st_b.phase = "ended"
+        st_b.current_seat = None
+        st_b.remaining = [0, 0, 0, 0]
+        st_b.hand = set()
+        st_b._played_by_seat = [list(deck[0:27]), list(deck[27:54]), list(deck[54:81]), list(deck[81:108])]
+        st_b._played_public = set(deck)
+        st_b._finished = [0, 2, 1, 3]
+        ev_b[b"g1-settle-b"] = (SettlementEvent(ranks_by_seat=(1, 3, 2, 4), remaining_hands=((), (), (), ())),)
+        ctrl_b._on_frame(SourceFrame("127.0.0.1", b"g1-settle-b", 1_700_000_009.0, "c1", 1, "server"))
+
+        ev_b[b"g2-deal-b"] = (
+            DealEvent(my_seat=-1, level=4, hand=hand_b2),
+            OwnSeatCandidateEvent(candidate_seat=2, candidate_seat_present=True, referenced_cards=hand_b2),
+        )
+        ctrl_b._on_frame(SourceFrame("127.0.0.1", b"g2-deal-b", 1_700_000_010.0, "c1", 2, "server"))
+
+        assert _wait_until(
+            lambda: ctrl_b.session.state is not None
+                    and ctrl_b.session.state.game_id == "game-0002"
+                    and ctrl_b.session.state.offline_eval_peer_hands_by_seat.get(0) == tuple(sorted(hand_a2))
+                    and ctrl_a.session.state is not None
+                    and ctrl_a.session.state.game_id == "game-0002"
+                    and ctrl_a.session.state.offline_eval_peer_hands_by_seat.get(2) == tuple(sorted(hand_b2)),
+            timeout_s=2.0,
+        )
+    finally:
+        ctrl_a.close()
+        ctrl_b.close()
+        coord_a.close()
+        coord_b.close()
+        svc_b.stop()
+        svc_a.stop()
+
+
+def test_cross_pc_match_id_offset_bidirectional_auto_alignment_restart_and_fail_closed_gates(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Offset local game counters (A=game-0002 vs B=game-0001) align bidirectionally under 6 hard gates."""
+    monkeypatch.setenv("GUANCE_TRAINING_DATA", "0")
+    broker = FakeMqttBroker()
+    clients: dict[str, FakeMqttClient] = {}
+    svc_a, _ = _make_eval_peer(broker, _DEV_A, "Eval-A", offline_eval=True, clients_out=clients)
+    svc_b, _ = _make_eval_peer(broker, _DEV_B, "Eval-B", offline_eval=True, clients_out=clients)
+    coord_a = OfflineEvalSyncCoordinator(svc_a, ack_timeout_s=0.5, initial_backoff_s=0.02, max_backoff_s=0.1)
+    coord_b = OfflineEvalSyncCoordinator(svc_b, ack_timeout_s=0.5, initial_backoff_s=0.02, max_backoff_s=0.1)
+    ev_a: dict[bytes, tuple[object, ...]] = {}
+    ev_b: dict[bytes, tuple[object, ...]] = {}
+    paths_a = _make_paths(tmp_path / "node_a")
+    paths_b = _make_paths(tmp_path / "node_b")
+    ctrl_a = GuanceController(
+        _HeadlessViewModel(), paths=paths_a, aggregate_parser=lambda p, _m: ev_a[p], accepted_host="127.0.0.1",
+        catalog=ModelCatalog(paths_a["models_dir"] / "catalog", paths_a["models_dir"] / "active.json",
+                             root=paths_a["models_dir"]),
+        offline_eval_sync=coord_a,
+    )
+    ctrl_b = GuanceController(
+        _HeadlessViewModel(), paths=paths_b, aggregate_parser=lambda p, _m: ev_b[p], accepted_host="127.0.0.1",
+        catalog=ModelCatalog(paths_b["models_dir"] / "catalog", paths_b["models_dir"] / "active.json",
+                             root=paths_b["models_dir"]),
+        offline_eval_sync=coord_b,
+    )
+    deck = full_deck()
+    seq_a = [0]
+    seq_b = [0]
+
+    def _feed(ctrl: GuanceController, store: dict[bytes, tuple[object, ...]], seq_box: list[int], tag: bytes,
+              evs: tuple[object, ...]) -> None:
+        store[tag] = evs
+        s = seq_box[0]
+        seq_box[0] += 1
+        ctrl._on_frame(SourceFrame("127.0.0.1", tag, 1_700_000_000.0 + s, "c1", s, "server"))
+
+    def _settle(ctrl: GuanceController, store: dict[bytes, tuple[object, ...]], seq_box: list[int], tag: bytes) -> None:
+        st = ctrl.session.state
+        assert st is not None
+        st.phase = "ended"
+        st.current_seat = None
+        st.remaining = [0, 0, 0, 0]
+        st.hand = set()
+        st._played_by_seat = [list(deck[0:27]), list(deck[27:54]), list(deck[54:81]), list(deck[81:108])]
+        st._played_public = set(deck)
+        st._finished = [0, 2, 1, 3]
+        _feed(ctrl, store, seq_box, tag,
+              (SettlementEvent(ranks_by_seat=(1, 3, 2, 4), remaining_hands=((), (), (), ())),))
+
+    svc_a2: PeerSyncService | None = None
+    coord_a2: OfflineEvalSyncCoordinator | None = None
+    ctrl_a2: GuanceController | None = None
+    try:
+        svc_a.start()
+        # 1. A plays and settles game-0001 ALONE before B even starts -> A will be 1 game ahead!
+        _feed(ctrl_a, ev_a, seq_a, b"a-g1", (
+            DealEvent(my_seat=-1, level=2, hand=tuple(deck[0:27])),
+            OwnSeatCandidateEvent(candidate_seat=0, candidate_seat_present=True, referenced_cards=tuple(deck[0:27])),
+        ))
+        _settle(ctrl_a, ev_a, seq_a, b"a-g1-end")
+
+        # 2. B comes online; A deals game-0002 BEFORE B deals game-0001 (staggered + offset!).
+        svc_b.start()
+        assert svc_a.snapshot().state == "connected" and svc_b.snapshot().state == "connected"
+
+        hand_a2 = tuple(deck[0:27])
+        hand_b1 = tuple(deck[54:81])
+        _feed(ctrl_a, ev_a, seq_a, b"a-g2", (
+            DealEvent(my_seat=-1, level=5, hand=hand_a2),
+            OwnSeatCandidateEvent(candidate_seat=0, candidate_seat_present=True, referenced_cards=hand_a2),
+        ))
+        assert _wait_until(lambda: coord_a.stats()["last_acked"] == ("game-0002", 2), timeout_s=2.0)
+
+        # Now B deals its first game (game-0001) at same level=5 with disjoint hand -> bidirectional auto-alignment!
+        _feed(ctrl_b, ev_b, seq_b, b"b-g1", (
+            DealEvent(my_seat=-1, level=5, hand=hand_b1),
+            OwnSeatCandidateEvent(candidate_seat=2, candidate_seat_present=True, referenced_cards=hand_b1),
+        ))
+        assert _wait_until(
+            lambda: ctrl_b.session.state is not None
+                    and ctrl_b.session.state.game_id == "game-0001"
+                    and ctrl_b.session.state.offline_eval_peer_hands_by_seat.get(0) == tuple(sorted(hand_a2))
+                    and ctrl_a.session.state is not None
+                    and ctrl_a.session.state.game_id == "game-0002"
+                    and ctrl_a.session.state.offline_eval_peer_hands_by_seat.get(2) == tuple(sorted(hand_b1)),
+            timeout_s=2.0,
+        )
+        assert any(rec.get("event") == "offline_eval_match_aligned" for rec in ctrl_b.log.recent)
+        assert any(rec.get("event") == "offline_eval_match_aligned" for rec in ctrl_a.log.recent)
+
+        # Start play and A plays 2 cards -> aliased B updates accurately to 25 cards!
+        _feed(ctrl_a, ev_a, seq_a, b"a-g2-start", (StartEvent(first_seat=0),))
+        _feed(ctrl_b, ev_b, seq_b, b"b-g1-start", (StartEvent(first_seat=0),))
+        played = (hand_a2[0], hand_a2[1])
+        expected_rem = tuple(sorted(set(hand_a2) - set(played)))
+        act = ActionEvent(player=0, kind="play", cards=played, combo_type=2, next_player=3,
+                          remaining_after=25, action_index=1, expected_trick=0)
+        _feed(ctrl_a, ev_a, seq_a, b"a-g2-play", (act,))
+        _feed(ctrl_b, ev_b, seq_b, b"b-g1-play", (act,))
+        assert _wait_until(
+            lambda: ctrl_b.session.state.offline_eval_peer_hands_by_seat.get(0) == expected_rem,
+            timeout_s=2.0,
+        )
+
+        # Settlement clears both sides AND closes aliased remotes cleanly.
+        _settle(ctrl_a, ev_a, seq_a, b"a-g2-end")
+        assert _wait_until(lambda: ctrl_b.session.state.offline_eval_peer_observations == {}, timeout_s=2.0)
+        _settle(ctrl_b, ev_b, seq_b, b"b-g1-end")
+
+        # 3. A restarts as brand-new process (new boot_id, resets to game-0001) while B advances to game-0002!
+        ctrl_a.close()
+        coord_a.close()
+        svc_a.stop()
+
+        svc_a2, _ = _make_eval_peer(broker, _DEV_A, "Eval-A-Restarted", offline_eval=True, clients_out=clients)
+        coord_a2 = OfflineEvalSyncCoordinator(svc_a2, ack_timeout_s=0.5, initial_backoff_s=0.02, max_backoff_s=0.1)
+        ev_a2: dict[bytes, tuple[object, ...]] = {}
+        seq_a2 = [0]
+        paths_a2 = _make_paths(tmp_path / "node_a2")
+        ctrl_a2 = GuanceController(
+            _HeadlessViewModel(), paths=paths_a2, aggregate_parser=lambda p, _m: ev_a2[p], accepted_host="127.0.0.1",
+            catalog=ModelCatalog(paths_a2["models_dir"] / "catalog", paths_a2["models_dir"] / "active.json",
+                                 root=paths_a2["models_dir"]),
+            offline_eval_sync=coord_a2,
+        )
+        svc_a2.start()
+        assert svc_b.snapshot().state == "connected"
+
+        hand_a_new = tuple(deck[27:54])
+        hand_b2 = tuple(deck[81:108])
+        _feed(ctrl_b, ev_b, seq_b, b"b-g2", (
+            DealEvent(my_seat=-1, level=7, hand=hand_b2),
+            OwnSeatCandidateEvent(candidate_seat=2, candidate_seat_present=True, referenced_cards=hand_b2),
+        ))
+        _feed(ctrl_a2, ev_a2, seq_a2, b"a2-g1", (
+            DealEvent(my_seat=-1, level=7, hand=hand_a_new),
+            OwnSeatCandidateEvent(candidate_seat=0, candidate_seat_present=True, referenced_cards=hand_a_new),
+        ))
+        assert _wait_until(
+            lambda: ctrl_b.session.state is not None
+                    and ctrl_b.session.state.game_id == "game-0002"
+                    and ctrl_b.session.state.offline_eval_peer_hands_by_seat.get(0) == tuple(sorted(hand_a_new))
+                    and ctrl_a2.session.state is not None
+                    and ctrl_a2.session.state.game_id == "game-0001"
+                    and ctrl_a2.session.state.offline_eval_peer_hands_by_seat.get(2) == tuple(sorted(hand_b2)),
+            timeout_s=2.0,
+        )
+
+        # 4. Fail-closed negative gates on a fresh unbound game-0003 on B (level=7, seat=2, hand=deck[81:108]).
+        _settle(ctrl_a2, ev_a2, seq_a2, b"a2-g1-end")
+        _settle(ctrl_b, ev_b, seq_b, b"b-g2-end")
+        _feed(ctrl_b, ev_b, seq_b, b"b-g3", (
+            DealEvent(my_seat=-1, level=7, hand=hand_b2),
+            OwnSeatCandidateEvent(candidate_seat=2, candidate_seat_present=True, referenced_cards=hand_b2),
+        ))
+        now = time.time()
+        # Gate 3: wrong level -> rejected.
+        ctrl_b._on_offline_eval_peer_observation(EvalObsSnapshot(
+            match_id="game-0091", sender_id=_DEV_A, sender_boot_id="boot-neg",
+            seat=0, phase="deal", rev=1, cards=tuple(sorted(deck[0:27])), level=9, deal_ts=now,
+        ))
+        # Gate 4a: overlapping physical card -> rejected.
+        ctrl_b._on_offline_eval_peer_observation(EvalObsSnapshot(
+            match_id="game-0092", sender_id=_DEV_A, sender_boot_id="boot-neg",
+            seat=0, phase="deal", rev=1, cards=tuple(sorted(deck[0:26] + (hand_b2[0],))), level=7, deal_ts=now,
+        ))
+        # Gate 4b: same confirmed seat (2 == 2) -> rejected.
+        ctrl_b._on_offline_eval_peer_observation(EvalObsSnapshot(
+            match_id="game-0093", sender_id=_DEV_A, sender_boot_id="boot-neg",
+            seat=2, phase="deal", rev=1, cards=tuple(sorted(deck[0:27])), level=7, deal_ts=now,
+        ))
+        # Gate 5: stale deal_ts (>60s old) -> rejected.
+        ctrl_b._on_offline_eval_peer_observation(EvalObsSnapshot(
+            match_id="game-0094", sender_id=_DEV_A, sender_boot_id="boot-neg",
+            seat=0, phase="deal", rev=1, cards=tuple(sorted(deck[0:27])), level=7, deal_ts=now - 120.0,
+        ))
+        assert ctrl_b.session.state.offline_eval_peer_observations == {}
+    finally:
+        if ctrl_a2 is not None:
+            ctrl_a2.close()
+        ctrl_a.close()
+        ctrl_b.close()
+        if coord_a2 is not None:
+            coord_a2.close()
+        coord_a.close()
+        coord_b.close()
+        if svc_a2 is not None:
+            svc_a2.stop()
+        svc_b.stop()
+        svc_a.stop()
+
+
+def test_bootstrap_clock_skew_writes_secret_free_diagnostic_log(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bootstrap peer sync hook must record card/secret-free clock_skew warning in DiagnosticLog."""
+    monkeypatch.setenv("GUANCE_TRAINING_DATA", "0")
+    broker = FakeMqttBroker()
+    paths = _make_paths(tmp_path / "inst_skew")
+    save_peer_sync_preset(paths["config_dir"] / DEFAULT_PRESET_FILENAME, _make_config(), protection="plain")
+
+    vm = _HeadlessViewModel()
+    ctrl = GuanceController(vm, paths=paths, accepted_host="127.0.0.1")
+    svc = bootstrap._install_peer_sync(
+        vm,
+        paths,
+        ctrl,
+        env={OFFLINE_EVAL_SYNC_ENV_VAR: "1", OFFLINE_EVAL_HOST_ENV_VAR: "127.0.0.1"},
+        mqtt_client_factory=lambda cid, _c, lt, lp: FakeMqttClient(broker, cid, lt, lp),
+    )
+    try:
+        assert svc is not None
+        svc._transport._record_clock_skew("cmd", 125.0)
+        skew_logs = [item for item in ctrl.log.recent if item.get("event") == "peer_sync_clock_skew_suspected"]
+        assert len(skew_logs) == 1
+        assert skew_logs[0].get("detail") == "clock_skew:125s"
+        assert _SECRET not in str(skew_logs[0])
+    finally:
+        if svc is not None:
+            svc.close()
+        ctrl.close()

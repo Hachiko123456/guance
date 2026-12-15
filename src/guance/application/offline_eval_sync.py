@@ -12,6 +12,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import logging
+import math
 import threading
 import time
 from typing import Any
@@ -48,6 +49,9 @@ class EvalObsSnapshot:
     remaining: tuple[int, ...] = ()
     sender_id: str = ""
     received_at: float = 0.0
+    first_seat: int | None = None
+    deal_ts: float = 0.0
+    sender_boot_id: str = ""
 
     def to_payload(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -61,6 +65,10 @@ class EvalObsSnapshot:
         }
         if len(self.remaining) == 4:
             payload["remaining"] = list(self.remaining)
+        if self.first_seat is not None and 0 <= int(self.first_seat) <= 3:
+            payload["first_seat"] = int(self.first_seat)
+        if isinstance(self.deal_ts, (int, float)) and math.isfinite(self.deal_ts) and self.deal_ts > 0.0:
+            payload["deal_ts"] = round(float(self.deal_ts), 3)
         return payload
 
 
@@ -142,7 +150,7 @@ class OfflineEvalSyncCoordinator:
 
         self._tx_rev_by_match: OrderedDict[str, int] = OrderedDict()
         self._ended_matches: OrderedDict[str, bool] = OrderedDict()
-        self._rx_latest_rev: OrderedDict[tuple[str, str], int] = OrderedDict()
+        self._rx_latest_rev: OrderedDict[tuple[str, str], tuple[str, int]] = OrderedDict()
 
         self._send_attempts = 0
         self._sent_ok_count = 0
@@ -204,6 +212,8 @@ class OfflineEvalSyncCoordinator:
         level: int = 0,
         state_version: int = 0,
         remaining: Sequence[int] | None = None,
+        first_seat: int | None = None,
+        deal_ts: float = 0.0,
     ) -> EvalObsSnapshot | None:
         """Queue the latest local seat observation for non-blocking reliable E2EE delivery."""
         clean_match_id = str(match_id or "").strip()
@@ -237,6 +247,19 @@ class OfflineEvalSyncCoordinator:
 
         clean_level = int(level) if type(level) is int and 0 <= level <= 13 else 0
         clean_sv = int(state_version) if type(state_version) is int and state_version >= 0 else 0
+        clean_first_seat = (
+            int(first_seat)
+            if type(first_seat) is int and 0 <= first_seat <= 3
+            else None
+        )
+        clean_deal_ts = (
+            float(deal_ts)
+            if isinstance(deal_ts, (int, float))
+            and not isinstance(deal_ts, bool)
+            and math.isfinite(float(deal_ts))
+            and float(deal_ts) > 0.0
+            else 0.0
+        )
         clean_remaining: tuple[int, ...] = ()
         if remaining is not None and len(remaining) == 4:
             if all(type(x) is int and 0 <= x <= 28 for x in remaining):
@@ -251,6 +274,7 @@ class OfflineEvalSyncCoordinator:
                 and self._active_snapshot.seat == seat
                 and self._active_snapshot.phase == clean_phase
                 and self._active_snapshot.cards == clean_cards
+                and self._active_snapshot.first_seat == clean_first_seat
             ):
                 return self._active_snapshot
 
@@ -265,6 +289,8 @@ class OfflineEvalSyncCoordinator:
                 level=clean_level,
                 state_version=clean_sv,
                 remaining=clean_remaining,
+                first_seat=clean_first_seat,
+                deal_ts=clean_deal_ts,
             )
             self._active_snapshot = snap
             self._pending_snapshot = snap
@@ -631,23 +657,50 @@ class OfflineEvalSyncCoordinator:
                 return (False, "invalid_eval_obs:remaining")
             remaining = tuple(raw_rem)
 
+        raw_first_seat = payload.get("first_seat")
+        first_seat: int | None = None
+        if raw_first_seat is not None:
+            if type(raw_first_seat) is not int or raw_first_seat not in range(4):
+                return (False, "invalid_eval_obs:first_seat")
+            first_seat = raw_first_seat
+
+        raw_deal_ts = payload.get("deal_ts")
+        deal_ts = 0.0
+        if raw_deal_ts is not None:
+            if (
+                isinstance(raw_deal_ts, bool)
+                or not isinstance(raw_deal_ts, (int, float))
+                or not math.isfinite(float(raw_deal_ts))
+                or float(raw_deal_ts) < 0.0
+            ):
+                return (False, "invalid_eval_obs:deal_ts")
+            deal_ts = float(raw_deal_ts)
+
+        sender_boot = str(getattr(cmd, "sender_boot_id", "") or "").strip()[:64]
         dedup_key = (cmd.sender_id, match_id)
-        prev_rev: int | None
+        prev_entry: tuple[str, int] | None
         with self._cond:
             if self._closed:
                 return (False, "coordinator_closed")
-            prev_rev = self._rx_latest_rev.get(dedup_key)
-            if prev_rev is not None and rev <= prev_rev:
-                self._rx_ignored_stale_count += 1
-                logger.debug(
-                    "[offline_eval_sync] RX ignored stale/duplicate sender=%s match_id=%s rev=%d latest=%d",
-                    cmd.sender_id[:8],
-                    match_id,
-                    rev,
-                    prev_rev,
+            prev_entry = self._rx_latest_rev.get(dedup_key)
+            if prev_entry is not None:
+                prev_boot, prev_rev = prev_entry
+                same_boot = (
+                    not sender_boot
+                    or not prev_boot
+                    or sender_boot == prev_boot
                 )
-                return (True, "ok")
-            self._rx_latest_rev[dedup_key] = rev
+                if same_boot and rev <= prev_rev:
+                    self._rx_ignored_stale_count += 1
+                    logger.debug(
+                        "[offline_eval_sync] RX ignored stale/duplicate sender=%s match_id=%s rev=%d latest=%d",
+                        cmd.sender_id[:8],
+                        match_id,
+                        rev,
+                        prev_rev,
+                    )
+                    return (True, "ok")
+            self._rx_latest_rev[dedup_key] = (sender_boot, rev)
             self._rx_latest_rev.move_to_end(dedup_key)
             while len(self._rx_latest_rev) > _MAX_TRACKED_MATCHES:
                 self._rx_latest_rev.popitem(last=False)
@@ -664,17 +717,20 @@ class OfflineEvalSyncCoordinator:
             remaining=remaining,
             sender_id=cmd.sender_id,
             received_at=float(self._clock()),
+            first_seat=first_seat,
+            deal_ts=deal_ts,
+            sender_boot_id=sender_boot,
         )
         try:
             if on_obs is not None:
                 on_obs(obs)
         except Exception:
             with self._cond:
-                if self._rx_latest_rev.get(dedup_key) == rev:
-                    if prev_rev is None:
+                if self._rx_latest_rev.get(dedup_key) == (sender_boot, rev):
+                    if prev_entry is None:
                         self._rx_latest_rev.pop(dedup_key, None)
                     else:
-                        self._rx_latest_rev[dedup_key] = prev_rev
+                        self._rx_latest_rev[dedup_key] = prev_entry
             raise
 
         with self._cond:

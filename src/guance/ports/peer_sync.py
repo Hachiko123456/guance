@@ -111,6 +111,14 @@ class PeerCryptoError(PeerSyncError):
     """Raised when E2EE encryption, authentication, AAD, or replay verification fails."""
 
 
+class PeerClockSkewError(PeerCryptoError):
+    """Raised when an authenticated message falls outside the ±replay window."""
+
+    def __init__(self, message: str, *, skew_seconds: float) -> None:
+        super().__init__(message)
+        self.skew_seconds = float(skew_seconds)
+
+
 def validate_peer_payload(
         msg_type: str,
         payload: Mapping[str, Any],
@@ -233,6 +241,7 @@ class PeerCommand:
     msg_type: str
     payload: dict[str, Any]
     sent_at: float
+    sender_boot_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -373,6 +382,7 @@ __all__ = [
     "PEER_PROTOCOL_VERSION",
     "PeerAck",
     "PeerBlob",
+    "PeerClockSkewError",
     "PeerCommand",
     "PeerCryptoError",
     "PeerPayloadRejectedError",
