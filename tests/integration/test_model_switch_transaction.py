@@ -435,3 +435,94 @@ def test_current_observation_is_buffered_and_submitted_only_to_successful_new_cl
     app.processEvents()
     assert vm.adviceCandidates
     assert controller._active_advice_key == later.key
+
+
+def test_preload_model_warms_selected_worker_without_starting_capture_and_reuses_on_start(
+    tmp_path, monkeypatch
+):
+    """preload_model() warms the selected model before capture starts, respects guards, and reuses it."""
+    from PySide6.QtWidgets import QApplication
+    from guance.application.controller import GuanceController
+    from guance.presentation.viewmodel import GuanceViewModel
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setenv('GUANCE_TRAINING_DATA', '0')
+    source_file = tmp_path / 'A.json'
+    source_file.write_text('{}', encoding='utf-8')
+    monkeypatch.setenv('GUANCE_MODEL_PATH', str(source_file))
+
+    paths = {
+        'data_dir': tmp_path,
+        'config_dir': tmp_path / 'config',
+        'logs_dir': tmp_path / 'logs',
+        'cert_dir': tmp_path / 'config' / 'mitmproxy',
+        'runtime_dir': tmp_path / 'runtime',
+        'exports_dir': tmp_path / 'exports',
+        'models_dir': tmp_path / 'models',
+        'catalog_dir': tmp_path / 'models' / 'catalog',
+        'active_model_file': tmp_path / 'models' / 'active_model.json',
+        'root_dir': tmp_path,
+    }
+    clients: list[ControlledClient] = []
+    runtime_starts: list[int] = []
+
+    class _StubRuntime:
+        def start(self):
+            runtime_starts.append(1)
+            return {'ok': True, 'mode': 'direct'}
+
+        def stop(self):
+            return {'ok': True, 'state': 'stopped'}
+
+        def close(self):
+            return None
+
+    def factory(source, **kwargs):
+        c = ControlledClient(source, **kwargs)
+        clients.append(c)
+        return c
+
+    vm = GuanceViewModel()
+    controller = GuanceController(
+        vm,
+        paths=paths,
+        model_client_factory=factory,
+        runtime_factory=lambda *a, **kw: _StubRuntime(),
+    )
+    controller._capture_port_available = lambda *a, **kw: True
+    try:
+        # 1. Construction stays strictly lazy (start=False).
+        assert controller._model.status.get('model_status') == 'uninitialized'
+        assert len(clients) == 1
+        assert clients[0].started == 0
+        assert runtime_starts == []
+
+        # 2. Demo mode refuses preload cleanly.
+        vm.enable_demo()
+        assert controller.preload_model() is False
+        assert clients[0].started == 0
+        vm.exit_demo()
+
+        # 3. preload_model() starts the selected model without starting capture!
+        assert controller.preload_model() is True
+        app.processEvents()
+        assert clients[0].started == 1
+        assert controller._model.status.get('model_status') == 'ready'
+        assert vm.modelState == 'ready'
+        assert runtime_starts == []
+
+        # 4. Calling preload_model() again while already ready is an idempotent no-op.
+        assert controller.preload_model() is True
+        assert clients[0].started == 1
+
+        # 5. Starting capture reuses the already-warm client instead of creating a new one.
+        controller._start_impl()
+        app.processEvents()
+        assert len(runtime_starts) == 1
+        assert len(clients) == 1
+        assert vm.modelState == 'ready'
+    finally:
+        controller.close()
+        app.processEvents()
+        # Closed controller refuses preload.
+        assert controller.preload_model() is False

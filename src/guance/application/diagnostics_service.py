@@ -26,6 +26,52 @@ def open_local_directory(path: Path) -> bool:
     return True
 
 
+def _sanitize_peer_sync_summary(raw: Any) -> dict[str, Any]:
+    """Return a bounded, secret-free peer-sync status summary for diagnostics."""
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        "configured": bool(raw.get("configured", False)),
+        "enabled": bool(raw.get("enabled", False)),
+        "state": str(raw.get("state", "disabled") or "disabled")[:32],
+        "room_choice": str(raw.get("room_choice", "") or "")[:32],
+        "room_label": str(raw.get("room_label", "") or "")[:32],
+        "room_id": str(raw.get("room_id", "") or "")[:32],
+        "self_short_id": str(raw.get("self_short_id", "") or "")[:16],
+        "peer_short_id": str(raw.get("peer_short_id", "") or "")[:16],
+        "online_peer_count": int(raw.get("online_peer_count", 0) or 0),
+        "last_rtt_ms": raw.get("last_rtt_ms"),
+        "last_error": str(raw.get("last_error", "") or "")[:160],
+        "status_text": str(raw.get("status_text", "") or "")[:160],
+        "tone": str(raw.get("tone", "neutral") or "neutral")[:24],
+    }
+
+
+def _sanitize_offline_eval_stats(raw: Any) -> dict[str, Any]:
+    """Return strictly card-free operational sync counters for diagnostics."""
+    if not isinstance(raw, dict):
+        return {"enabled": False}
+    last_acked = raw.get("last_acked")
+    acked_summary = (
+        f"{last_acked[0]}#rev{last_acked[1]}"
+        if isinstance(last_acked, (list, tuple)) and len(last_acked) == 2
+        else ""
+    )
+    return {
+        "enabled": bool(raw.get("enabled", True)),
+        "active_match_id": str(raw.get("active_match_id", "") or "")[:96],
+        "active_rev": int(raw.get("active_rev", 0) or 0),
+        "pending_rev": int(raw.get("pending_rev", 0) or 0),
+        "last_acked": acked_summary[:112],
+        "send_attempts": int(raw.get("send_attempts", 0) or 0),
+        "sent_ok_count": int(raw.get("sent_ok_count", 0) or 0),
+        "retry_count": int(raw.get("retry_count", 0) or 0),
+        "rx_accepted_count": int(raw.get("rx_accepted_count", 0) or 0),
+        "rx_ignored_stale_count": int(raw.get("rx_ignored_stale_count", 0) or 0),
+        "reconnect_resync_count": int(raw.get("reconnect_resync_count", 0) or 0),
+    }
+
+
 def build_diagnostic_snapshot(
     *,
     runtime: Any,
@@ -36,6 +82,8 @@ def build_diagnostic_snapshot(
     rematch: Any,
     debug_capture_stats: dict[str, Any],
     training_stats: dict[str, Any],
+    peer_sync_snapshot: dict[str, Any] | None = None,
+    offline_eval_stats: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a bounded, metadata-only diagnostic snapshot excluding private hands/payloads."""
     runtime_status: dict[str, Any]
@@ -89,6 +137,12 @@ def build_diagnostic_snapshot(
             "free_lead": snapshot.free_lead,
         })
 
+    raw_peer_sync = peer_sync_snapshot
+    if raw_peer_sync is None:
+        vm_peer = getattr(viewmodel, "peerSync", None)
+        if isinstance(vm_peer, dict):
+            raw_peer_sync = vm_peer
+
     return {
         "runtime": runtime_status,
         "view_model": {
@@ -103,6 +157,8 @@ def build_diagnostic_snapshot(
         "rematch": rematch.diagnostics() if rematch is not None else {},
         "debug_capture": dict(debug_capture_stats),
         "training_data": dict(training_stats),
+        "peer_sync": _sanitize_peer_sync_summary(raw_peer_sync),
+        "offline_eval_sync": _sanitize_offline_eval_stats(offline_eval_stats),
     }
 
 

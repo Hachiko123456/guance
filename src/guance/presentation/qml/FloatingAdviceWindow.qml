@@ -317,7 +317,16 @@ FloatingWindow {
                     MenuItem { objectName: "dockBottomMenuItem"; text: "停靠底部"; onTriggered: floatingWindow.dock("bottom") }
                     MenuItem { objectName: "dockFreeMenuItem"; text: "自由浮动"; onTriggered: floatingWindow.dock("free") }
                     MenuSeparator {}
-                    MenuItem { objectName: "floatingAutoFitMenuItem"; text: "适应内容"; onTriggered: floatingWindow.autoFit() }
+                    MenuItem {
+                        objectName: "floatingAutoFitMenuItem"
+                        text: "适应内容"
+                        checkable: true
+                        checked: floatingWindow.sizeMode === "fit"
+                        onTriggered: {
+                            floatingWindow.autoFit()
+                            checked = Qt.binding(function() { return floatingWindow.sizeMode === "fit" })
+                        }
+                    }
                     MenuItem { objectName: "dockResetMenuItem"; text: "恢复右侧默认"; onTriggered: floatingWindow.resetDock() }
                     Menu {
                         id: confirmSeatMenu
@@ -428,23 +437,23 @@ FloatingWindow {
 
                     ColumnLayout {
                         id: floatingAdviceContent
-                        anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 10; spacing: 6
+                        anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 10; spacing: 8
                         RowLayout {
                             Layout.fillWidth: true
                             Text {
                                 text: viewModel.adviceVisible && viewModel.adviceCandidates.length
-                                    ? ("首选 · " + viewModel.adviceCandidates[0].kind)
+                                    ? ("首选 · " + (viewModel.adviceCandidates[0].pass ? "建议过牌" : viewModel.adviceCandidates[0].kind))
                                     : "当前建议"
                                 color: viewModel.adviceVisible ? Theme.heroInk : Theme.ink
                                 font.family: Theme.family
-                                font.pixelSize: 12
+                                font.pixelSize: 15
                                 font.bold: true
                                 Layout.fillWidth: true
                             }
                             Rectangle {
                                 visible: viewModel.adviceVisible && viewModel.adviceCandidates.length && !!(viewModel.adviceCandidates[0].claimText)
-                                implicitHeight: 18
-                                implicitWidth: floatClaimTxt.implicitWidth + 10
+                                implicitHeight: 20
+                                implicitWidth: floatClaimTxt.implicitWidth + 12
                                 radius: Theme.radiusPill
                                 color: Theme.amberSoft
                                 Text {
@@ -453,27 +462,35 @@ FloatingWindow {
                                     text: (viewModel.adviceCandidates.length && viewModel.adviceCandidates[0].claimText) || ""
                                     color: Theme.amber
                                     font.family: Theme.family
-                                    font.pixelSize: 10
+                                    font.pixelSize: 11
                                     font.bold: true
                                 }
                             }
                         }
                         Flow {
+                            id: floatingRecommendationFlow
                             objectName: "floatingRecommendationFlow"
                             Layout.fillWidth: true
                             width: parent.width
-                            spacing: 4
+                            spacing: 5
+                            readonly property var primaryCards: viewModel.adviceVisible && viewModel.adviceCandidates.length && !viewModel.adviceCandidates[0].pass
+                                ? viewModel.adviceCandidates[0].cards : []
+                            readonly property int cardWidth: Math.max(36, Math.min(50, Math.floor((width + spacing) / Math.max(1, Math.min(primaryCards.length, 8)) - spacing)))
                             Repeater {
-                                model: viewModel.adviceVisible && viewModel.adviceCandidates.length && !viewModel.adviceCandidates[0].pass
-                                    ? viewModel.adviceCandidates[0].cards : []
-                                CardFace { required property var modelData; cardData: modelData; mini: true }
+                                model: floatingRecommendationFlow.primaryCards
+                                CardFace {
+                                    required property var modelData
+                                    cardData: modelData
+                                    displayWidth: floatingRecommendationFlow.cardWidth
+                                    displayHeight: Math.round(displayWidth * 1.36)
+                                }
                             }
                             Text {
                                 visible: viewModel.adviceVisible && viewModel.adviceCandidates.length && viewModel.adviceCandidates[0].pass
                                 text: "建议过牌"
                                 color: Theme.heroInk
                                 font.family: Theme.family
-                                font.pixelSize: 15
+                                font.pixelSize: 18
                                 font.bold: true
                             }
                             Text {
@@ -485,9 +502,119 @@ FloatingWindow {
                                 color: (viewModel && (viewModel.statusTone === "danger" || viewModel.statusTone === "warning"))
                                     ? Theme.toneColor(viewModel.statusTone) : Theme.muted
                                 font.family: Theme.family
-                                font.pixelSize: 11
+                                font.pixelSize: 12
                                 wrapMode: Text.WordWrap
                                 width: parent.width
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    id: floatingPartnerHandPanel
+                    objectName: "floatingPartnerHandPanel"
+                    readonly property var partnerCards: (viewModel && viewModel.partnerHandCards) ? viewModel.partnerHandCards : []
+                    readonly property var partnerMeta: (viewModel && viewModel.partnerHandMeta) ? viewModel.partnerHandMeta : ({})
+                    visible: !!(viewModel && viewModel.boardAvailable && !viewModel.demoMode && partnerMeta && partnerMeta.visible)
+                    Layout.fillWidth: true
+                    implicitHeight: floatingPartnerContent.implicitHeight + 14
+                    radius: Theme.radiusMd
+                    color: Theme.panel
+                    border.width: 1
+                    border.color: (partnerMeta && partnerMeta.synced)
+                        ? Qt.rgba(Theme.info.r, Theme.info.g, Theme.info.b, 0.55)
+                        : Theme.line
+                    ColumnLayout {
+                        id: floatingPartnerContent
+                        anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 8; spacing: 5
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 5
+                            Rectangle {
+                                width: 6; height: 6; radius: 3
+                                color: (floatingPartnerHandPanel.partnerMeta && floatingPartnerHandPanel.partnerMeta.synced) ? Theme.info : Theme.faint
+                            }
+                            Text {
+                                text: "队友手牌"
+                                color: Theme.ink
+                                font.family: Theme.family
+                                font.pixelSize: 11
+                                font.bold: true
+                            }
+                            Text {
+                                visible: String((floatingPartnerHandPanel.partnerMeta && floatingPartnerHandPanel.partnerMeta.status_text) ? floatingPartnerHandPanel.partnerMeta.status_text : "") !== ""
+                                text: String((floatingPartnerHandPanel.partnerMeta && floatingPartnerHandPanel.partnerMeta.status_text) ? floatingPartnerHandPanel.partnerMeta.status_text : "")
+                                color: (floatingPartnerHandPanel.partnerMeta && floatingPartnerHandPanel.partnerMeta.synced) ? Theme.info : Theme.muted
+                                font.family: Theme.family
+                                font.pixelSize: 10
+                                Layout.fillWidth: true
+                                elide: Text.ElideRight
+                            }
+                            Item {
+                                visible: String((floatingPartnerHandPanel.partnerMeta && floatingPartnerHandPanel.partnerMeta.status_text) ? floatingPartnerHandPanel.partnerMeta.status_text : "") === ""
+                                Layout.fillWidth: true
+                            }
+                            Text {
+                                text: Number((floatingPartnerHandPanel.partnerMeta && floatingPartnerHandPanel.partnerMeta.count !== undefined) ? floatingPartnerHandPanel.partnerMeta.count : floatingPartnerHandPanel.partnerCards.length) + " 张"
+                                color: Theme.muted
+                                font.family: Theme.family
+                                font.pixelSize: 10
+                            }
+                        }
+                        Text {
+                            visible: floatingPartnerHandPanel.partnerCards.length === 0
+                            text: (floatingPartnerHandPanel.partnerMeta && String(floatingPartnerHandPanel.partnerMeta.status || "") === "finished")
+                                ? "队友已出完手牌"
+                                : "等待队友同步手牌…"
+                            color: Theme.muted
+                            font.family: Theme.family
+                            font.pixelSize: 10
+                        }
+                        Item {
+                            visible: floatingPartnerHandPanel.partnerCards.length > 0
+                            Layout.fillWidth: true
+                            implicitHeight: floatingPartnerFan.implicitHeight
+                            Item {
+                                id: floatingPartnerFan
+                                objectName: "floatingPartnerHandFlow"
+                                anchors.horizontalCenter: parent.horizontalCenter
+                                readonly property var cards: floatingPartnerHandPanel.partnerCards
+                                readonly property int cardW: 32
+                                readonly property int cardH: 44
+                                readonly property int availW: Math.max(cardW, floatingPartnerContent.width)
+                                readonly property var fanMetrics: {
+                                    const n = cards.length
+                                    if (n <= 0) return {xs: [], exposed: [], totalWidth: cardW}
+                                    if (n === 1) return {xs: [0], exposed: [cardW], totalWidth: cardW}
+                                    const step = Math.max(8, Math.min(20, (availW - cardW) / (n - 1)))
+                                    const xs = [0]
+                                    for (let i = 1; i < n; ++i) xs.push(Math.round(i * step))
+                                    const exposed = []
+                                    for (let i = 0; i < n - 1; ++i) exposed.push(Math.max(9, xs[i + 1] - xs[i]))
+                                    exposed.push(cardW)
+                                    return {xs: xs, exposed: exposed, totalWidth: xs[n - 1] + cardW}
+                                }
+                                width: Math.min(availW, fanMetrics.totalWidth)
+                                height: cardH
+                                implicitWidth: width
+                                implicitHeight: cardH
+                                Repeater {
+                                    model: Math.max(27, floatingPartnerFan.cards.length)
+                                    CardFace {
+                                        required property int index
+                                        visible: index < floatingPartnerFan.cards.length
+                                        x: visible && index < floatingPartnerFan.fanMetrics.xs.length ? floatingPartnerFan.fanMetrics.xs[index] : 0
+                                        z: index
+                                        overlapped: true
+                                        suppressLiftTransform: true
+                                        exposedWidth: visible && index < floatingPartnerFan.fanMetrics.exposed.length ? floatingPartnerFan.fanMetrics.exposed[index] : floatingPartnerFan.cardW
+                                        cardData: visible
+                                            ? floatingPartnerFan.cards[index]
+                                            : ({rank: "", suit: "", red: false, wild: false, joker: false, label: "", code: -1})
+                                        displayWidth: floatingPartnerFan.cardW
+                                        displayHeight: floatingPartnerFan.cardH
+                                    }
+                                }
                             }
                         }
                     }
@@ -592,6 +719,13 @@ FloatingWindow {
             entries: viewModel.cardCounter
             unseenTotal: viewModel.counterPublicRemainingTotal
             compact: true
+            showDuoToggle: !!(viewModel && !viewModel.demoMode && typeof viewModel.set_counter_exclude_partner === "function")
+            duoModeEnabled: !!(viewModel && viewModel.counterExcludePartner)
+            duoModeActive: !!(viewModel && viewModel.counterExcludingPartnerActive)
+            onDuoToggleClicked: {
+                if (viewModel && typeof viewModel.set_counter_exclude_partner === "function")
+                    viewModel.set_counter_exclude_partner(!duoModeEnabled)
+            }
         }
     }
 }

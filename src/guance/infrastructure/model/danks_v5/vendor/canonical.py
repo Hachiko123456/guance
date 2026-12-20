@@ -760,5 +760,5 @@ __all__ = [
 ]
 
 # Vendored for Guance danks_v5 from DanKS versions/v5/DanKS_v5/core/canonical.py
-# source commit 61256febbabe08d107c2e32305e732ea02553a57; original sha256 39ad999b50c3694a290a4dfa9c79a79ff552cb16d5fc581a95b94bdd258a0520;
+# source commit 8ad7d0a647f0fc8599ec278a8a18f68827d805d8; original sha256 39ad999b50c3694a290a4dfa9c79a79ff552cb16d5fc581a95b94bdd258a0520;
 # only absolute import roots were rewritten (DanKS_v5.core. -> guance.infrastructure.model.danks_v5.vendor.).

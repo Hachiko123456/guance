@@ -1540,3 +1540,252 @@ def test_bootstrap_clock_skew_writes_secret_free_diagnostic_log(
         if svc is not None:
             svc.close()
         ctrl.close()
+
+
+def test_bootstrap_missing_preset_logs_not_configured_and_updates_vm(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Missing emqx_preset.json must leave explicit diagnostic proof instead of silent None."""
+    monkeypatch.setenv("GUANCE_TRAINING_DATA", "0")
+    monkeypatch.setattr(bootstrap, "app_base_dir", lambda: tmp_path / "app_base")
+    paths = _make_paths(tmp_path / "inst_missing")
+    vm = _HeadlessViewModel()
+    ctrl = GuanceController(vm, paths=paths, accepted_host="127.0.0.1")
+    try:
+        svc = bootstrap._install_peer_sync(vm, paths, ctrl, env={})
+        assert svc is None
+        events = [item.get("event") for item in ctrl.log.recent]
+        assert "peer_sync_not_configured" in events
+        assert vm.peer_sync_snapshots
+        assert vm.peer_sync_snapshots[-1].get("configured") is False
+        assert vm.peer_sync_snapshots[-1].get("state") == "disabled"
+    finally:
+        ctrl.close()
+
+
+def test_diagnostics_export_peer_sync_stats_and_ephemeral_partner_hand_ui_projection(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Diagnostics manifest includes redacted peer_sync/offline_eval stats without leaking cards;
+    controller projects ephemeral partner hand to ViewModel and clears it on settlement."""
+    monkeypatch.setenv("GUANCE_TRAINING_DATA", "0")
+    broker = FakeMqttBroker()
+    cfg = _make_config()
+
+    class _PartnerTrackingViewModel(_HeadlessViewModel):
+        def __init__(self) -> None:
+            super().__init__()
+            self.partner_hand_updates: list[dict[str, Any]] = []
+
+        def apply_partner_hand(self, data: dict[str, Any]) -> None:
+            self.partner_hand_updates.append(dict(data))
+
+    vm_a = _PartnerTrackingViewModel()
+    vm_b = _PartnerTrackingViewModel()
+    paths_a = _make_paths(tmp_path / "proj_a")
+    paths_b = _make_paths(tmp_path / "proj_b")
+    events_a: dict[bytes, tuple[Any, ...]] = {}
+    events_b: dict[bytes, tuple[Any, ...]] = {}
+
+    ctrl_a = GuanceController(
+        vm_a, paths=paths_a, aggregate_parser=lambda p, _m: events_a[p], accepted_host="127.0.0.1"
+    )
+    ctrl_b = GuanceController(
+        vm_b, paths=paths_b, aggregate_parser=lambda p, _m: events_b[p], accepted_host="127.0.0.1"
+    )
+    svc_a, _ = _make_eval_peer(broker, _DEV_A, "PC-A", offline_eval=True)
+    svc_b, _ = _make_eval_peer(broker, _DEV_B, "PC-B", offline_eval=True)
+    coord_a = OfflineEvalSyncCoordinator(svc_a, ack_timeout_s=0.5, initial_backoff_s=0.05, max_backoff_s=0.2)
+    coord_b = OfflineEvalSyncCoordinator(svc_b, ack_timeout_s=0.5, initial_backoff_s=0.05, max_backoff_s=0.2)
+    ctrl_a.attach_peer_sync(svc_a)
+    ctrl_b.attach_peer_sync(svc_b)
+    ctrl_a.attach_offline_eval_sync(coord_a)
+    ctrl_b.attach_offline_eval_sync(coord_b)
+    seq_by_ctrl: dict[int, int] = {}
+
+    def _feed_local(ctrl: GuanceController, store: dict[bytes, tuple[Any, ...]], tag: bytes, evs: tuple[Any, ...]) -> None:
+        cur = seq_by_ctrl.get(id(ctrl), 0)
+        seq_by_ctrl[id(ctrl)] = cur + 1
+        store[tag] = evs
+        ctrl._on_frame(
+            SourceFrame(
+                host="127.0.0.1",
+                direction="server",
+                sequence=cur,
+                received_at=1_700_000_000.0 + cur,
+                payload=tag,
+                connection_id="c-proj",
+            )
+        )
+
+    try:
+        svc_a.start()
+        svc_b.start()
+        assert _wait_until(
+            lambda: svc_a.snapshot().state == "connected" and svc_b.snapshot().state == "connected",
+            timeout_s=2.0,
+        )
+
+        deck = full_deck()
+        hand_a = tuple(sorted(deck[0:27]))
+        hand_b = tuple(sorted(deck[54:81]))
+        _feed_local(ctrl_a, events_a, b"deal-a", (DealEvent(level=5, my_seat=-1, hand=hand_a),))
+        _feed_local(ctrl_b, events_b, b"deal-b", (DealEvent(level=5, my_seat=-1, hand=hand_b),))
+        _feed_local(ctrl_a, events_a, b"seat-a", (OwnSeatCandidateEvent(candidate_seat=0, candidate_seat_present=True, referenced_cards=hand_a),))
+        _feed_local(ctrl_b, events_b, b"seat-b", (OwnSeatCandidateEvent(candidate_seat=2, candidate_seat_present=True, referenced_cards=hand_b),))
+
+        assert _wait_until(
+            lambda: bool(vm_b.partner_hand_updates)
+            and vm_b.partner_hand_updates[-1].get("synced") is True
+            and tuple(sorted(vm_b.partner_hand_updates[-1].get("cards", ()))) == hand_a,
+            timeout_s=2.0,
+        )
+        assert vm_b.partner_hand_updates[-1]["visible"] is True
+        assert vm_b.partner_hand_updates[-1]["count"] == 27
+
+        # Export diagnostics ZIP: must expose redacted peer_sync & offline_eval_sync metadata,
+        # while strictly containing ZERO raw cards or secrets.
+        import json
+
+        diag_zip = tmp_path / "diag_with_sync.zip"
+        ctrl_b.log.export(diag_zip, status=ctrl_b._diagnostic_snapshot())
+        with zipfile.ZipFile(diag_zip, "r") as zf:
+            manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+            raw_text = zf.read("manifest.json").decode("utf-8") + zf.read("recent.jsonl").decode("utf-8")
+        assert manifest["status"]["peer_sync"]["configured"] is True
+        assert manifest["status"]["peer_sync"]["state"] == "connected"
+        assert manifest["status"]["peer_sync"]["peer_short_id"] == _DEV_A[:8]
+        assert manifest["status"]["offline_eval_sync"]["enabled"] is True
+        assert manifest["status"]["offline_eval_sync"]["rx_accepted_count"] >= 1
+        assert '"cards"' not in raw_text
+        assert _SECRET not in raw_text
+
+        # Settlement clears partner hand in ViewModel cleanly.
+        st_b = ctrl_b.session.state
+        assert st_b is not None
+        st_b.phase = "ended"
+        st_b.current_seat = None
+        st_b.remaining = [0, 0, 0, 0]
+        st_b.hand = set()
+        st_b._played_by_seat = [list(deck[0:27]), list(deck[27:54]), list(deck[54:81]), list(deck[81:108])]
+        st_b._played_public = set(deck)
+        st_b._finished = [0, 2, 1, 3]
+        _feed_local(
+            ctrl_b,
+            events_b,
+            b"settle-b",
+            (SettlementEvent(ranks_by_seat=(1, 3, 2, 4), remaining_hands=((), (), (), ())),),
+        )
+        assert vm_b.partner_hand_updates[-1]["visible"] is False
+        assert vm_b.partner_hand_updates[-1]["cards"] == []
+    finally:
+        coord_a.close()
+        coord_b.close()
+        svc_a.stop()
+        svc_b.stop()
+        ctrl_a.close()
+        ctrl_b.close()
+
+
+def test_bootstrap_peer_sync_room_hot_switch_persists_clears_stale_partner_and_diagnostic_log_survives_restart(
+    tmp_path: Path,
+) -> None:
+    import json
+    import zipfile
+    from guance.bootstrap import _install_peer_sync
+    from guance.config import load_preferences
+    from guance.diagnostics import DiagnosticLog
+    from guance.infrastructure.sync.e2ee import derive_room_id
+    from guance.infrastructure.sync.preset_store import save_peer_sync_preset
+
+    broker = FakeMqttBroker()
+
+    def _client_factory(cid: str, _cfg: PeerSyncConfig, lwt_t: str, lwt_p: bytes) -> FakeMqttClient:
+        return FakeMqttClient(broker, cid, lwt_t, lwt_p)
+
+    # 1. DiagnosticLog preloads prior run's tail across restart so post-restart export keeps history.
+    restart_logs = tmp_path / "restart_logs"
+    log1 = DiagnosticLog(restart_logs)
+    log1.write("autoplay_paused", level="WARNING", reason="ack_timeout", authorization="Bearer secret-token")
+    log1.write("peer_sync_started", message="room=abc123")
+    log1.close()
+
+    log2 = DiagnosticLog(restart_logs)
+    export_zip = tmp_path / "post_restart_diag.zip"
+    log2.export(export_zip, status={"phase": "idle"})
+    log2.close()
+    with zipfile.ZipFile(export_zip) as zf:
+        recent_lines = [
+            json.loads(line)
+            for line in zf.read("recent.jsonl").decode("utf-8").splitlines()
+            if line.strip()
+        ]
+    assert any(item.get("event") == "autoplay_paused" and item.get("reason") == "ack_timeout" for item in recent_lines)
+    assert all("secret-token" not in json.dumps(item, ensure_ascii=False) for item in recent_lines)
+
+    # 2. Bootstrap room hot-switch persists preference, preserves Room 1 backward compatibility,
+    #    supports Room 2 pairing & solo 'off', and rejects invalid room names cleanly.
+    class _RoomTrackingViewModel(_HeadlessViewModel):
+        def __init__(self) -> None:
+            super().__init__()
+            self.peer_sync_updates: list[dict[str, Any]] = []
+            self.partner_hand_updates: list[dict[str, Any]] = []
+
+        def apply_peer_sync(self, data: dict[str, Any]) -> None:
+            self.peer_sync_updates.append(dict(data))
+
+        def apply_partner_hand(self, data: dict[str, Any]) -> None:
+            self.partner_hand_updates.append(dict(data))
+
+    vm_a = _RoomTrackingViewModel()
+    vm_b = _RoomTrackingViewModel()
+    paths_a = _make_paths(tmp_path / "pc_a")
+    paths_b = _make_paths(tmp_path / "pc_b")
+    ctrl_a = GuanceController(vm_a, paths=paths_a, accepted_host="127.0.0.1")
+    ctrl_b = GuanceController(vm_b, paths=paths_b, accepted_host="127.0.0.1")
+    preset_cfg = _make_config()
+    save_peer_sync_preset(ctrl_a.paths["config_dir"] / "emqx_preset.json", preset_cfg, protection="plain")
+    save_peer_sync_preset(ctrl_b.paths["config_dir"] / "emqx_preset.json", preset_cfg, protection="plain")
+
+    env = {"GUANCE_OFFLINE_EVAL_SYNC": "1"}
+    svc_a = _install_peer_sync(vm_a, ctrl_a.paths, ctrl_a, env=env, mqtt_client_factory=_client_factory)
+    svc_b = _install_peer_sync(vm_b, ctrl_b.paths, ctrl_b, env=env, mqtt_client_factory=_client_factory)
+    assert svc_a is not None and svc_b is not None
+    try:
+        # Default Room 1 keeps original preset room_tag (backward compatible).
+        expected_room1 = derive_room_id(preset_cfg.e2ee_secret, preset_cfg.room_tag)
+        assert svc_a.snapshot().room_id == expected_room1
+        assert svc_a.snapshot().state == "connected"
+        assert vm_a.peer_sync_updates[-1]["room_choice"] == "1"
+        assert vm_a.peer_sync_updates[-1]["room_label"] == "1房"
+
+        # Invalid room tag rejected without dropping current connection.
+        assert svc_a.switch_room("bad room!") is False
+        assert vm_a.peer_sync_updates[-1].get("room_error")
+        assert svc_a.snapshot().state == "connected"
+
+        # Switch both A and B to Room 2 -> persists preference & reconnects in Room 2.
+        assert svc_a.switch_room("2") is True
+        assert load_preferences(ctrl_a.paths)["peer_sync_room"] == "2"
+        assert svc_a.snapshot().room_id == derive_room_id(preset_cfg.e2ee_secret, "2")
+        assert svc_a.snapshot().state == "waiting_peer"
+
+        assert svc_b.switch_room("2") is True
+        assert svc_a.snapshot().state == "connected"
+        assert svc_b.snapshot().state == "connected"
+        assert vm_a.peer_sync_updates[-1]["room_choice"] == "2"
+        assert vm_a.peer_sync_updates[-1]["room_label"] == "2房"
+
+        # Switch A to 'off' -> enters solo mode, disconnects cleanly, hides partner hand.
+        assert svc_a.switch_room("off") is True
+        assert load_preferences(ctrl_a.paths)["peer_sync_room"] == "off"
+        assert svc_a.configured is False
+        assert vm_a.peer_sync_updates[-1]["room_choice"] == "off"
+        assert vm_a.peer_sync_updates[-1]["room_label"] == "单机"
+        assert vm_a.peer_sync_updates[-1]["configured"] is True
+        assert svc_b.snapshot().state == "waiting_peer"
+    finally:
+        svc_a.stop()
+        svc_b.stop()
+        ctrl_a.close()
+        ctrl_b.close()

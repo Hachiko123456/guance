@@ -39,6 +39,7 @@ class PeerSyncService:
         self._snapshot_listeners: list[SnapshotCallback] = []
         self._command_handlers: dict[str, CommandCallback] = {}
         self._blob_handlers: dict[str, BlobCallback] = {}
+        self._room_switcher: Callable[[str], bool] | None = None
         self._closed = False
         if self._transport is not None:
             self._transport.set_callbacks(
@@ -90,25 +91,67 @@ class PeerSyncService:
             self._blob_handlers.pop(str(kind or "").strip(), None)
 
     def start(self) -> bool:
-        if self._transport is None:
-            self._handle_snapshot(self.snapshot())
-            return False
         with self._lock:
             if self._closed:
                 return False
-        return bool(self._transport.start())
+            transport = self._transport
+        if transport is None:
+            self._handle_snapshot(self.snapshot())
+            return False
+        return bool(transport.start())
+
+    def replace_transport(self, transport: PeerSyncTransport | None) -> bool:
+        """Hot-swap the underlying transport cleanly without dropping registered handlers."""
+        with self._lock:
+            if self._closed:
+                return False
+            old_transport = self._transport
+            self._transport = transport
+            if transport is not None:
+                transport.set_callbacks(
+                    on_snapshot=self._handle_snapshot,
+                    on_command=self._dispatch_command,
+                    on_blob=self._dispatch_blob,
+                )
+        if old_transport is not None and old_transport is not transport:
+            try:
+                old_transport.set_callbacks(on_snapshot=None, on_command=None, on_blob=None)
+            except Exception:
+                pass
+            try:
+                old_transport.stop()
+            except Exception:
+                pass
+        if transport is None:
+            self._handle_snapshot(self.snapshot())
+            return False
+        return bool(transport.start())
 
     def stop(self) -> None:
         with self._lock:
             self._closed = True
-        if self._transport is not None:
-            self._transport.stop()
+            transport = self._transport
+        if transport is not None:
+            transport.stop()
 
     def close(self) -> None:
         self.stop()
 
+    def set_room_switcher(self, switcher: Callable[[str], bool] | None) -> None:
+        with self._lock:
+            self._room_switcher = switcher
+
+    def switch_room(self, room_choice: str) -> bool:
+        with self._lock:
+            switcher = self._room_switcher
+            closed = self._closed
+        if closed or switcher is None:
+            return False
+        return bool(switcher(room_choice))
+
     def snapshot(self) -> PeerSyncSnapshot:
-        if self._transport is None:
+        transport = self._transport
+        if transport is None:
             return PeerSyncSnapshot(
                 configured=False,
                 enabled=False,
@@ -116,13 +159,14 @@ class PeerSyncService:
                 status_text="未配置双机通道",
                 tone="neutral",
             )
-        return self._transport.snapshot()
+        return transport.snapshot()
 
     def ping_peer(self, *, timeout_s: float = 5.0) -> PeerAck:
         """Run an end-to-end encrypted transport ping probe against the active peer."""
-        if self._transport is None:
+        transport = self._transport
+        if transport is None:
             return PeerAck(ack_msg_id="", sender_id="", ok=False, reason="not_configured")
-        return self._transport.ping_peer(timeout_s=timeout_s)
+        return transport.ping_peer(timeout_s=timeout_s)
 
     def send_command(
         self,
@@ -133,9 +177,10 @@ class PeerSyncService:
         wait_ack: bool = False,
         timeout_s: float = 5.0,
     ) -> PeerAck | None:
-        if self._transport is None:
+        transport = self._transport
+        if transport is None:
             raise PeerSyncError("peer_sync_not_configured")
-        return self._transport.send_command(
+        return transport.send_command(
             msg_type,
             payload,
             target_device_id=target_device_id,
@@ -152,9 +197,10 @@ class PeerSyncService:
         wait_ack: bool = True,
         timeout_s: float = 15.0,
     ) -> PeerAck | None:
-        if self._transport is None:
+        transport = self._transport
+        if transport is None:
             raise PeerSyncError("peer_sync_not_configured")
-        return self._transport.send_blob(
+        return transport.send_blob(
             kind,
             data,
             target_device_id=target_device_id,

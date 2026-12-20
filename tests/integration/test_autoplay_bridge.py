@@ -3071,3 +3071,324 @@ def test_autoplay_wechat_host_focus_recovery_fails_closed_on_negative_gates(
     finally:
         with closing(session):
             pass
+
+
+def test_autoplay_arm_returns_focus_taskbar_grace_and_preclick_occlusion_guard() -> None:
+    """Verify:
+    1. Arming auto-play while Guance is focused returns focus to verified game HWND.
+    2. Brief non-overlapping taskbar (Shell_TrayWnd) blur transitioning into Guance holds in
+       waiting_foreground instead of pausing; transitioning to an external app still pauses.
+    3. Pre-click occlusion by Guance's own window or external window blocks clicks with window_occluded.
+    """
+    _app = QApplication.instance() or QApplication([])
+    vm = GuanceViewModel()
+    source = FakeWindowSource()
+    source.current_hwnd = 555  # type: ignore[attr-defined]
+    clock_now = [time.monotonic()]
+    engine = AutoPlayEngine(clock=lambda: clock_now[0])
+    clicks: list[tuple[tuple[int, int], ...]] = []
+    events: list[tuple[str, dict]] = []
+    refocus_calls: list[int] = []
+    fg_hwnd = [777]  # starts focused on Guance's own window
+    occlusion_state = [(True, 555)]
+
+    reading = HandReading(
+        cards=(
+            VisibleCard("3S", True, (200, 315, 228, 370)),
+            VisibleCard("4H", False, (230, 340, 258, 395)),
+            VisibleCard("5C", False, (260, 340, 288, 395)),
+        )
+    )
+    buttons = ActionButtons(play_box=(540, 165, 660, 205), play_enabled=True, layout="lead")
+    ref = WindowRef(555, 42, (100, 50, 961, 534), 96, 1)
+
+    def _refocus(hwnd: int) -> bool:
+        refocus_calls.append(hwnd)
+        fg_hwnd[0] = hwnd
+        return True
+
+    def _describe_fg(fg: int, *, game_hwnd: int = 0) -> dict[str, object]:
+        if fg == 880:  # Windows taskbar Shell_TrayWnd (non-overlapping)
+            return {
+                "fg_is_zero": False,
+                "fg_exe": "explorer.exe",
+                "fg_class": "Shell_TrayWnd",
+                "fg_size": "1920x48",
+                "fg_same_pid": False,
+                "fg_overlaps_game": False,
+                "fg_minimized": False,
+                "fg_topmost": True,
+                "fg_has_title": False,
+                "fg_owned_by_game": False,
+                "summary": "fg=explorer.exe|cls=Shell_TrayWnd|sz=1920x48|topmost",
+            }
+        return {
+            "fg_is_zero": False,
+            "fg_exe": "chrome.exe",
+            "fg_class": "Chrome_WidgetWin_1",
+            "fg_size": "1200x800",
+            "fg_same_pid": False,
+            "fg_overlaps_game": True,
+            "fg_minimized": False,
+            "fg_topmost": False,
+            "fg_has_title": True,
+            "fg_owned_by_game": False,
+            "summary": "fg=chrome.exe|cls=Chrome_WidgetWin_1|overlap",
+        }
+
+    session = AutoPlaySession(
+        vm,
+        source,
+        engine,
+        type("HR", (), {"read": lambda self, _rgb: reading})(),
+        type("BD", (), {"detect": lambda self, _rgb: buttons})(),
+        lambda hwnd, gen, size: ref,
+        lambda pts, **_kw: clicks.append(tuple(pts)) or len(pts),
+        foreground_fn=lambda: fg_hwnd[0],
+        own_window_fn=lambda h: h == 777,
+        refocus_fn=_refocus,
+        describe_foreground_fn=_describe_fg,
+        point_occlusion_fn=lambda _pt, _h: occlusion_state[0],
+        clock_fn=lambda: clock_now[0],
+        event_callback=lambda ev, f: events.append((ev, dict(f))),
+    )
+    vm.attach_autoplay(session)
+    try:
+        dsrc, vw = _make_danks_source(session_id="s-ux4", game_id="g-ux4", state_version=1, request_id="r-ux4")
+        vm.apply_status({"running": True, "phase": "ready"})
+        vm.apply_observation({
+            "session_id": vw.session_id,
+            "game_id": vw.game_id,
+            "state_version": vw.state_version,
+            "phase": "active",
+            "level": vw.level,
+            "my_seat": 0,
+            "current_seat": 0,
+            "first_seat": 0,
+            "free_lead": True,
+            "seat_confirmed": True,
+            "hand": list(vw.hand),
+            "remaining": list(vw.remaining),
+            "history": [],
+        })
+        vm.apply_advice({
+            "session_id": vw.session_id,
+            "game_id": vw.game_id,
+            "state_version": vw.state_version,
+            "request_id": "r-ux4",
+            "status": "ready",
+            "provider": "danks_v3",
+            "_hand_review_source": dsrc,
+            "candidates": dsrc["result"]["candidates"],
+        })
+
+        # 1. Arming auto-play while Guance (777) holds focus hands focus back to 大掼蛋 (555).
+        session.set_enabled(True)
+        assert session.snapshot["enabled"] is True
+        assert refocus_calls == [555]
+        assert fg_hwnd[0] == 555
+
+        rgb = np.zeros((577, 948, 3), dtype=np.uint8)
+        clock_now[0] = max(clock_now[0], time.monotonic())
+
+        # 2. Taskbar (880) transient blur -> transitions cleanly into own window (777) -> waiting_foreground (no pause).
+        fg_hwnd[0] = 880
+        source.captured.emit((555, 1, 1, clock_now[0], rgb))
+        time.sleep(0.04)
+        clock_now[0] += 0.05
+        source.captured.emit((555, 1, 2, clock_now[0], rgb))
+        assert _wait_until(lambda: session.snapshot["phase"] == "waiting_foreground")
+        assert session.snapshot["enabled"] is True
+        assert clicks == []
+
+        fg_hwnd[0] = 777
+        clock_now[0] += 0.05
+        source.captured.emit((555, 1, 3, clock_now[0], rgb))
+        time.sleep(0.05)
+        assert session.snapshot["enabled"] is True
+        assert session.snapshot["phase"] == "waiting_foreground"
+
+        # 3. Return to game (555), but Guance's own topmost window (777) occludes click point -> window_occluded!
+        fg_hwnd[0] = 555
+        occlusion_state[0] = (False, 777)
+        clock_now[0] += 0.05
+        source.captured.emit((555, 1, 4, clock_now[0], rgb))
+        time.sleep(0.05)
+        clock_now[0] += 0.05
+        source.captured.emit((555, 1, 5, clock_now[0], rgb))
+        assert _wait_until(lambda: session.snapshot["phase"] == "paused")
+        assert session.snapshot["last_pause_reason"] == "window_occluded"
+        assert "贴靠大掼蛋旁" in str(session.snapshot["message"])
+        assert clicks == []
+        assert any(
+            ev == "autoplay_action" and f.get("error") == "window_occluded" and f.get("blocked_by_own_window") is True
+            for ev, f in events
+        )
+    finally:
+        with closing(session):
+            pass
+
+
+def test_autoplay_one_click_starts_capture_handles_consent_cancel_and_captain_bridge() -> None:
+    """Clicking AutoPlay while idle auto-starts capture & arms on ready; captain detection routes '换对手' vs '再来一局'."""
+    from PySide6.QtCore import QMetaObject, Qt
+    from guance.ports.vision import Scene
+
+    app = QApplication.instance() or QApplication([])
+    vm = GuanceViewModel()
+    source = FakeWindowSource()
+    clock_now = [max(3000.0, time.monotonic())]
+    engine = AutoPlayEngine(clock=lambda: clock_now[0])
+    clicks: list[tuple[tuple[int, int], ...]] = []
+    captain_signal_mode = ["teammate_not_captain"]
+    again_box = (488, 416, 605, 449)
+    switch_box = (231, 418, 349, 451)
+    team_scene = [
+        Scene(
+            "settlement",
+            button=again_box,
+            switch_button=switch_box,
+            reason="verified_team_settlement",
+        )
+    ]
+
+    class _CaptainSettlementDetector:
+        def detect_for_autoplay(self, rgb, *, cursor_pos=None):
+            return team_scene[0]
+
+        def detect_teammate_captain(self, rgb):
+            return captain_signal_mode[0]
+
+    start_requests: list[int] = []
+    vm.startRequested.connect(lambda: start_requests.append(1))
+    refocus_calls: list[int] = []
+    fg_hwnd = [555]
+    ref = WindowRef(555, 42, (100, 50, 1048, 627), 96, 1)
+
+    session = AutoPlaySession(
+        vm,
+        source,
+        engine,
+        type("HR", (), {"read": lambda self, _rgb: HandReading()})(),
+        type("BD", (), {"detect": lambda self, _rgb: ActionButtons()})(),
+        lambda hwnd, gen, size: ref,
+        lambda pts, **_kw: clicks.append(tuple(pts)) or len(pts),
+        settlement_detector=_CaptainSettlementDetector(),
+        hotkey_poll=lambda: False,
+        foreground_fn=lambda: fg_hwnd[0],
+        own_window_fn=lambda h: h == 777,
+        refocus_fn=lambda h: (refocus_calls.append(h), fg_hwnd.__setitem__(0, h), True)[-1],
+        clock_fn=lambda: clock_now[0],
+    )
+    session.set_continue_mode("continuous", 0)
+    vm.attach_autoplay(session)
+    qml_engine = create_ui(app, vm)
+    try:
+        root = qml_engine.rootObjects()[0]
+        toggle_btn = root.findChild(QObject, "autoplayToggleButton")
+        consent_dlg = root.findChild(QObject, "consentDialog")
+        cancel_btn = root.findChild(QObject, "cancelConsentButton")
+        assert toggle_btn is not None and consent_dlg is not None and cancel_btn is not None
+
+        def _click(item: QObject) -> None:
+            assert QMetaObject.invokeMethod(item, "click", Qt.ConnectionType.DirectConnection)
+
+        # 1. Idle with UNTRUSTED certificate -> clicking Auto queues pending_arm and opens ConsentDialog.
+        vm.apply_status({"phase": "idle", "running": False, "busy": False, "certificate_state": "missing"})
+        QCoreApplication.processEvents()
+        assert toggle_btn.property("enabled") is True
+        _click(toggle_btn)
+        QCoreApplication.processEvents()
+        assert session.snapshot["pending_arm"] is True
+        assert session.snapshot["enabled"] is False
+        assert start_requests == []
+        assert consent_dlg.property("visible") is True
+
+        # Rejecting/cancelling ConsentDialog immediately clears pending_arm with zero side effects.
+        _click(cancel_btn)
+        QCoreApplication.processEvents()
+        assert _wait_until(lambda: session.snapshot["pending_arm"] is False, timeout=1.0)
+        assert session.snapshot["enabled"] is False
+        assert start_requests == []
+
+        # 2. Idle with TRUSTED certificate -> clicking Auto emits startRequested and arms automatically when running=True.
+        vm.apply_status({"phase": "idle", "running": False, "busy": False, "certificate_state": "trusted"})
+        QCoreApplication.processEvents()
+        _click(toggle_btn)
+        QCoreApplication.processEvents()
+        assert session.snapshot["pending_arm"] is True
+        assert len(start_requests) == 1
+
+        # Capture error clears pending_arm cleanly.
+        vm.apply_status({"phase": "error", "running": False, "busy": False, "error_message": "port busy"})
+        QCoreApplication.processEvents()
+        assert session.snapshot["pending_arm"] is False
+        assert session.snapshot["enabled"] is False
+
+        # Retry 1-click Auto -> capture enters preparing then waiting (running=True) -> auto-arms!
+        _click(toggle_btn)
+        QCoreApplication.processEvents()
+        assert session.snapshot["pending_arm"] is True
+        assert len(start_requests) == 2
+        vm.apply_status({"phase": "preparing", "running": False, "busy": True})
+        QCoreApplication.processEvents()
+        assert session.snapshot["pending_arm"] is True
+        vm.apply_status({"phase": "waiting", "running": True, "busy": False})
+        QCoreApplication.processEvents()
+        assert session.snapshot["pending_arm"] is False
+        assert session.snapshot["enabled"] is True
+
+        # 3. End-to-end captain bridge: active game frames classify captain -> settlement clicks '换对手' (switch_button)!
+        vm.apply_observation({
+            "session_id": "s-cap-br",
+            "game_id": "g-cap-br-1",
+            "state_version": 2,
+            "phase": "active",
+            "level": 5,
+            "my_seat": 0,
+            "first_seat": 0,
+            "current_seat": 1,
+            "hand": list(range(0x11, 0x11 + 10)),
+            "remaining": [27, 27, 27, 27],
+            "history": [],
+            "seat_confirmed": True,
+        })
+        QCoreApplication.processEvents()
+        assert session.needs_frames() is True
+        rgb = np.zeros((577, 948, 3), dtype=np.uint8)
+        for seq in range(1, 5):
+            clock_now[0] = max(clock_now[0] + 0.05, time.monotonic())
+            source.captured.emit((555, 1, seq, clock_now[0], rgb))
+            time.sleep(0.04)
+        assert _wait_until(lambda: session.snapshot["detected_team_role"] == "captain")
+
+        vm.apply_observation({
+            "session_id": "s-cap-br",
+            "game_id": "g-cap-br-1",
+            "state_version": 80,
+            "phase": "settled",
+            "level": 5,
+            "my_seat": 0,
+            "first_seat": 0,
+            "current_seat": -1,
+            "hand": [],
+            "remaining": [0, 2, 0, 3],
+            "history": [],
+            "seat_confirmed": True,
+        })
+        QCoreApplication.processEvents()
+
+        # Emit 2 settlement frames separated by >=SETTLEMENT_SETTLE_SECONDS to trigger captain click on '换对手'.
+        source.captured.emit((555, 1, 10, clock_now[0], rgb))
+        time.sleep(0.06)
+        clock_now[0] += SETTLEMENT_SETTLE_SECONDS + 0.1
+        source.captured.emit((555, 1, 11, clock_now[0], rgb))
+        assert _wait_until(lambda: len(clicks) == 1, timeout=2.5)
+        sx, sy = clicks[0][0]
+        assert 100 + switch_box[0] <= sx <= 100 + switch_box[2]
+        assert 50 + switch_box[1] <= sy <= 50 + switch_box[3]
+        assert _wait_until(lambda: "换对手" in str(session.snapshot["message"]), timeout=1.5)
+    finally:
+        with closing(session):
+            qml_engine.deleteLater()
+            QCoreApplication.processEvents()

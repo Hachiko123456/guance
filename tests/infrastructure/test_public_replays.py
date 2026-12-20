@@ -301,3 +301,96 @@ def test_finalize_game_authoritative_started_at_overrides_stale_observe_timestam
     )
     doc = json.loads((tmp_path / "replays" / rel).read_text(encoding="utf-8"))
     assert doc["started_at"] == "2026-12-13T02:34:45+00:00"
+
+
+def test_observe_advice_persists_pre_history_len_and_whitelisted_decision_meta(tmp_path: Path) -> None:
+    rec = PublicReplayRecorder(tmp_path / "replays", device_id="dev-m0", device_name="PC")
+    hand = _sample_hand_27()
+    rec.observe_table(
+        {
+            "session_id": "s-m0",
+            "game_id": "game-0001",
+            "phase": "active",
+            "level": 2,
+            "my_seat": 0,
+            "first_seat": 0,
+            "hand": hand,
+            "history": [],
+        },
+        started_at="2026-12-18T01:00:00+00:00",
+    )
+    rec.observe_advice(
+        session_id="s-m0",
+        game_id="game-0001",
+        state_version=7,
+        trick=3,
+        is_free_lead=False,
+        hand_size=14,
+        pre_history_len=19,
+        model_id="danks-v5-p3-2-dual-shared-blade",
+        top1_kind="bomb",
+        top1_score=-0.42,
+        top1_top2_gap=-1.15,
+        decision_meta={
+            "route": "shared_v1_blade",
+            "use_shared_model": True,
+            "partner_reason": "reconciled_ok",
+            "partner_reconciled": True,
+            "blade_triggered": True,
+            "blade_name": "opp_urgent_le5",
+            "blade_overridden": True,
+            "fuse_tripped": False,
+            "rollouts": 24,
+            "ort_calls": 13,
+            "m_worlds_4p": 4,
+            "decision_backend": "cpu",
+            # Forbidden / non-whitelisted fields must be stripped silently
+            "partner_hand": [0x11, 0x12],
+            "partner_cards": "SA HA",
+            "opponent_hands": [0x21],
+            "cookie": "SECRET",
+        },
+    )
+    rel = rec.finalize_game(
+        {
+            "session_id": "s-m0",
+            "game_id": "game-0001",
+            "phase": "settled",
+            "level": 2,
+            "my_seat": 0,
+            "first_seat": 0,
+            "hand": hand,
+            "history": [],
+            "finish_ranks_by_seat": [1, 3, 2, 4],
+        },
+        started_at="2026-12-18T01:00:00+00:00",
+    )
+    doc = json.loads((tmp_path / "replays" / rel).read_text(encoding="utf-8"))
+    validate_public_replay_document(doc)
+    dec = doc["decisions"][0]
+    assert dec["pre_history_len"] == 19
+    assert dec["decision_meta"] == {
+        "route": "shared_v1_blade",
+        "use_shared_model": True,
+        "partner_reason": "reconciled_ok",
+        "partner_reconciled": True,
+        "blade_triggered": True,
+        "blade_name": "opp_urgent_le5",
+        "blade_overridden": True,
+        "fuse_tripped": False,
+        "rollouts": 24,
+        "ort_calls": 13,
+        "m_worlds_4p": 4,
+        "decision_backend": "cpu",
+    }
+    raw_text = json.dumps(doc, ensure_ascii=False)
+    assert "SECRET" not in raw_text
+    assert "partner_hand" not in raw_text
+    assert "partner_cards" not in raw_text
+
+    # Forbidden partner_hand / eval_obs keys must be rejected by validator
+    for bad_key in ("partner_hand", "partner_cards", "eval_obs", "partner_eval_obs"):
+        evil = json.loads(raw_text)
+        evil["decisions"][0][bad_key] = [0x11]
+        with pytest.raises(ValueError, match="forbidden private field"):
+            validate_public_replay_document(evil)

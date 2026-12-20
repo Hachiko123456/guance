@@ -28,7 +28,12 @@ SCHEMA_VERSION = CANONICAL_PUBLIC_STATE_SCHEMA_VERSION
 _METADATA_KEYS = frozenset({"provider", "model_version", "action_version", "strategy", "test_only",
                             "backend", "runtime", "model_sha256", "legacy",
                             "score_kind", "input_contract", "output_contract",
-                            "wire_input_contract", "wire_output_contract"})
+                            "wire_input_contract", "wire_output_contract",
+                            "route", "use_shared_model", "partner_reason", "partner_reconciled",
+                            "blade_triggered", "blade_name", "blade_overridden", "fuse_tripped",
+                            "rollouts", "ort_calls", "m_worlds_4p", "decision_backend",
+                            "fast_table_ok", "fast_table_fail_code",
+                            "belief_used", "belief_postgate", "belief_k_1t", "belief_p_1t"})
 
 class ModelLifecycleState(str, Enum):
     UNSELECTED = "unselected"
@@ -607,6 +612,100 @@ class DeclaredFacts:
                    **value_fields)
 
 
+_PARTNER_EVAL_PHASES = frozenset({"deal", "playing", "ended"})
+_PARTNER_EVAL_FIELDS = frozenset({
+    "cards", "seat", "phase", "match_id", "level",
+    "rev", "first_seat", "deal_ts", "local_deal_ts",
+})
+
+
+@dataclass(frozen=True, slots=True)
+class PartnerEvalObservationWire:
+    """Ephemeral in-memory / worker-IPC teammate observation for offline-eval dual models.
+
+    NEVER included in ``CanonicalPublicGameView``, ``DeclaredFacts``,
+    ``DiagnosticLog``, ``guance.db``, ``hand_cases``, ``training_data``,
+    or diagnostic exports.
+    """
+
+    cards: tuple[int, ...] = field(repr=False)
+    seat: int
+    phase: str
+    match_id: str | None = None
+    level: int | None = None
+    rev: int | None = None
+    first_seat: int | None = None
+    deal_ts: float | None = None
+    local_deal_ts: float | None = None
+
+    def validate(self) -> None:
+        if (not isinstance(self.cards, (tuple, list))
+                or len(self.cards) > 27
+                or not all(_card(c) for c in self.cards)
+                or len(set(self.cards)) != len(self.cards)):
+            raise ModelContractError("MODEL_INPUT_INVALID")
+        if not _integer(self.seat, 0, 3):
+            raise ModelContractError("MODEL_INPUT_INVALID")
+        if not isinstance(self.phase, str) or self.phase not in _PARTNER_EVAL_PHASES:
+            raise ModelContractError("MODEL_INPUT_INVALID")
+        if self.match_id is not None and not _identity(self.match_id):
+            raise ModelContractError("MODEL_INPUT_INVALID")
+        if self.level is not None and not _integer(self.level, 1, 13):
+            raise ModelContractError("MODEL_INPUT_INVALID")
+        if self.rev is not None and not _integer(self.rev, 0, 2**63 - 1):
+            raise ModelContractError("MODEL_INPUT_INVALID")
+        if self.first_seat is not None and not _integer(self.first_seat, 0, 3):
+            raise ModelContractError("MODEL_INPUT_INVALID")
+        for ts in (self.deal_ts, self.local_deal_ts):
+            if ts is not None:
+                if type(ts) not in (int, float) or not math.isfinite(float(ts)) or float(ts) < 0.0:
+                    raise ModelContractError("MODEL_INPUT_INVALID")
+
+    def to_dict(self) -> dict[str, Any]:
+        self.validate()
+        data: dict[str, Any] = {
+            "cards": list(self.cards),
+            "seat": self.seat,
+            "phase": self.phase,
+        }
+        if self.match_id is not None:
+            data["match_id"] = self.match_id
+        if self.level is not None:
+            data["level"] = self.level
+        if self.rev is not None:
+            data["rev"] = self.rev
+        if self.first_seat is not None:
+            data["first_seat"] = self.first_seat
+        if self.deal_ts is not None:
+            data["deal_ts"] = float(self.deal_ts)
+        if self.local_deal_ts is not None:
+            data["local_deal_ts"] = float(self.local_deal_ts)
+        return data
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "PartnerEvalObservationWire":
+        if (not isinstance(data, dict)
+                or "cards" not in data or "seat" not in data or "phase" not in data
+                or set(data) - _PARTNER_EVAL_FIELDS):
+            raise ModelContractError("MODEL_INPUT_INVALID")
+        raw_cards = data["cards"]
+        if not isinstance(raw_cards, (tuple, list)):
+            raise ModelContractError("MODEL_INPUT_INVALID")
+        wire = cls(
+            cards=tuple(raw_cards),
+            seat=data["seat"],
+            phase=data["phase"],
+            match_id=data.get("match_id"),
+            level=data.get("level"),
+            rev=data.get("rev"),
+            first_seat=data.get("first_seat"),
+            deal_ts=data.get("deal_ts"),
+            local_deal_ts=data.get("local_deal_ts"),
+        )
+        wire.validate()
+        return wire
+
+
 @dataclass(frozen=True, slots=True)
 class PublicRecommendationRequestV2:
     """Public recommendation request carrying versioned declaration facts.
@@ -614,17 +713,24 @@ class PublicRecommendationRequestV2:
     The view bytes and identity semantics are identical to
     ``PublicRecommendationRequest``; providers that do not declare
     ``DeclaredFacts.v1`` support never receive the facts member (legacy
-    wire behavior is byte-identical).
+    wire behavior is byte-identical). Ephemeral ``partner_eval_obs`` is
+    forwarded only to advisors that explicitly declare
+    ``supports_partner_eval_obs = True`` and is never persisted.
     """
 
     identity: RequestIdentity
     view: "CanonicalPublicGameView"
     declared_facts: DeclaredFacts
+    partner_eval_obs: PartnerEvalObservationWire | None = None
 
     def validate(self) -> None:
         if type(self.identity) is not RequestIdentity:
             raise ModelContractError("MODEL_INPUT_INVALID")
         self.declared_facts.validate_for_view(self.view)
+        if self.partner_eval_obs is not None:
+            if not isinstance(self.partner_eval_obs, PartnerEvalObservationWire):
+                raise ModelContractError("MODEL_INPUT_INVALID")
+            self.partner_eval_obs.validate()
 
 
 # Backward-compatible name for the public request; the union is explicit and tagged.
@@ -1032,7 +1138,17 @@ def public_model_metadata(metadata: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(metadata, Mapping):
         raise ModelContractError("MODEL_OUTPUT_INVALID")
     return {key: value for key, value in metadata.items()
-            if key in _MODEL_METADATA and (type(value) is bool or _identity(value))}
+            if key in _MODEL_METADATA and (
+                type(value) is bool
+                or (type(value) is int and 0 <= value <= 1_000_000)
+                or (
+                    key == "belief_p_1t"
+                    and type(value) is float
+                    and math.isfinite(value)
+                    and 0.0 <= value <= 1.0
+                )
+                or _identity(value)
+            )}
 
 
 @dataclass(frozen=True, slots=True)

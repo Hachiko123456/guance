@@ -561,17 +561,37 @@ class EmqxMqttTransport:
                     )
                     wait_fn = getattr(info, "wait_for_publish", None)
                     if callable(wait_fn):
-                        wait_fn(timeout=1.5)
+                        wait_fn(timeout=1.0)
                 except Exception:
                     pass
-            try:
-                client.disconnect()
-            except Exception:
-                pass
-            try:
-                client.loop_stop()
-            except Exception:
-                pass
+
+            def _teardown_client() -> None:
+                try:
+                    client.disconnect()
+                except Exception:
+                    pass
+                try:
+                    client.loop_stop()
+                except Exception:
+                    pass
+
+            teardown = threading.Thread(
+                target=_teardown_client,
+                name="guance-peer-sync-stop",
+                daemon=True,
+            )
+            teardown.start()
+            teardown.join(timeout=1.5)
+            if teardown.is_alive():
+                sock_fn = getattr(client, "socket", None)
+                if callable(sock_fn):
+                    try:
+                        sock = sock_fn()
+                        if sock is not None:
+                            sock.close()
+                    except Exception:
+                        pass
+                teardown.join(timeout=0.3)
         self._emit_snapshot()
 
     def _on_connect(self, client: Any, _userdata: Any, _flags: Any, reason_code: Any, _props: Any = None) -> None:

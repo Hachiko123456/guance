@@ -16,18 +16,7 @@
 - [`OFFLINE_DELIVERY.md`](OFFLINE_DELIVERY.md) / [`GPU_INFERENCE.md`](GPU_INFERENCE.md)：离线包审计、`--frozen-smoke` 与设备策略矩阵；
 - `scripts/verify_autoplay_readiness.py`：真机事故图多宽度/亚像素抗抖动、本地抓包回放与 OBS 影子回放六道就绪门禁。
 
-## 历史阶段方案与交付记录归档索引
+## 现行边界与历史记录说明
 
-以下文档记录了各功能阶段立项评审或当次离线交付时的历史快照（保持原路径不变以维护历史验收报告的相对引用完整性；**涉及现行产品范围、默认路径与安全红线时，一律以根目录 [`AGENTS.md`](../AGENTS.md)、[`PROJECT_STATUS.md`](PROJECT_STATUS.md) 和 [`ARCHITECTURE.md`](ARCHITECTURE.md) 为准**）：
-
-- **手牌核对与案例复算阶段记录**：
-  - [一期离线发布说明](HAND_REVIEW_PHASE1_RELEASE.md)
-  - [二期执行规格](HAND_REVIEW_PHASE2.md) / [二期离线发布说明](HAND_REVIEW_PHASE2_RELEASE.md)
-  - [2026-11-27 包与样例复查记录](HAND_REVIEW_RECHECK_20261127.md)
-  - [回放诊断规划草稿](HAND_REVIEW_REPLAY_DIAGNOSTICS_PLAN.md)
-- **续局与自动出牌早期立项/交付快照**：
-  - [结算自动续局方案](AUTO_REMATCH_PLAN.md) / [结算自动续局离线交付记录](AUTO_REMATCH_RELEASE.md)
-  - [自动出牌早期立项与资料核查方案](AUTO_PLAY_PLAN.md)
-- **训练数据与历史模型架构评审**：
-  - [自动训练数据验收记录](TRAINING_DATA_ACCEPTANCE.md)
-  - `docs/acceptance/` 目录下的早期模型平台与 Top-10 选择器集成评估文档。
+- 涉及现行产品范围、默认路径与安全红线时，一律以根目录 [`AGENTS.md`](../AGENTS.md)、[`PROJECT_STATUS.md`](PROJECT_STATUS.md) 与 [`ARCHITECTURE.md`](ARCHITECTURE.md) 为准。
+- 全流程分级验收命令与离线打包复验步骤见 [`FULL_VERIFICATION_WORKFLOW.md`](FULL_VERIFICATION_WORKFLOW.md)；近期任务验收映射见 [`agent/STATE.md`](agent/STATE.md)。早期历史阶段草稿已精简清理（如需溯源可查 Git 历史）。

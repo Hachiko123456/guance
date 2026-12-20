@@ -270,6 +270,49 @@ def test_scoped_capture_preserves_unsupported_network_settings(tmp_path, setting
         service.close()
 
 
+def test_scoped_capture_existing_pac_message_distinguishes_loopback_and_sanitizes_secrets(tmp_path):
+    loopback_original = ProxySnapshot(
+        enabled=False,
+        auto_config_url="http://127.0.0.1:54321/guance-secret-path.pac?token=xyz",
+    )
+    proxy_local = InMemoryProxyBackend(loopback_original)
+    service_local = _scoped_service(tmp_path / "local", proxy_local, FakeCapture([]))
+    try:
+        res_local = service_local.start()
+        assert res_local["error_code"] == "PROXY_ROUTING_UNSUPPORTED"
+        msg_local = res_local["message"]
+        assert "使用设置脚本" in msg_local
+        assert "http://127.0.0.1:54321" in msg_local
+        assert "残留" in msg_local
+        assert "修复网络" in msg_local
+        assert "guance-secret-path" not in msg_local
+        assert "token=xyz" not in msg_local
+        assert proxy_local.current == loopback_original and proxy_local.writes == 0
+    finally:
+        service_local.close()
+
+    external_original = ProxySnapshot(
+        enabled=False,
+        auto_config_url="https://alice:topsecret@corp.example:8443/private.pac?key=999",
+    )
+    proxy_ext = InMemoryProxyBackend(external_original)
+    service_ext = _scoped_service(tmp_path / "ext", proxy_ext, FakeCapture([]))
+    try:
+        res_ext = service_ext.start()
+        assert res_ext["error_code"] == "PROXY_ROUTING_UNSUPPORTED"
+        msg_ext = res_ext["message"]
+        assert "使用设置脚本" in msg_ext
+        assert "https://corp.example:8443" in msg_ext
+        assert "手动" in msg_ext
+        assert "alice" not in msg_ext
+        assert "topsecret" not in msg_ext
+        assert "private.pac" not in msg_ext
+        assert "key=999" not in msg_ext
+        assert proxy_ext.current == external_original and proxy_ext.writes == 0
+    finally:
+        service_ext.close()
+
+
 def test_wininet_pac_snapshot_ignores_stale_url_when_pac_flag_is_disabled() -> None:
     from guance.infrastructure.windows.proxy import _WinInetPac
 

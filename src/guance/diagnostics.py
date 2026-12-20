@@ -39,15 +39,51 @@ def redact(value: Any, key: str='') -> Any:
     return type(value).__name__
 
 
+_PRELOAD_TAIL_BYTES = 512 * 1024
+
+
+def _load_recent_from_disk(log_path: Path, *, limit: int = 300) -> list[dict[str, Any]]:
+    """Bounded tail preload of prior structured logs so post-restart exports retain context."""
+    if not log_path.is_file():
+        return []
+    try:
+        size = log_path.stat().st_size
+        if size <= 0:
+            return []
+        with log_path.open('rb') as stream:
+            truncated_head = size > _PRELOAD_TAIL_BYTES
+            if truncated_head:
+                stream.seek(size - _PRELOAD_TAIL_BYTES)
+            raw = stream.read()
+    except OSError:
+        return []
+    lines = raw.decode('utf8', errors='replace').splitlines()
+    if truncated_head and lines:
+        lines = lines[1:]
+    items: deque[dict[str, Any]] = deque(maxlen=limit)
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            obj = json.loads(stripped)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            items.append(redact(obj))
+    return list(items)
+
+
 class DiagnosticLog:
     def __init__(self, directory: Path, *, max_bytes: int=8*1024*1024, backups: int=4):
         directory.mkdir(parents=True,exist_ok=True)
         self.directory=directory
-        self.recent:deque[dict[str,Any]]=deque(maxlen=300)
+        log_path = directory/'guance.jsonl'
+        self.recent:deque[dict[str,Any]]=deque(_load_recent_from_disk(log_path, limit=300), maxlen=300)
         self._lock=RLock()
         self._logger=logging.getLogger(f'guance.{id(self)}')
         self._logger.setLevel(logging.DEBUG);self._logger.propagate=False
-        handler=RotatingFileHandler(directory/'guance.jsonl',maxBytes=max_bytes,backupCount=backups,encoding='utf8')
+        handler=RotatingFileHandler(log_path,maxBytes=max_bytes,backupCount=backups,encoding='utf8')
         handler.setFormatter(logging.Formatter('%(message)s'))
         self._logger.addHandler(handler)
 

@@ -10,6 +10,10 @@ Rectangle {
     property bool split: false
     property string roundSummary: ""
     property bool activeTurn: false
+    property bool showDuoToggle: false
+    property bool duoModeEnabled: false
+    property bool duoModeActive: false
+    signal duoToggleClicked()
     readonly property var guandanBaseRanks: [1, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2]
     readonly property var fallbackLabels: ({
         1: "A", 2: "2", 3: "3", 4: "4", 5: "5", 6: "6", 7: "7",
@@ -73,13 +77,85 @@ Rectangle {
 
         RowLayout {
             Layout.fillWidth: true
-            spacing: 7
+            spacing: counterRoot.compact ? 5 : 7
             Text {
                 text: "记牌器"
                 color: Theme.ink
                 font.family: Theme.family
                 font.pixelSize: counterRoot.split && !counterRoot.compact ? 13 : 11
                 font.weight: Font.DemiBold
+            }
+            Button {
+                id: duoToggleBtn
+                objectName: "cardCounterDuoButton"
+                visible: counterRoot.showDuoToggle
+                checkable: true
+                checked: counterRoot.duoModeEnabled
+                hoverEnabled: true
+                focusPolicy: Qt.StrongFocus
+                padding: 0
+                topPadding: 0
+                bottomPadding: 0
+                leftPadding: counterRoot.compact ? 6 : 7
+                rightPadding: counterRoot.compact ? 6 : 7
+                implicitHeight: counterRoot.compact ? 16 : 20
+                implicitWidth: duoBtnRow.implicitWidth + leftPadding + rightPadding
+                Layout.preferredHeight: implicitHeight
+                Layout.alignment: Qt.AlignVCenter
+                Accessible.role: Accessible.CheckBox
+                Accessible.name: counterRoot.duoModeEnabled
+                    ? (counterRoot.duoModeActive ? "双排记牌已生效，仅记对手未出牌" : "双排记牌已开启，等待同步队友手牌")
+                    : "切换为双排记牌，仅记对手未出牌"
+                Accessible.checked: counterRoot.duoModeEnabled
+                contentItem: RowLayout {
+                    id: duoBtnRow
+                    spacing: counterRoot.compact ? 3 : 4
+                    Rectangle {
+                        Layout.preferredWidth: counterRoot.compact ? 5 : 6
+                        Layout.preferredHeight: counterRoot.compact ? 5 : 6
+                        Layout.alignment: Qt.AlignVCenter
+                        radius: Layout.preferredWidth / 2
+                        color: !counterRoot.duoModeEnabled ? Theme.faint
+                             : (counterRoot.duoModeActive ? Theme.accent : Theme.amber)
+                        Behavior on color { ColorAnimation { duration: 120 } }
+                    }
+                    Text {
+                        Layout.alignment: Qt.AlignVCenter
+                        text: "双排"
+                        color: !counterRoot.duoModeEnabled ? Theme.muted
+                             : (counterRoot.duoModeActive ? Theme.accent : Theme.amber)
+                        font.family: Theme.family
+                        font.pixelSize: counterRoot.compact ? 9 : 10
+                        font.weight: counterRoot.duoModeEnabled ? Font.DemiBold : Font.Medium
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                }
+                background: Rectangle {
+                    radius: Theme.radiusPill
+                    color: duoToggleBtn.down ? Theme.inset
+                         : !counterRoot.duoModeEnabled
+                            ? (duoToggleBtn.hovered ? Theme.surfaceHover : Theme.inset)
+                            : (counterRoot.duoModeActive ? Theme.accentSoft : Theme.amberSoft)
+                    border.width: duoToggleBtn.visualFocus ? 1.5 : 1
+                    border.color: duoToggleBtn.visualFocus ? Theme.accent
+                                : !counterRoot.duoModeEnabled
+                                    ? (duoToggleBtn.hovered ? Theme.line : Theme.lineSubtle)
+                                    : (counterRoot.duoModeActive
+                                       ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.55)
+                                       : Qt.rgba(Theme.amber.r, Theme.amber.g, Theme.amber.b, 0.55))
+                    Behavior on color { ColorAnimation { duration: 120 } }
+                }
+                ToolTip.visible: hovered
+                ToolTip.delay: 300
+                ToolTip.text: !counterRoot.duoModeEnabled
+                    ? "双排记牌（当前关闭）：开启后仅展示对手未出牌，不记队友手牌（仅改展示）"
+                    : (counterRoot.duoModeActive
+                       ? "双排记牌已生效：当前仅展示两名对手未出牌（已扣除队友手牌，仅改展示）"
+                       : "双排记牌已开启：等待双机同步队友手牌，当前暂显示三家外剩（仅改展示）")
+                onClicked: {
+                    counterRoot.duoToggleClicked()
+                    checked = Qt.binding(function() { return counterRoot.duoModeEnabled })
+                }
             }
             Rectangle {
                 visible: counterRoot.split && counterRoot.roundSummary !== ""
@@ -106,7 +182,14 @@ Rectangle {
             Item { visible: !counterRoot.split || counterRoot.roundSummary === ""; Layout.fillWidth: true }
             RowLayout {
                 spacing: 4
-                Text { text: "外剩"; color: Theme.faint; font.family: Theme.family; font.pixelSize: counterRoot.compact ? 10 : 11 }
+                Text {
+                    objectName: "cardCounterTotalLabel"
+                    text: counterRoot.duoModeActive ? "敌剩" : "外剩"
+                    color: counterRoot.duoModeActive ? Theme.accent : Theme.faint
+                    font.family: Theme.family
+                    font.pixelSize: counterRoot.compact ? 10 : 11
+                    font.weight: counterRoot.duoModeActive ? Font.DemiBold : Font.Normal
+                }
                 Text {
                     objectName: "cardCounterTotal"
                     text: counterRoot.entries.length === 0 && counterRoot.split ? "—" : String(counterRoot.unseenTotal)
@@ -290,10 +373,13 @@ Rectangle {
                     }
 
                     Accessible.role: Accessible.StaticText
-                    Accessible.name: cellData.label + "，" + (remainingValue < 0 ? "等待同步" : "外面剩余 " + remainingValue) + (cellData.isLevel ? "，级牌" : "")
+                    Accessible.name: cellData.label + "，" + (remainingValue < 0 ? "等待同步" : (counterRoot.duoModeActive ? "对手剩余 " : "外面剩余 ") + remainingValue) + (cellData.isLevel ? "，级牌" : "")
                     ToolTip.visible: counterMouse.containsMouse && remainingValue >= 0
-                    ToolTip.text: cellData.label + "：外剩 " + remainingValue + "（手牌 " + (cellData.inHand || 0) + " · 已出 " + (cellData.played || 0) + "）"
-                        + (counterCell.bombRisk ? " · 潜在炸弹风险" : "")
+                    ToolTip.text: counterRoot.duoModeActive
+                        ? (cellData.label + "：敌剩 " + remainingValue + "（手牌 " + (cellData.inHand || 0) + " · 队友 " + (cellData.partnerInHand || 0) + " · 已出 " + (cellData.played || 0) + "）"
+                           + (counterCell.bombRisk ? " · 对手潜在炸弹风险" : ""))
+                        : (cellData.label + "：外剩 " + remainingValue + "（手牌 " + (cellData.inHand || 0) + " · 已出 " + (cellData.played || 0) + "）"
+                           + (counterCell.bombRisk ? " · 潜在炸弹风险" : ""))
                     ToolTip.delay: 350
                     MouseArea { id: counterMouse; anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.NoButton }
                 }

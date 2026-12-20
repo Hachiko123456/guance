@@ -51,8 +51,10 @@ from guance.infrastructure.model.danks_v4.provider import (
 )
 from guance.infrastructure.model.danks_v4.vendor import schema as v4_schema
 from guance.infrastructure.model.danks_v5.provider import (
+    DANKS_V5_DUAL_SHARED_BLADE_CONTRACT,
     DANKS_V5_ENCODING_VERSION,
     DANKS_V5_PROVIDER,
+    DanksV5Provider,
 )
 from guance.infrastructure.model.errors import ModelBackendError
 from guance.infrastructure.model.manifest import load_bundle
@@ -63,6 +65,8 @@ EXIT_CANCELLED = 130
 DEFAULT_CATALOG_ROOT = ROOT / "local_data" / "models" / "catalog"
 DEFAULT_ACTIVE_MODEL_FILE = ROOT / "local_data" / "models" / "active_model.json"
 DEFAULT_MODELS_ROOT = ROOT / "local_data" / "models"
+DEFAULT_EMQX_PRESET_FILE = ROOT / "local_data" / "config" / "emqx_preset.json"
+DEFAULT_MODEL_HUB_PRESET_FILE = ROOT / "local_data" / "config" / "model_hub.json"
 FORBIDDEN_CATALOG_ROOT = (ROOT / "data" / "models" / "catalog").resolve()
 DEFAULT_DANKS_RUNS_DIRS = (
     Path(r"D:\project\DanKS\runs"),
@@ -625,13 +629,23 @@ def inspect_onnx_bundle(bundle_path: Path) -> tuple[ExportStepResult, str, str]:
 
     try:
         if provider == DANKS_V5_PROVIDER:
-            from guance.infrastructure.model.danks_v5.onnx_runtime import load_onnx_v5_model
+            if bundle.manifest.runtime_contract == DANKS_V5_DUAL_SHARED_BLADE_CONTRACT:
+                advisor = DanksV5Provider().create(bundle, requested_device="cpu")
+                try:
+                    advisor.load()
+                finally:
+                    advisor.close()
+                family_label = (
+                    f"DanKS v5 Dual-Shared Blade ONNX ({bundle.manifest.model_version or DANKS_V5_ENCODING_VERSION})"
+                )
+            else:
+                from guance.infrastructure.model.danks_v5.onnx_runtime import load_onnx_v5_model
 
-            load_onnx_v5_model(
-                bundle.artifact_path,
-                expected_sha256=bundle.manifest.artifact_sha256,
-            )
-            family_label = f"DanKS v5 ONNX ({bundle.manifest.model_version or DANKS_V5_ENCODING_VERSION})"
+                load_onnx_v5_model(
+                    bundle.artifact_path,
+                    expected_sha256=bundle.manifest.artifact_sha256,
+                )
+                family_label = f"DanKS v5 ONNX ({bundle.manifest.model_version or DANKS_V5_ENCODING_VERSION})"
         elif provider == DANKS_V4_PROVIDER:
             from guance.infrastructure.model.danks_v4.onnx_runtime import load_onnx_v4_model
 
@@ -1052,19 +1066,28 @@ def default_archive_path(
     model_id: str,
     archive_fmt: str,
     root: Path = ROOT,
+    build_timestamp: str | None = None,
 ) -> Path | None:
     if archive_fmt == "none":
         return None
     version = _project_version(root)
     safe_id = sanitize_identifier(model_id, fallback="danks-onnx", max_len=80)
-    return (dist_dir / f"Guance-{version}-{safe_id}-win64.{archive_fmt}").resolve()
+    now_local = datetime.now()
+    if build_timestamp is None:
+        date_tag = now_local.strftime("%Y%m%d")
+        time_tag = now_local.strftime("%H%M")
+        stamp = time_tag if safe_id.endswith(f"-{date_tag}") else f"{date_tag}-{time_tag}"
+    else:
+        stamp = sanitize_identifier(build_timestamp, fallback=now_local.strftime("%Y%m%d-%H%M"), max_len=24)
+    return (dist_dir / f"Guance-{version}-{safe_id}-{stamp}-win64.{archive_fmt}").resolve()
 
 
 def build_release_command(
     *,
-    bundle_dir: Path,
+    bundle_dir: Path | None,
     model_id: str,
     extra_catalog_bundles: Sequence[Path] = (),
+    no_bundled_models: bool = False,
     rules_source: Path | None = None,
     native_dir: Path | None = None,
     exclude_capture_runtime: bool = False,
@@ -1076,6 +1099,7 @@ def build_release_command(
     work_dir: Path | None = None,
     clean: bool = False,
     emqx_preset: Path | None = None,
+    model_hub_preset: Path | None = None,
     root: Path = ROOT,
     python_exe: str = sys.executable,
 ) -> tuple[list[str], Path, Path | None]:
@@ -1087,18 +1111,24 @@ def build_release_command(
         str(root / "scripts" / "build_release.py"),
         "--profile",
         "danks-onnx",
-        "--catalog-bundle",
-        str(bundle_dir.resolve()),
     ]
-    seen_bundles = {bundle_dir.resolve()}
-    for extra in extra_catalog_bundles:
-        resolved_extra = Path(extra).resolve()
-        if resolved_extra in seen_bundles:
-            continue
-        if not resolved_extra.is_dir():
-            raise PackError(f"附加模型目录不存在：{resolved_extra}")
-        seen_bundles.add(resolved_extra)
-        cmd.extend(["--catalog-bundle", str(resolved_extra)])
+    if no_bundled_models:
+        if extra_catalog_bundles:
+            raise PackError("--no-bundled-models 瘦包模式不能同时指定 --extra-catalog-bundle。")
+        cmd.append("--no-bundled-models")
+    else:
+        if bundle_dir is None:
+            raise PackError("非瘦包模式必须提供已校验的 ONNX 模型目录。")
+        cmd.extend(["--catalog-bundle", str(bundle_dir.resolve())])
+        seen_bundles = {bundle_dir.resolve()}
+        for extra in extra_catalog_bundles:
+            resolved_extra = Path(extra).resolve()
+            if resolved_extra in seen_bundles:
+                continue
+            if not resolved_extra.is_dir():
+                raise PackError(f"附加模型目录不存在：{resolved_extra}")
+            seen_bundles.add(resolved_extra)
+            cmd.extend(["--catalog-bundle", str(resolved_extra)])
 
     if not include_legacy_model:
         cmd.append("--exclude-legacy-model")
@@ -1121,6 +1151,8 @@ def build_release_command(
         cmd.append("--clean")
     if emqx_preset is not None:
         cmd.extend(["--emqx-preset", str(Path(emqx_preset).resolve())])
+    if model_hub_preset is not None:
+        cmd.extend(["--model-hub-preset", str(Path(model_hub_preset).resolve())])
 
     cmd.extend(["--dist-archive", dist_archive])
     archive_path: Path | None = None
@@ -1146,6 +1178,7 @@ def run_frozen_smoke_checks(
     packaged_bundle_name: str,
     expected_model_id: str,
     expected_provider: str,
+    no_bundled_models: bool = False,
     capture_runtime: bool = False,
     capture_backend: str = "go",
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
@@ -1155,7 +1188,11 @@ def run_frozen_smoke_checks(
     if not exe_path.is_file():
         raise PackError(f"打包输出缺少 Guance.exe：{exe_path}")
     packaged_bundle = package_dir / "_internal" / "data" / "models" / "catalog" / packaged_bundle_name
-    if not packaged_bundle.is_dir():
+    if no_bundled_models:
+        stray_onnx = [p for p in package_dir.rglob("*.onnx") if p.is_file()]
+        if stray_onnx:
+            raise PackError(f"瘦包模式意外包含 .onnx 权重文件：{[str(p) for p in stray_onnx[:3]]}")
+    elif not packaged_bundle.is_dir():
         raise PackError(f"打包输出缺少模型目录：{packaged_bundle}")
     had_local_data = (package_dir / "local_data").exists()
 
@@ -1223,60 +1260,82 @@ def run_frozen_smoke_checks(
                 smoke_status = str(report_data.get("status") or "passed")
                 if smoke_status != "passed":
                     raise PackError(f"冻结 --frozen-smoke 报告状态异常：{smoke_status}")
+                if not no_bundled_models:
+                    catalog_seed = report_data.get("catalog_seed")
+                    if isinstance(catalog_seed, dict):
+                        seeded_bundles = list(catalog_seed.get("seeded") or [])
+                        skipped_bundles = dict(catalog_seed.get("skipped") or {})
+                        if packaged_bundle_name not in seeded_bundles:
+                            raise PackError(
+                                f"冻结 --frozen-smoke 未能释放内置模型包 {packaged_bundle_name} 到运行目录！"
+                                f"（seeded={seeded_bundles}, skipped={skipped_bundles}）"
+                            )
+                        seeded_manifest = (
+                            Path(isolated_data) / "models" / "catalog" / packaged_bundle_name / "manifest.json"
+                        )
+                        if not seeded_manifest.is_file():
+                            raise PackError(
+                                f"冻结 --frozen-smoke 声称已释放 {packaged_bundle_name}，但缺少文件：{seeded_manifest}"
+                            )
             except json.JSONDecodeError as exc:
                 raise PackError(f"冻结 --frozen-smoke 报告 JSON 损坏：{exc}") from exc
 
-        # 3. --model-worker cold load probe on packaged ONNX bundle
-        worker_proc = runner(
-            [
-                str(exe_path),
-                "--model-worker",
-                "--model-bundle",
-                str(packaged_bundle),
-                "--threads",
-                "2",
-                "--device",
-                "cpu",
-            ],
-            cwd=package_dir,
-            env=env,
-            input="",
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=60,
-            check=False,
-        )
-        if worker_proc.returncode != 0:
-            raise PackError(
-                f"冻结 Guance.exe --model-worker 加载模型失败（exit={worker_proc.returncode}）："
-                f"{(worker_proc.stdout or worker_proc.stderr or '').strip()[-800:]}"
+        # 3. --model-worker cold load probe on packaged ONNX bundle (skipped in thin mode)
+        if no_bundled_models:
+            actual_model_id = "remote-thin"
+            actual_provider = "remote_hub"
+            actual_runtime = "onnx"
+        else:
+            worker_proc = runner(
+                [
+                    str(exe_path),
+                    "--model-worker",
+                    "--model-bundle",
+                    str(packaged_bundle),
+                    "--threads",
+                    "2",
+                    "--device",
+                    "cpu",
+                ],
+                cwd=package_dir,
+                env=env,
+                input="",
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+                check=False,
             )
-        loaded_meta: dict[str, Any] | None = None
-        for line in (worker_proc.stdout or "").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                msg = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if msg.get("type") == "loaded" and isinstance(msg.get("metadata"), dict):
-                loaded_meta = msg["metadata"]
-                break
-        if loaded_meta is None:
-            raise PackError(
-                f"冻结 --model-worker 未返回 loaded 事件：{(worker_proc.stdout or '').strip()[-500:]}"
-            )
-        actual_provider = str(loaded_meta.get("provider") or "")
-        actual_runtime = str(loaded_meta.get("runtime") or "")
-        actual_model_id = str(loaded_meta.get("model_id") or expected_model_id)
-        if actual_provider != expected_provider or actual_runtime != "onnx":
-            raise PackError(
-                f"冻结 --model-worker 加载元数据不匹配："
-                f"provider={actual_provider!r} (expected {expected_provider!r}), runtime={actual_runtime!r}"
-            )
+            if worker_proc.returncode != 0:
+                raise PackError(
+                    f"冻结 Guance.exe --model-worker 加载模型失败（exit={worker_proc.returncode}）："
+                    f"{(worker_proc.stdout or worker_proc.stderr or '').strip()[-800:]}"
+                )
+            loaded_meta: dict[str, Any] | None = None
+            for line in (worker_proc.stdout or "").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if msg.get("type") == "loaded" and isinstance(msg.get("metadata"), dict):
+                    loaded_meta = msg["metadata"]
+                    break
+            if loaded_meta is None:
+                raise PackError(
+                    f"冻结 --model-worker 未返回 loaded 事件：{(worker_proc.stdout or '').strip()[-500:]}"
+                )
+            actual_provider = str(loaded_meta.get("provider") or "")
+            actual_runtime = str(loaded_meta.get("runtime") or "")
+            actual_model_id = str(loaded_meta.get("model_id") or expected_model_id)
+            if actual_provider != expected_provider or actual_runtime != "onnx":
+                raise PackError(
+                    f"冻结 --model-worker 加载元数据不匹配："
+                    f"provider={actual_provider!r} (expected {expected_provider!r}), runtime={actual_runtime!r}"
+                )
 
         # 4. Optional capture helper executable probe
         capture_helper_version = ""
@@ -1486,7 +1545,28 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--emqx-preset",
         type=Path,
         default=None,
-        help="可选：将本地 EMQX 预设文件封装为 0 配置便携预设打入绿色版 config/emqx_preset.json（绝不提交 Git）。",
+        help="可选：将指定 EMQX 预设文件封装为 0 配置便携预设打入绿色版 config/emqx_preset.json（默认自动检测 local_data/config/emqx_preset.json；绝不提交 Git）。",
+    )
+    parser.add_argument(
+        "--no-emqx-preset",
+        action="store_true",
+        help="禁用自动检测与内置 local_data/config/emqx_preset.json（打不含双机加密通道的纯单机包）。",
+    )
+    parser.add_argument(
+        "--no-bundled-models",
+        action="store_true",
+        help="瘦包模式：不把 164MB 模型权重打进 Guance.exe，仅打包运行时，首次启动自动从云端模型源同步。",
+    )
+    parser.add_argument(
+        "--model-hub-preset",
+        type=Path,
+        default=None,
+        help="可选：将指定 model_hub.json 封装为便携加密配置打入绿色版 config/model_hub.json（默认自动检测 local_data/config/model_hub.json；绝不提交 Git）。",
+    )
+    parser.add_argument(
+        "--no-model-hub-preset",
+        action="store_true",
+        help="禁用自动检测与内置 local_data/config/model_hub.json。",
     )
     parser.add_argument(
         "--clean",
@@ -1523,6 +1603,54 @@ def _is_onnx_bundle_target(path: Path | None) -> bool:
     return path.is_dir() or (path.is_file() and path.name.lower() == "manifest.json")
 
 
+def resolve_emqx_preset(
+    explicit: Path | None,
+    *,
+    disable: bool = False,
+    default_path: Path | None = None,
+) -> tuple[Path | None, str]:
+    """Resolve optional EMQX preset to bundle into release ``config/emqx_preset.json``.
+
+    Returns ``(resolved_path_or_none, mode)`` where ``mode`` is one of
+    ``"explicit"``, ``"auto"``, ``"disabled"``, or ``"missing"``.
+    """
+    if disable and explicit is not None:
+        raise PackError("--emqx-preset 与 --no-emqx-preset 互斥，请勿同时指定。")
+    if disable:
+        return None, "disabled"
+    if explicit is not None:
+        candidate = Path(explicit).expanduser().resolve()
+        if not candidate.is_file():
+            raise PackError(f"指定的 EMQX 预设文件不存在：{candidate}")
+        return candidate, "explicit"
+    fallback = DEFAULT_EMQX_PRESET_FILE if default_path is None else Path(default_path)
+    if fallback.is_file():
+        return fallback.resolve(), "auto"
+    return None, "missing"
+
+
+def resolve_model_hub_preset(
+    explicit: Path | None,
+    *,
+    disable: bool = False,
+    default_path: Path | None = None,
+) -> tuple[Path | None, str]:
+    """Resolve optional remote model hub config to bundle into ``config/model_hub.json``."""
+    if disable and explicit is not None:
+        raise PackError("--model-hub-preset 与 --no-model-hub-preset 互斥，请勿同时指定。")
+    if disable:
+        return None, "disabled"
+    if explicit is not None:
+        candidate = Path(explicit).expanduser().resolve()
+        if not candidate.is_file():
+            raise PackError(f"指定的云端模型配置文件不存在：{candidate}")
+        return candidate, "explicit"
+    fallback = DEFAULT_MODEL_HUB_PRESET_FILE if default_path is None else Path(default_path)
+    if fallback.is_file():
+        return fallback.resolve(), "auto"
+    return None, "missing"
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     _configure_stdio_utf8()
     args = _parse_args(argv)
@@ -1538,6 +1666,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         mode_flags = sum(
             1
             for active in (
+                bool(args.no_bundled_models),
                 bool(args.use_active),
                 direct_onnx_target is not None,
                 args.pt is not None or pt_positional is not None,
@@ -1545,12 +1674,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             if active
         )
         if mode_flags > 1:
-            raise PackError("--use-active、--onnx-bundle 与 --pt/位置参数三者互斥，请只指定一种模型来源。")
-        if args.export_only and (args.use_active or direct_onnx_target is not None):
-            raise PackError("--export-only 仅适用于 .pt 权重导出模式，不能与 --use-active 或 --onnx-bundle 同时使用。")
+            raise PackError("--no-bundled-models、--use-active、--onnx-bundle 与 --pt/位置参数互斥，请只指定一种模式。")
+        if args.export_only and (args.use_active or direct_onnx_target is not None or args.no_bundled_models):
+            raise PackError("--export-only 仅适用于 .pt 权重导出模式，不能与 --use-active、--onnx-bundle 或 --no-bundled-models 同时使用。")
 
+        use_thin_mode = bool(args.no_bundled_models)
         use_direct_onnx = bool(args.use_active or direct_onnx_target is not None)
-        _print_banner("ONNX -> Guance.exe" if use_direct_onnx else ".pt -> ONNX -> Guance.exe")
+        banner_mode = (
+            "Thin Client (No Bundled Models) -> Guance.exe"
+            if use_thin_mode
+            else ("ONNX -> Guance.exe" if use_direct_onnx else ".pt -> ONNX -> Guance.exe")
+        )
+        _print_banner(banner_mode)
 
         info: PtCheckpointInfo | None = None
         identity: BundleIdentity | None = None
@@ -1558,8 +1693,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         danks_v4_root: Path | None = None
         model_provider = ""
         model_family_label = ""
+        effective_bundle_dir: Path | None = None
+        effective_model_id = "thin-remote"
 
-        if use_direct_onnx:
+        if use_thin_mode:
+            model_provider = "remote_hub"
+            model_family_label = "Thin Client (云端增量同步，不内置模型权重)"
+            print("\n[1/3] 瘦包模式：跳过内置 ONNX 模型权重，保留本地 ONNX Runtime 与规则引擎。")
+        elif use_direct_onnx:
             if args.use_active:
                 print(f"\n[1/4] 读取并校验当前已激活的 ONNX 模型：{DEFAULT_ACTIVE_MODEL_FILE}")
                 reusable, model_provider, model_family_label = resolve_active_onnx_bundle()
@@ -1638,7 +1779,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         build_cmd: list[str] | None = None
         eff_dist: Path | None = None
         archive_path: Path | None = None
+        effective_emqx_preset: Path | None = None
+        emqx_preset_mode = "disabled"
+        effective_model_hub_preset: Path | None = None
+        model_hub_preset_mode = "disabled"
         if not args.export_only:
+            effective_emqx_preset, emqx_preset_mode = resolve_emqx_preset(
+                args.emqx_preset,
+                disable=bool(args.no_emqx_preset),
+            )
+            effective_model_hub_preset, model_hub_preset_mode = resolve_model_hub_preset(
+                args.model_hub_preset,
+                disable=bool(args.no_model_hub_preset),
+            )
             if not args.exclude_capture_runtime:
                 rules_source = discover_rules_source(
                     args.danks_rules_source,
@@ -1649,6 +1802,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 bundle_dir=effective_bundle_dir,
                 model_id=effective_model_id,
                 extra_catalog_bundles=args.extra_catalog_bundle,
+                no_bundled_models=use_thin_mode,
                 rules_source=rules_source,
                 native_dir=args.danks_native_dir,
                 exclude_capture_runtime=bool(args.exclude_capture_runtime),
@@ -1659,10 +1813,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 dist_dir=args.dist_dir,
                 work_dir=args.work_dir,
                 clean=bool(args.clean),
-                emqx_preset=args.emqx_preset,
+                emqx_preset=effective_emqx_preset,
+                model_hub_preset=effective_model_hub_preset,
             )
 
-        if not use_direct_onnx:
+        if not use_direct_onnx and not use_thin_mode:
             print(f"      目标目录包：{effective_model_id} -> {effective_bundle_dir}")
             if reusable is not None:
                 print("      ONNX 策略 ：检测到同源已校验 ONNX 包，将直接复用（加 --force-export 可强制重导）")
@@ -1671,6 +1826,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"      ONNX 策略 ：全新导出并过 PyTorch vs ONNX 严格对拍门禁（weights/{identity.artifact_name}）")
         if rules_source is not None:
             print(f"      规则目录  ：{rules_source}")
+        if not args.export_only:
+            if effective_emqx_preset is not None:
+                tag = "自动检测本机预设" if emqx_preset_mode == "auto" else "显式指定"
+                print(f"      双机预设  ：{tag} -> 封装为绿色版 config/emqx_preset.json（不含 device.json）")
+            elif emqx_preset_mode == "disabled":
+                print("      双机预设  ：已通过 --no-emqx-preset 跳过（纯单机包）")
+            else:
+                print("      双机预设  ：[提示] 未检测到 local_data/config/emqx_preset.json，本次绿色包未内置双机通道")
+            if effective_model_hub_preset is not None:
+                hub_tag = "自动检测本机配置" if model_hub_preset_mode == "auto" else "显式指定"
+                print(f"      云端模型源：{hub_tag} -> 封装为绿色版 config/model_hub.json（便携加密）")
+            elif model_hub_preset_mode == "disabled":
+                print("      云端模型源：已通过 --no-model-hub-preset 跳过")
+            elif use_thin_mode:
+                print("      云端模型源：[提示] 瘦包模式未检测到 local_data/config/model_hub.json，发布后需放置配置文件才能自动拉取模型")
         if eff_dist is not None:
             print(f"      程序输出  ：{eff_dist / 'Guance' / 'Guance.exe'}")
         if archive_path is not None:
@@ -1679,7 +1849,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.dry_run:
             plan = {
                 "dry_run": True,
-                "mode": "active_onnx" if args.use_active else ("onnx_bundle" if use_direct_onnx else "pt"),
+                "mode": (
+                    "thin_no_bundled_models"
+                    if use_thin_mode
+                    else ("active_onnx" if args.use_active else ("onnx_bundle" if use_direct_onnx else "pt"))
+                ),
+                "no_bundled_models": use_thin_mode,
                 "pt_info": (
                     {
                         **asdict(info),
@@ -1690,11 +1865,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ),
                 "provider": model_provider,
                 "model_id": effective_model_id,
-                "bundle_dir": str(effective_bundle_dir),
+                "bundle_dir": str(effective_bundle_dir) if effective_bundle_dir is not None else None,
                 "reusable_onnx": reusable is not None,
+                "emqx_preset_mode": emqx_preset_mode,
+                "emqx_preset_included": effective_emqx_preset is not None,
+                "model_hub_preset_mode": model_hub_preset_mode,
+                "model_hub_preset_included": effective_model_hub_preset is not None,
                 "export_command": (
                     None
-                    if (reusable is not None or info is None or identity is None)
+                    if (use_thin_mode or reusable is not None or info is None or identity is None)
                     else build_export_command(
                         info=info,
                         identity=identity,
@@ -1703,7 +1882,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         no_fixtures=bool(args.no_fixtures),
                     )
                 ),
-                "activate_local": (not args.no_activate) and (not args.use_active),
+                "activate_local": (not use_thin_mode) and (not args.no_activate) and (not args.use_active),
                 "build_command": build_cmd,
                 "archive_path": str(archive_path) if archive_path is not None else None,
             }
@@ -1719,7 +1898,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
 
         # Step 3: Export or reuse verified ONNX bundle
-        if use_direct_onnx:
+        export_res: ExportStepResult | None = None
+        activated = False
+        if use_thin_mode:
+            pass
+        elif use_direct_onnx:
             assert reusable is not None
             export_res = reusable
             activated = False
@@ -1778,8 +1961,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         # Step 5: Build standalone Guance.exe (+ .7z / .zip)
         assert build_cmd is not None and eff_dist is not None
-        build_step_label = "[3/4]" if use_direct_onnx else "[4/5]"
-        smoke_step_label = "[4/4]" if use_direct_onnx else "[5/5]"
+        build_step_label = "[2/3]" if use_thin_mode else ("[3/4]" if use_direct_onnx else "[4/5]")
+        smoke_step_label = "[3/3]" if use_thin_mode else ("[4/4]" if use_direct_onnx else "[5/5]")
         print(f"\n{build_step_label} 正在运行 scripts/build_release.py 构建独立绿色版 Guance.exe...", flush=True)
         sys.stdout.flush()
         sys.stderr.flush()
@@ -1795,12 +1978,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.no_smoke:
             print(f"\n{smoke_step_label} 已跳过冻结包冒烟自检（--no-smoke）。")
         else:
-            print(f"\n{smoke_step_label} 正在对新打包的 Guance.exe 执行冻结冒烟与模型冷加载自检...")
+            print(f"\n{smoke_step_label} 正在对新打包的 Guance.exe 执行冻结冒烟自检...")
             smoke_res = run_frozen_smoke_checks(
                 package_dir=package_dir,
-                packaged_bundle_name=export_res.bundle_dir.name,
-                expected_model_id=export_res.model_id,
+                packaged_bundle_name=(export_res.bundle_dir.name if export_res is not None else ""),
+                expected_model_id=(export_res.model_id if export_res is not None else "remote-thin"),
                 expected_provider=model_provider,
+                no_bundled_models=use_thin_mode,
                 capture_runtime=not args.exclude_capture_runtime,
                 capture_backend=args.capture_backend,
             )
@@ -1823,9 +2007,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         if info is not None:
             print(f"源权重 (.pt)  ：{info.path}")
         print(f"模型家族      ：{model_family_label}")
-        print(f"ONNX 模型包   ：{export_res.bundle_dir} ({'复用/已有' if export_res.reused else '新导出'})")
-        print(f"ONNX 大小     ：{_format_mb(export_res.artifact_bytes)} | SHA-256={export_res.artifact_sha256[:16]}...")
-        print(f"本地默认激活  ：{'已激活' if activated else '保持不变'}")
+        if export_res is not None:
+            print(f"ONNX 模型包   ：{export_res.bundle_dir} ({'复用/已有' if export_res.reused else '新导出'})")
+            print(f"ONNX 大小     ：{_format_mb(export_res.artifact_bytes)} | SHA-256={export_res.artifact_sha256[:16]}...")
+            print(f"本地默认激活  ：{'已激活' if activated else '保持不变'}")
+        else:
+            print("内置模型权重  ：无（瘦包模式，启动自动从云端模型源同步）")
         print(f"绿色版程序    ：{package_dir / 'Guance.exe'}")
         print(f"绿色版目录大小：{_format_mb(dir_bytes)} ({dir_files} 个文件)")
         if archive_path is not None and archive_path.is_file():

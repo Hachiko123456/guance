@@ -107,7 +107,7 @@ Rectangle {
                   ? (String(card.cardData.rank || "").length >= 2 ? 9 : 11)
                   : (String(card.cardData.rank || "").length >= 2 ? 12 : (card.spineWidth >= 18 ? 15 : 13))))
             : card.dense
-                ? Math.max(8, Math.min(17, Math.floor(card.width * (card.cardData.joker ? 0.38 : (String(card.cardData.rank || "").length >= 2 ? 0.44 : 0.52)))))
+                ? Math.max(8, Math.min(card.width >= 44 ? 22 : 18, Math.floor(card.width * (card.cardData.joker ? (card.width >= 44 ? 0.27 : 0.34) : (String(card.cardData.rank || "").length >= 2 ? 0.42 : 0.48)))))
                 : card.cardData.joker ? (card.mini ? 10 : card.compact ? 11 : 17)
                 : card.publicPlay ? 13 : card.mini ? 15 : card.compact ? 18 : 28
         font.weight: Font.Bold
@@ -134,7 +134,7 @@ Rectangle {
                ? (card.height < 42 ? 8 : 10)
                : (card.height < 42 ? 9 : (card.spineWidth >= 18 ? 13 : 11)))
             : card.dense
-                ? Math.max(8, Math.min(18, Math.floor(card.height * 0.45)))
+                ? Math.max(8, Math.min(card.height >= 60 ? 28 : 20, Math.floor(card.height * 0.42)))
                 : card.publicPlay ? 16 : card.mini ? 18 : card.compact ? 25 : 44
         color: card.cardInk
         opacity: card.overlapped ? 0.96 : (card.tiny ? 0.95 : 0.88)
@@ -178,16 +178,16 @@ Rectangle {
         visible: !card.overlapped && card.cardData.wild && (!card.dense || card.width >= 26)
         anchors.right: parent.right
         anchors.top: parent.top
-        anchors.margins: card.dense ? 2 : (card.compact ? 3 : 5)
-        width: card.dense ? 12 : 15
-        height: card.dense ? 12 : 15
+        anchors.margins: card.dense ? (card.width >= 44 ? 3 : 2) : (card.compact ? 3 : 5)
+        width: card.dense ? (card.width >= 44 ? 15 : 12) : 15
+        height: card.dense ? (card.width >= 44 ? 15 : 12) : 15
         radius: 3
         color: "#E3A336"
         Text {
             anchors.centerIn: parent
             text: "配"
             font.family: Theme.family
-            font.pixelSize: card.dense ? 8 : 9
+            font.pixelSize: card.dense ? (card.width >= 44 ? 9 : 8) : 9
             font.bold: true
             color: "#1B1306"
         }

@@ -37,7 +37,7 @@
    .\.venv\Scripts\python.exe -m guance --case-batch <case1.zip> --case-batch-report <report.json>
    ```
 
-各阶段详细验收记录见 [一期发布记录](HAND_REVIEW_PHASE1_RELEASE.md)、[二期规格](HAND_REVIEW_PHASE2.md)、[二期发布记录](HAND_REVIEW_PHASE2_RELEASE.md) 与 [1127 复查记录](HAND_REVIEW_RECHECK_20261127.md)。
+各阶段现行验收标准与全流程检查命令见 [`ACCEPTANCE_STANDARD.md`](ACCEPTANCE_STANDARD.md) 与 [`FULL_VERIFICATION_WORKFLOW.md`](FULL_VERIFICATION_WORKFLOW.md)。
 
 ## 开发验证
 

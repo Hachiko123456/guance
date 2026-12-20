@@ -248,7 +248,7 @@ class RematchSession(QObject):
             self._source.remove_demand_predicate(self.needs_frames)
         self._timer.stop()
         self._engine.set_running(False)
-        self._worker.join()
+        self._worker.join(timeout=1.5)
         self._engine.close()
 
 

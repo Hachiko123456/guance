@@ -383,6 +383,42 @@ def test_team_waiting_ready_screen_returns_playing_not_exit_scene():
     assert scene.reason == "team_waiting_ready"
 
 
+def test_detect_teammate_captain_badge_separates_captain_non_captain_and_non_table():
+    """Top-center teammate avatar '队长' ribbon classifies teammate_captain vs teammate_not_captain cleanly."""
+    # 1. Live green felt + captain_badge ribbon -> teammate_captain (even without 'teammate' label, e.g. '剩2张').
+    teammate_cap = np.full((648, 1152, 3), (26, 152, 128), np.uint8)
+    _paste_template(teammate_cap, "captain_badge")
+    assert DETECTOR.detect_teammate_captain(teammate_cap) == "teammate_captain"
+
+    # 2. Live green felt + 'teammate' anchor (dx=4, dy=-7) + NO captain ribbon -> teammate_not_captain (self is captain in duo).
+    self_cap = np.full((648, 1152, 3), (26, 152, 128), np.uint8)
+    _paste_template(self_cap, "teammate", dx=4, dy=-7)
+    assert DETECTOR.detect_teammate_captain(self_cap) == "teammate_not_captain"
+
+    # 3. Live felt with NO 'teammate' anchor and NO captain ribbon -> unknown (never guesses without anchor proof).
+    bare_felt = np.full((648, 1152, 3), (26, 152, 128), np.uint8)
+    assert DETECTOR.detect_teammate_captain(bare_felt) == "unknown"
+
+    # 4. Bright non-felt settlement/popup surface -> unknown.
+    non_felt = np.full((648, 1152, 3), (220, 232, 245), np.uint8)
+    _paste_template(non_felt, "captain_badge")
+    assert DETECTOR.detect_teammate_captain(non_felt) == "unknown"
+
+    # 5. Verify real local duo incident frames when present on this machine.
+    inc_dir = Path("local_data/diagnostics/autoplay_incidents")
+    for fname, expected in (
+        ("20261217-221120-pause_outside_virtual_screen-game-0001-v7-001.jpg", "teammate_not_captain"),
+        ("20261217-221205-pause_window_not_foreground-game-0001-v15-002.jpg", "teammate_not_captain"),
+        ("20261218-031002-turn_wait_stalled-game-0011-v64-002.jpg", "teammate_captain"),
+        ("20261218-040327-turn_wait_stalled-game-0030-v71-003.jpg", "teammate_captain"),
+        ("20261219-021500-pause_selection_failed-game-0018-v28-001.jpg", "teammate_captain"),
+    ):
+        p = inc_dir / fname
+        if p.is_file():
+            real_rgb = cv2.cvtColor(cv2.imread(str(p)), cv2.COLOR_BGR2RGB)
+            assert DETECTOR.detect_teammate_captain(real_rgb) == expected, fname
+
+
 @pytest.mark.skipif(os.environ.get("GUANCE_REMATCH_SWEEP") != "1",
                     reason="explicit 4 Hz chronological replay of private OBS files")
 @pytest.mark.parametrize("index", range(6))

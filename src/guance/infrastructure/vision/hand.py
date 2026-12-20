@@ -165,7 +165,23 @@ def _paper_extent(paper):
 
 
 def _card_rows(paper, left, right):
+    # Count only true top-edge first hits per column inside the hand band:
+    # cards sit side-by-side horizontally (never stacked vertically), so once a
+    # column has >=2 consecutive card-surface rows above y, any subsequent dark->
+    # white edge (such as the bottom stroke of printed '5' glyphs across 5 raised
+    # bomb cards at y=341) is internal ink rather than an unraised card's top edge.
+    band_top = max(1, HOME_TOP - 32)
+    band_bot = min(paper.shape[0], HOME_TOP + 8)
     transitions = (paper[1:, left:right] & ~paper[:-1, left:right]).sum(1)
+    if band_bot > band_top + 2:
+        sub = paper[band_top:band_bot, left:right]
+        two_row_solid = np.zeros_like(sub)
+        two_row_solid[1:] = sub[1:] & sub[:-1]
+        covered_above = np.zeros_like(sub)
+        covered_above[1:] = np.maximum.accumulate(two_row_solid[:-1], axis=0)
+        first_hit = sub & ~paper[band_top - 1 : band_bot - 1, left:right] & ~covered_above
+        transitions = transitions.copy()
+        transitions[band_top - 1 : band_bot - 1] = first_hit.sum(1)
     rows = []
     # Real unraised rows sit at HOME_TOP..HOME_TOP+3 (341..344 across all rooms);
     # keep home_lo at HOME_TOP - 2 (339) so an all-raised primary-room endgame

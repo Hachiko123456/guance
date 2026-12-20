@@ -53,6 +53,10 @@ _FORBIDDEN_REPLAY_KEYS = frozenset({
     "opponent_hands",
     "hidden_hands",
     "private_hands",
+    "partner_hand",
+    "partner_cards",
+    "eval_obs",
+    "partner_eval_obs",
     "nicknames",
     "player_names",
     "openid",
@@ -63,7 +67,49 @@ _FORBIDDEN_REPLAY_KEYS = frozenset({
     "private_key",
     "ca_key",
 })
+_SAFE_DECISION_META_KEYS = frozenset({
+    "route",
+    "use_shared_model",
+    "partner_reason",
+    "partner_reconciled",
+    "blade_triggered",
+    "blade_name",
+    "blade_overridden",
+    "fuse_tripped",
+    "rollouts",
+    "ort_calls",
+    "m_worlds_4p",
+    "decision_backend",
+    "fast_table_ok",
+    "fast_table_fail_code",
+    "belief_used",
+    "belief_postgate",
+    "belief_k_1t",
+    "belief_p_1t",
+})
 _BOMB_COMBO_TYPES = frozenset({8, 9, 10, 11})
+
+
+def sanitize_decision_meta(raw: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Filter per-turn inference metadata to strictly non-sensitive scalar keys."""
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, Any] = {}
+    for key in _SAFE_DECISION_META_KEYS:
+        if key not in raw:
+            continue
+        val = raw.get(key)
+        if type(val) is bool:
+            out[key] = val
+        elif type(val) is int and 0 <= val <= 1_000_000:
+            out[key] = val
+        elif type(val) is float and 0.0 <= val <= 100.0:
+            out[key] = round(val, 4)
+        elif isinstance(val, str):
+            text = val.strip()[:64]
+            if text and all(ch.isalnum() or ch in "._:-" for ch in text):
+                out[key] = text
+    return out
 
 
 def _utc_now() -> str:
@@ -487,6 +533,7 @@ class PublicReplayRecorder:
         trick: int = 0,
         is_free_lead: bool = False,
         hand_size: int = 0,
+        pre_history_len: int | None = None,
         model_id: str = "",
         model_version: str = "",
         model_sha256: str = "",
@@ -497,6 +544,7 @@ class PublicReplayRecorder:
         top1_kind: str = "",
         top1_score: float | None = None,
         top1_top2_gap: float | None = None,
+        decision_meta: Mapping[str, Any] | None = None,
     ) -> None:
         sid = str(session_id or "").strip()
         gid = str(game_id or "").strip()
@@ -515,6 +563,8 @@ class PublicReplayRecorder:
             entry["trick"] = max(0, int(trick or 0))
             entry["is_free_lead"] = bool(is_free_lead)
             entry["hand_size"] = max(0, int(hand_size or 0))
+            if isinstance(pre_history_len, int) and not isinstance(pre_history_len, bool) and pre_history_len >= 0:
+                entry["pre_history_len"] = int(pre_history_len)
             if model_id:
                 entry["model_id"] = str(model_id).strip()[:128]
             entry["advice_status"] = str(advice_status or "ready")[:32]
@@ -534,6 +584,9 @@ class PublicReplayRecorder:
                 if isinstance(first, Mapping):
                     entry["top1_cards"] = list(first.get("cards") or [])
                     entry["top1_labels"] = list(first.get("labels") or [])
+            safe_meta = sanitize_decision_meta(decision_meta)
+            if safe_meta:
+                entry["decision_meta"] = safe_meta
 
     def observe_autoplay_event(self, event: str, payload: Mapping[str, Any] | None) -> None:
         if not isinstance(payload, Mapping):

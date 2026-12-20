@@ -81,7 +81,7 @@ def default_model_path(paths: dict[str, Path]) -> Path:
 
 
 def load_preferences(paths: dict[str, Path]) -> dict[str, Any]:
-    defaults={'theme':'dark','floating':False,'floating_layout':{},'main_layout':{},'split_layout':'side','model_path':'',
+    defaults={'theme':'dark','floating':False,'floating_layout':{},'main_layout':{},'split_layout':'side','always_on_top':False,'card_counter_exclude_partner':False,'peer_sync_room':'1','model_path':'',
               'model_selection_failed':False,'requested_model_path':'','inference_threads':2,
               'model_device':'auto',
               'advice_timeout_ms':2000,'top_n':3,'debug_capture_enabled':False}

@@ -40,6 +40,10 @@ _TRANSIENT_SHELL_EXES = frozenset({
     "searchhost.exe",
     "shellexperiencehost.exe",
 })
+_TRANSIENT_TASKBAR_CLASSES = frozenset({
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+})
 
 
 def _default_describe_foreground(fg_hwnd: int, *, game_hwnd: int = 0) -> dict[str, object]:
@@ -61,13 +65,16 @@ def _default_system_tick_ms() -> int | None:
 
 
 def _is_transient_foreground_blur(fg_hwnd: int, fg_info: dict[str, object]) -> bool:
-    """Allow brief passive grace ONLY for fg==0 or non-overlapping Windows input/shell overlays."""
+    """Allow brief passive grace ONLY for fg==0, non-overlapping input/shell overlays, or taskbar click."""
     if bool(fg_info.get("fg_minimized", False)):
         return False
     if fg_hwnd <= 0 or bool(fg_info.get("fg_is_zero", False)):
         return True
     exe = str(fg_info.get("fg_exe") or "").strip().lower()
+    cls = str(fg_info.get("fg_class") or "").strip()
     if exe in _TRANSIENT_SHELL_EXES and not bool(fg_info.get("fg_overlaps_game", False)):
+        return True
+    if exe == "explorer.exe" and cls in _TRANSIENT_TASKBAR_CLASSES and not bool(fg_info.get("fg_overlaps_game", False)):
         return True
     return False
 
@@ -221,6 +228,7 @@ class AutoPlaySession(QObject):
         describe_foreground_fn=_default_describe_foreground,
         unattended_check_fn=None,
         point_hits_game_fn=_default_point_hits_game,
+        point_occlusion_fn=None,
         input_tick_fn=_default_system_tick_ms,
         clock_fn=monotonic,
         cursor_pos_fn=_physical_cursor_pos,
@@ -261,6 +269,7 @@ class AutoPlaySession(QObject):
         self._describe_foreground_fn = describe_foreground_fn
         self._unattended_check_fn = unattended_check_fn
         self._point_hits_game_fn = point_hits_game_fn
+        self._point_occlusion_fn = point_occlusion_fn
         self._input_tick_fn = input_tick_fn
         self._clock_fn = clock_fn
         self._cursor_pos_fn = cursor_pos_fn
@@ -270,6 +279,7 @@ class AutoPlaySession(QObject):
         self._gate = Condition()
         self._closed = False
         self._running = False
+        self._pending_arm_after_capture = False
         self._awaiting_initial_foreground = False
         self._last_game_hwnd = 0
         self._last_park_pos: tuple[int, int] | None = None
@@ -283,6 +293,7 @@ class AutoPlaySession(QObject):
         self._last_ref_miss_at = 0.0
         self._last_settlement_diag_at = 0.0
         self._last_turn_wait_diag_at = 0.0
+        self._blade_auto_stop_armed_seq = -1
         self._last_turn_wait_key: tuple[str, str, int] | None = None
         self._turn_wait_started_key: tuple[str, str, int] | None = None
         self._turn_wait_started_at = 0.0
@@ -315,6 +326,10 @@ class AutoPlaySession(QObject):
         vm.tableChanged.connect(self.sync)
         vm.adviceChanged.connect(self.sync)
         vm.observationChanged.connect(self.sync)
+        if hasattr(vm, "partnerHandChanged"):
+            vm.partnerHandChanged.connect(self.sync)
+        if hasattr(vm, "bladeHealthChanged"):
+            vm.bladeHealthChanged.connect(self._sync_blade_fuse_guard)
         if hasattr(vm, "rematchChanged"):
             vm.rematchChanged.connect(self._bind_rematch)
         if hasattr(vm, "request_visual_turn_seat_confirm"):
@@ -370,6 +385,7 @@ class AutoPlaySession(QObject):
     def set_enabled(self, enabled: bool) -> None:
         if self._closed or self._vm.demoMode:
             return
+        self._pending_arm_after_capture = False
         self._sync_rematch_conflict()
         if enabled and self._hotkey_poll is not None:
             # Drain any prior F9 tap before arming so an old keypress does not immediately stop it.
@@ -386,6 +402,9 @@ class AutoPlaySession(QObject):
             self._last_rematch_watch_frame = None
             self._last_ack_watch_frame = None
         if enabled and snap.get("enabled") is True:
+            bh_now = getattr(self._vm, "bladeHealth", None)
+            if isinstance(bh_now, dict):
+                self._blade_auto_stop_armed_seq = int(bh_now.get("alert_seq", 0) or 0)
             self._turn_wait_started_key = None
             self._turn_wait_started_at = 0.0
             self._turn_wait_snapped_key = None
@@ -399,6 +418,7 @@ class AutoPlaySession(QObject):
                 auto_no_double=bool(snap.get("auto_no_double", True)),
                 double_mode=str(snap.get("double_mode", DEFAULT_DOUBLE_MODE)),
             )
+            self._return_focus_to_game()
         elif not enabled:
             self._emit_event("autoplay_disabled")
         self.sync()
@@ -451,9 +471,43 @@ class AutoPlaySession(QObject):
             self._engine.set_waiting_foreground(False)
         return ok
 
+    @Slot(result=bool)
+    def arm_after_capture(self) -> bool:
+        """Queue a one-shot auto-play arm once capture startup finishes (or arm immediately if running)."""
+        if self._closed or self._vm.demoMode:
+            return False
+        self._sync_rematch_conflict()
+        if self._running:
+            self.set_enabled(True)
+            return bool(self._state.get("enabled") is True)
+        rematch = getattr(self._vm, "rematch", None)
+        rematch_snap = getattr(rematch, "snapshot", None)
+        ext_rematch = bool(isinstance(rematch_snap, dict) and rematch_snap.get("enabled") is True)
+        if ext_rematch and str(self._engine.snapshot().get("continue_mode", "single")) != "single":
+            self._pending_arm_after_capture = False
+            self._engine.pause("rematch_conflict")
+            self._publish()
+            return False
+        if self._hotkey_poll is not None:
+            self._hotkey_poll()
+        self._pending_arm_after_capture = True
+        self._publish()
+        return True
+
+    @Slot()
+    def cancel_pending_arm(self) -> None:
+        """Clear any pending auto-play arm (e.g., consent dialog cancelled or start aborted)."""
+        if self._pending_arm_after_capture:
+            self._pending_arm_after_capture = False
+            self._publish()
+
     @Slot()
     def toggle(self) -> None:
         if self._closed or self._vm.demoMode:
+            return
+        if self._pending_arm_after_capture:
+            self._pending_arm_after_capture = False
+            self._publish()
             return
         if not bool(self._state.get("enabled")):
             self.set_enabled(True)
@@ -499,10 +553,18 @@ class AutoPlaySession(QObject):
         self._engine.set_continue_mode(str(mode), int(game_limit))
         self._publish()
 
+    @Slot(str)
+    def set_team_settlement_role(self, role: str) -> None:
+        if self._closed:
+            return
+        self._engine.set_team_settlement_role(str(role))
+        self._publish()
+
     @Slot()
     def emergency_stop(self) -> None:
         if self._closed:
             return
+        self._pending_arm_after_capture = False
         self._engine.pause("hotkey_stop")
         with self._gate:
             self._awaiting_initial_foreground = False
@@ -693,6 +755,11 @@ class AutoPlaySession(QObject):
     def _poll(self) -> None:
         if self._closed:
             return
+        if self._pending_arm_after_capture and self._hotkey_poll is not None:
+            if self._hotkey_poll():
+                self._pending_arm_after_capture = False
+                self._publish()
+                return
         if self._state.get("enabled") and self._hotkey_poll is not None:
             if self._hotkey_poll():
                 self._engine.pause("hotkey_stop")
@@ -737,6 +804,9 @@ class AutoPlaySession(QObject):
 
     def _publish(self) -> None:
         current = self._engine.snapshot()
+        current["pending_arm"] = bool(self._pending_arm_after_capture and not self._running)
+        if current["pending_arm"]:
+            current["message"] = "正在启动采集，就绪后自动开启自动出牌…"
         pauses = int(current.get("pauses", 0) or 0)
         if pauses > self._last_logged_pause_count:
             self._last_logged_pause_count = pauses
@@ -822,6 +892,10 @@ class AutoPlaySession(QObject):
             self._running = active
             self._engine.set_running(active)
             if not active:
+                if self._pending_arm_after_capture and (
+                    vm.demoMode or vm.phase in {"error", "stopped", "stopping"}
+                ):
+                    self._pending_arm_after_capture = False
                 with self._gate:
                     self._awaiting_initial_foreground = False
                     self._transient_blur_since = 0.0
@@ -848,6 +922,14 @@ class AutoPlaySession(QObject):
                 self._sync_error_paused = False
                 self._publish()
                 return
+            if self._pending_arm_after_capture:
+                self._pending_arm_after_capture = False
+                self.set_enabled(True)
+                return
+        elif not active and self._pending_arm_after_capture:
+            if vm.demoMode or vm.phase in {"error", "stopped", "stopping"}:
+                self._pending_arm_after_capture = False
+                self._publish()
 
         if active:
             if vm.phase == "game_paused":
@@ -880,6 +962,10 @@ class AutoPlaySession(QObject):
                 opening_hand, opening_level, exchange_status = vm.autoplay_opening_context()
             else:
                 opening_hand, opening_level, exchange_status = ((), 0, "none")
+            if hasattr(vm, "autoplay_dual_double_context"):
+                partner_opening_hand, opp_has_4x, both_opps_acted = vm.autoplay_dual_double_context()
+            else:
+                partner_opening_hand, opp_has_4x, both_opps_acted = ((), False, False)
             self._engine.set_game_state(
                 session_id,
                 game_id,
@@ -892,6 +978,9 @@ class AutoPlaySession(QObject):
                 opening_hand=opening_hand,
                 opening_level=opening_level,
                 exchange_status=exchange_status,
+                partner_opening_hand=partner_opening_hand,
+                opp_has_4x=opp_has_4x,
+                both_opps_acted=both_opps_acted,
             )
             if getattr(vm, "stopAfterGame", False):
                 snap_now = self._engine.snapshot()
@@ -902,10 +991,43 @@ class AutoPlaySession(QObject):
                         with self._gate:
                             self._awaiting_initial_foreground = True
                         self._return_focus_to_game()
+            self._sync_blade_fuse_guard()
             self._publish()
             if not self._engine.needs_ack_watch():
                 with self._gate:
                     self._last_ack_watch_frame = None
+
+    @Slot()
+    def _sync_blade_fuse_guard(self) -> None:
+        """Automatically arm stop-after-current-game when severe Blade fuse storm hits."""
+        if self._closed or self._vm.demoMode:
+            return
+        bh = getattr(self._vm, "bladeHealth", None)
+        if not isinstance(bh, dict) or not bool(bh.get("auto_stop_requested", False)):
+            return
+        alert_seq = int(bh.get("alert_seq", 0) or 0)
+        if alert_seq <= 0 or alert_seq == self._blade_auto_stop_armed_seq:
+            return
+        snap_now = self._engine.snapshot()
+        if snap_now.get("enabled") is not True:
+            return
+        was_stopping = bool(snap_now.get("stop_after_game"))
+        self._engine.set_stop_after_game(True)
+        self._blade_auto_stop_armed_seq = alert_seq
+        mark_fn = getattr(self._vm, "mark_blade_auto_stop_applied", None)
+        if callable(mark_fn):
+            mark_fn(True)
+        if not was_stopping:
+            with self._gate:
+                self._awaiting_initial_foreground = True
+            self._emit_event(
+                "autoplay_blade_fuse_stop_after_game",
+                blade_fuses=int(bh.get("blade_fuses", 0) or 0),
+                blade_triggers=int(bh.get("blade_triggers", 0) or 0),
+                recent3g_urgent_fuses=int(bh.get("recent3g_urgent_fuses", 0) or 0),
+            )
+            self._return_focus_to_game()
+        self._publish()
 
     def _sync_turn(self, vm) -> None:
         turn = vm.hand_turn()
@@ -967,6 +1089,9 @@ class AutoPlaySession(QObject):
             self._active_candidate = candidate
         self._engine.set_turn(ctx)
 
+    def _supports_captain_detection(self) -> bool:
+        return callable(getattr(self._settlement_detector, "detect_teammate_captain", None))
+
     def needs_frames(self) -> bool:
         with self._gate:
             if self._closed or not self._running:
@@ -977,6 +1102,7 @@ class AutoPlaySession(QObject):
             any(self._engine.frame_needs())
             or self._engine.needs_seat_confirm()
             or self._engine.needs_rematch_watch()
+            or (self._supports_captain_detection() and self._engine.needs_captain_vote())
             or (self._incident_store is not None and self._engine.needs_ack_watch())
         )
 
@@ -996,6 +1122,7 @@ class AutoPlaySession(QObject):
                 not any(needs)
                 and not self._engine.needs_seat_confirm()
                 and not self._engine.needs_rematch_watch()
+                and not (self._supports_captain_detection() and self._engine.needs_captain_vote())
                 and not (self._incident_store is not None and self._engine.needs_ack_watch())
             ):
                 return
@@ -1016,6 +1143,9 @@ class AutoPlaySession(QObject):
                 need_play, need_no_double, need_settlement = self._engine.frame_needs()
                 need_seat_confirm = self._engine.needs_seat_confirm()
                 need_rematch_watch = self._engine.needs_rematch_watch()
+                need_captain_vote = (
+                    self._supports_captain_detection() and self._engine.needs_captain_vote()
+                )
                 need_ack_watch = (
                     self._incident_store is not None and self._engine.needs_ack_watch()
                 )
@@ -1028,6 +1158,7 @@ class AutoPlaySession(QObject):
                     or need_settlement
                     or need_seat_confirm
                     or need_rematch_watch
+                    or need_captain_vote
                 ):
                     if need_ack_watch:
                         ack_key = self._engine.awaiting_turn_key()
@@ -1119,6 +1250,24 @@ class AutoPlaySession(QObject):
                                 self._awaiting_initial_foreground = False
                         self._engine.set_waiting_foreground(False)
 
+                captain_signal = ""
+                if need_captain_vote:
+                    try:
+                        captain_signal = str(
+                            self._settlement_detector.detect_teammate_captain(rgb) or ""
+                        )
+                    except Exception:
+                        captain_signal = ""
+                if (
+                    not need_play
+                    and not need_no_double
+                    and not need_settlement
+                    and not need_seat_confirm
+                    and not need_rematch_watch
+                ):
+                    if captain_signal:
+                        self._engine.observe_captain_signal(captain_signal)
+                    continue
                 buttons = (
                     self._button_detector.detect(rgb)
                     if (need_play or need_no_double or need_seat_confirm)
@@ -1164,6 +1313,7 @@ class AutoPlaySession(QObject):
                     selection=selection,
                     buttons=buttons,
                     settlement_scene=settlement_scene,
+                    captain_signal=captain_signal,
                 )
                 pauses_before = int(self._engine.snapshot().get("pauses", 0) or 0)
                 plan = self._engine.observe(obs)
@@ -1515,6 +1665,44 @@ class AutoPlaySession(QObject):
             )
             return
 
+        occ_fn = self._point_occlusion_fn
+        if callable(occ_fn) and plan.points:
+            for pt in plan.points:
+                try:
+                    occ_result = occ_fn(pt, hwnd)
+                except Exception:
+                    occ_result = (True, hwnd)
+                if isinstance(occ_result, tuple) and len(occ_result) >= 2:
+                    hits_game, blocker_hwnd = bool(occ_result[0]), int(occ_result[1] or 0)
+                else:
+                    hits_game, blocker_hwnd = bool(occ_result), 0
+                if not hits_game:
+                    blocked_by_own = bool(blocker_hwnd > 0 and self._own_window_fn(blocker_hwnd))
+                    detail = (
+                        "掼策窗口遮挡了大掼蛋按钮或手牌，请移开或点击右上角「⋯ → 贴靠大掼蛋旁」"
+                        if blocked_by_own
+                        else "大掼蛋点击区域被其他窗口遮挡，请移开遮挡窗口后再开启"
+                    )
+                    self._engine.complete_plan(
+                        plan,
+                        ok=False,
+                        error="window_occluded",
+                        attempted=False,
+                        detail=detail,
+                    )
+                    self._emit_event(
+                        "autoplay_action",
+                        kind=plan.kind,
+                        layout=layout,
+                        session_id=plan.turn_key[0],
+                        game_id=plan.turn_key[1],
+                        state_version=plan.turn_key[2],
+                        ok=False,
+                        error="window_occluded",
+                        blocked_by_own_window=blocked_by_own,
+                    )
+                    return
+
         guard_fg_info: list[dict[str, object]] = []
 
         def guard() -> bool:
@@ -1617,6 +1805,7 @@ class AutoPlaySession(QObject):
             self._last_rematch_watch_frame = None
             self._last_ack_watch_frame = None
             self._gate.notify_all()
+        self._pending_arm_after_capture = False
         self._engine.set_running(False)
         self._worker.join(timeout=1.5)
         if self._incident_store is not None and hasattr(self._incident_store, "close"):
@@ -1638,9 +1827,13 @@ def install_autoplay(
     window_ref=None,
     click_fn=None,
     hotkey_poll=None,
+    point_occlusion_fn=None,
     hand_diagnoser=None,
     settlement_diagnoser=None,
     incident_store=None,
+    unattended_resilience: bool = False,
+    dual_team_double: bool = True,
+    late_random_double_delay: bool = False,
 ) -> AutoPlaySession:
     if (
         hand_reader is None
@@ -1674,7 +1867,11 @@ def install_autoplay(
         if incident_store is None and incident_dir is not None:
             incident_store = IncidentSnapshotStore(incident_dir)
 
-    engine = AutoPlayEngine()
+    engine = AutoPlayEngine(
+        unattended_resilience=bool(unattended_resilience),
+        dual_team_double=bool(dual_team_double),
+        late_random_double_delay=bool(late_random_double_delay),
+    )
     session = AutoPlaySession(
         vm,
         source,
@@ -1685,6 +1882,7 @@ def install_autoplay(
         click_fn,
         settlement_detector=settlement_detector,
         hotkey_poll=hotkey_poll,
+        point_occlusion_fn=point_occlusion_fn,
         hand_diagnoser=hand_diagnoser,
         settlement_diagnoser=settlement_diagnoser,
         incident_store=incident_store,

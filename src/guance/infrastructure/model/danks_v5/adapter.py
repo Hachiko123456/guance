@@ -47,7 +47,7 @@ from ..danks_v4.adapter import (
     validate_danks_history_provenance,
 )
 from .vendor.canonical import CanonicalAction, deduplicate_legal_actions
-from .vendor.features import encode_actions_vectorized, encode_public_state
+from .vendor.features import PartnerHandObservation, encode_actions_vectorized, encode_public_state
 from .vendor.schema import CARD_DIM, CARD_TO_IDX, normalize_card, normalize_kind, normalize_rank
 
 _DECLARATION_FAMILY_LABEL: dict[str, str] = {
@@ -80,6 +80,65 @@ class PreparedV5Turn:
     history_mat: np.ndarray
     canonical_actions: list[CanonicalAction]
     action_mat: np.ndarray
+
+
+@dataclass(frozen=True)
+class PreparedV5DualTurn:
+    """Clockwise DanKS v5 turn inputs ready for dual-shared + Blade micro-rollout."""
+
+    my_seat_cw: int
+    first_seat_cw: int
+    level_label: str
+    hand_labels: list[str]
+    public_counts_rel: list[int]
+    played_rel_4x54: np.ndarray
+    current_kind: str | None
+    current_rank: str | None
+    current_size: int
+    current_cards: list[str] | None
+    last_player_rel: int | None
+    history_events: list[dict[str, Any]]
+    first_finisher_rel: int
+    canonical_actions: list[CanonicalAction]
+
+
+def partner_eval_wire_to_observation(wire: Any) -> PartnerHandObservation | None:
+    """Safely convert ephemeral ``PartnerEvalObservationWire`` to ``PartnerHandObservation``.
+
+    Never raises on malformed cards/metadata: returns ``None`` so the dual runtime falls
+    back seamlessly to single-view ``u0080``.
+    """
+    if wire is None:
+        return None
+    try:
+        raw_cards = getattr(wire, "cards", None)
+        if raw_cards is None:
+            return None
+        cards_labels = [normalize_card(c) for c in wire_cards_to_labels(raw_cards)]
+        wire_seat = int(getattr(wire, "seat"))
+        phase = str(getattr(wire, "phase", ""))
+        match_id = getattr(wire, "match_id", None)
+        raw_level = getattr(wire, "level", None)
+        level_label: str | None = None
+        if raw_level is not None:
+            level_label = wire_rank_to_engine_label(int(raw_level))
+            if level_label is None:
+                return None
+        raw_rev = getattr(wire, "rev", None)
+        raw_first_seat = getattr(wire, "first_seat", None)
+        raw_deal_ts = getattr(wire, "deal_ts", None)
+        return PartnerHandObservation.from_wire_eval_obs(
+            cards_labels=cards_labels,
+            wire_seat=wire_seat,
+            phase=phase,
+            match_id=str(match_id) if match_id is not None else None,
+            level=level_label,
+            rev=int(raw_rev) if raw_rev is not None else None,
+            wire_first_seat=int(raw_first_seat) if raw_first_seat is not None else None,
+            deal_ts=float(raw_deal_ts) if raw_deal_ts is not None else None,
+        )
+    except (DanksV3AdapterError, ValueError, TypeError, AttributeError):
+        return None
 
 
 def infer_v5_rank_wire(combo_type: int, cards: Sequence[int], level_int: int) -> str:
@@ -116,13 +175,13 @@ def legal_actions_raw(
     return list(moves.action_list)
 
 
-def prepare_v5_turn(
+def prepare_v5_dual_turn(
     view: CanonicalPublicGameView,
     target_declaration: PublicDeclaration | None,
     declared_facts: DeclaredFacts,
     replay: VerifiedHistoryReplay,
-) -> PreparedV5Turn:
-    """Build exact DanKS v5 (schema v3) state, history, canonical actions, and action matrix."""
+) -> PreparedV5DualTurn:
+    """Build exact DanKS v5 clockwise inputs for dual-shared + Blade micro-rollout."""
     try:
         hand_labels = [normalize_card(c) for c in wire_cards_to_labels(view.hand)]
     except (DanksV3AdapterError, ValueError) as exc:
@@ -134,6 +193,7 @@ def prepare_v5_turn(
 
     my_seat_wire = int(view.my_seat)
     my_seat_cw = danks_seat(my_seat_wire)
+    first_seat_cw = danks_seat(int(view.first_seat))
     public_counts_rel = [int(view.remaining[(my_seat_wire - off) % 4]) for off in range(4)]
 
     # Accumulate physical played cards per actor-relative seat (0=self, 1=next, 2=partner, 3=prev).
@@ -230,37 +290,63 @@ def prepare_v5_turn(
         else (my_seat_wire - int(replay.first_finisher_wire)) % 4
     )
 
-    try:
-        state_vec, history_mat = encode_public_state(
-            my_seat_cw,
-            level_label,
-            hand_labels,
-            public_counts_rel,
-            played_rel_4x54,
-            current_kind,
-            current_rank,
-            current_size,
-            current_cards,
-            last_player_rel,
-            history_events,
-            first_finisher_rel=first_finisher_rel,
-        )
-    except (ValueError, KeyError) as exc:
-        raise DanksV5AdapterError("MODEL_INPUT_INVALID", str(exc)) from None
-
     raw_legal = legal_actions_raw(hand_labels, view.level, target_declaration)
     canonical_actions = deduplicate_legal_actions(hand_labels, level_label, raw_legal)
     if not canonical_actions:
         raise DanksV5AdapterError("MODEL_INPUT_UNSUPPORTED", "no canonical legal actions")
 
+    return PreparedV5DualTurn(
+        my_seat_cw=my_seat_cw,
+        first_seat_cw=first_seat_cw,
+        level_label=level_label,
+        hand_labels=hand_labels,
+        public_counts_rel=public_counts_rel,
+        played_rel_4x54=played_rel_4x54,
+        current_kind=current_kind,
+        current_rank=current_rank,
+        current_size=current_size,
+        current_cards=current_cards,
+        last_player_rel=last_player_rel,
+        history_events=history_events,
+        first_finisher_rel=first_finisher_rel,
+        canonical_actions=canonical_actions,
+    )
+
+
+def prepare_v5_turn(
+    view: CanonicalPublicGameView,
+    target_declaration: PublicDeclaration | None,
+    declared_facts: DeclaredFacts,
+    replay: VerifiedHistoryReplay,
+) -> PreparedV5Turn:
+    """Build exact DanKS v5 (schema v3) state, history, canonical actions, and action matrix."""
+    dual = prepare_v5_dual_turn(view, target_declaration, declared_facts, replay)
+    try:
+        state_vec, history_mat = encode_public_state(
+            dual.my_seat_cw,
+            dual.level_label,
+            dual.hand_labels,
+            dual.public_counts_rel,
+            dual.played_rel_4x54,
+            dual.current_kind,
+            dual.current_rank,
+            dual.current_size,
+            dual.current_cards,
+            dual.last_player_rel,
+            dual.history_events,
+            first_finisher_rel=dual.first_finisher_rel,
+        )
+    except (ValueError, KeyError) as exc:
+        raise DanksV5AdapterError("MODEL_INPUT_INVALID", str(exc)) from None
+
     try:
         action_mat = encode_actions_vectorized(
-            hand_labels,
-            level_label,
-            canonical_actions,
-            public_counts_rel,
-            current_kind,
-            last_player_rel=last_player_rel,
+            dual.hand_labels,
+            dual.level_label,
+            dual.canonical_actions,
+            dual.public_counts_rel,
+            dual.current_kind,
+            last_player_rel=dual.last_player_rel,
         )
     except (ValueError, KeyError) as exc:
         raise DanksV5AdapterError("MODEL_INPUT_INVALID", str(exc)) from None
@@ -268,13 +354,14 @@ def prepare_v5_turn(
     return PreparedV5Turn(
         state_vec=state_vec,
         history_mat=history_mat,
-        canonical_actions=canonical_actions,
+        canonical_actions=dual.canonical_actions,
         action_mat=action_mat,
     )
 
 
 __all__ = [
     "DanksV5AdapterError",
+    "PreparedV5DualTurn",
     "PreparedV5Turn",
     "VerifiedHistoryReplay",
     "WIRE_COMBO_TO_NAME",
@@ -284,6 +371,8 @@ __all__ = [
     "infer_v5_rank_wire",
     "is_red_wild_wire",
     "legal_actions_raw",
+    "partner_eval_wire_to_observation",
+    "prepare_v5_dual_turn",
     "prepare_v5_turn",
     "validate_danks_history_provenance",
     "wire_cards_to_labels",

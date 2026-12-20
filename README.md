@@ -321,10 +321,7 @@ Guance.spec / HandReview.spec  主程序 onedir 与独立手牌核对工具 PyIn
 | [自动训练数据契约](docs/TRAINING_DATA.md) | 后台样本录制、JSON Schema（[TRAINING_DATA_SCHEMA.json](docs/TRAINING_DATA_SCHEMA.json)）与旧局转换 |
 | [第三方依赖与再分发](docs/THIRD_PARTY_AND_REDISTRIBUTION.md) | 运行时依赖、vendored 代码署名与再分发限制 |
 
-### 3. 验收标准与历史阶段记录（溯源留存）
+### 3. 验收标准
 
-- **通用验收门槛**：[验收入口](docs/ACCEPTANCE.md)、[功能验收标准](docs/ACCEPTANCE_STANDARD.md)、[UI 验收标准](docs/UI_ACCEPTANCE.md)。
-- **历史阶段方案与交付快照**（仅反映各阶段立项或当次离线交付时的历史上下文，已被独立签署报告引用而原路径保留；涉及现行产品与安全边界时一律以 [AGENTS.md](AGENTS.md) 及上方第 1 节权威文档为准）：
-  - 手牌核对阶段记录：[一期发布](docs/HAND_REVIEW_PHASE1_RELEASE.md)、[二期规格](docs/HAND_REVIEW_PHASE2.md)、[二期发布](docs/HAND_REVIEW_PHASE2_RELEASE.md)、[1127 复查](docs/HAND_REVIEW_RECHECK_20261127.md)、[回放诊断方案](docs/HAND_REVIEW_REPLAY_DIAGNOSTICS_PLAN.md)
-  - 续局与自动出牌早期立项记录：[续局方案](docs/AUTO_REMATCH_PLAN.md)、[续局交付](docs/AUTO_REMATCH_RELEASE.md)、[自动出牌早期方案](docs/AUTO_PLAY_PLAN.md)
-  - 训练数据与模型专项记录：[训练数据验收](docs/TRAINING_DATA_ACCEPTANCE.md) 及 `docs/acceptance/` 下的历史集成评审文档。
+- **通用验收门槛**：[验收入口](docs/ACCEPTANCE.md)、[功能验收标准](docs/ACCEPTANCE_STANDARD.md)、[UI 验收标准](docs/UI_ACCEPTANCE.md)、[全流程验收手册](docs/FULL_VERIFICATION_WORKFLOW.md)。
+- 现行产品与安全边界一律以 [AGENTS.md](AGENTS.md) 及上方第 1 节权威文档为准；旧阶段历史方案与单次交付快照已随仓库精简清理（完整历史均保留在 Git 提交记录中）。

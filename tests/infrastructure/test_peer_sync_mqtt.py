@@ -614,3 +614,169 @@ def test_duplicate_client_id_session_taken_over_142_surfaces_actionable_hint_and
     finally:
         svc_dup.stop()
         svc_a.stop()
+
+
+def test_four_pcs_room_conflict_resolves_via_hot_switch_replace_transport_and_solo_off() -> None:
+    from dataclasses import replace as dc_replace
+    from guance.ports.peer_sync import (
+        PEER_SYNC_ROOM_DEFAULT,
+        PEER_SYNC_ROOM_OFF,
+        format_peer_sync_room_label,
+        normalize_peer_sync_room,
+        resolve_effective_room_tag,
+    )
+
+    assert normalize_peer_sync_room("") == PEER_SYNC_ROOM_DEFAULT
+    assert normalize_peer_sync_room("default") == PEER_SYNC_ROOM_DEFAULT
+    assert normalize_peer_sync_room("2") == "2"
+    assert normalize_peer_sync_room("teamA") == "teamA"
+    assert normalize_peer_sync_room("solo") == PEER_SYNC_ROOM_OFF
+    with pytest.raises(PeerSyncError):
+        normalize_peer_sync_room("bad room!")
+
+    assert resolve_effective_room_tag("default", "1") == "default"
+    assert resolve_effective_room_tag("custom_base", "1") == "custom_base"
+    assert resolve_effective_room_tag("default", "2") == "2"
+    assert format_peer_sync_room_label("1") == "1房"
+    assert format_peer_sync_room_label("2") == "2房"
+    assert format_peer_sync_room_label("off") == "单机"
+    assert format_peer_sync_room_label("teamA") == "teamA"
+
+    broker = FakeMqttBroker()
+    base_cfg = _make_config()
+
+    def _make_transport(dev_id: str, name: str, room_choice: str) -> EmqxMqttTransport:
+        cfg = dc_replace(base_cfg, room_tag=resolve_effective_room_tag(base_cfg.room_tag, room_choice))
+
+        def _factory(cid: str, _c: PeerSyncConfig, lwt_t: str, lwt_p: bytes) -> FakeMqttClient:
+            return FakeMqttClient(broker, cid, lwt_t, lwt_p)
+
+        return EmqxMqttTransport(cfg, device_id=dev_id, device_name=name, mqtt_client_factory=_factory)
+
+    svc_a = PeerSyncService(_make_transport("aaaa1111aaaa1111", "PC-A", "1"))
+    svc_b = PeerSyncService(_make_transport("bbbb2222bbbb2222", "PC-B", "1"))
+    svc_c = PeerSyncService(_make_transport("cccc3333cccc3333", "PC-C", "1"))
+    svc_d = PeerSyncService(_make_transport("dddd4444dddd4444", "PC-D", "1"))
+    svc_e = PeerSyncService(_make_transport("eeee5555eeee5555", "PC-E", "1"))
+    try:
+        for svc in (svc_a, svc_b, svc_c, svc_d):
+            assert svc.start() is True
+        # All 4 PCs in Room 1 collide -> fail-closed conflict on every peer.
+        for svc in (svc_a, svc_b, svc_c, svc_d):
+            snap = svc.snapshot()
+            assert snap.state == "conflict"
+            assert snap.online_peer_count == 3
+            with pytest.raises(PeerSyncError, match="conflict"):
+                svc.send_command("ping", {"probe": "blocked"})
+
+        # Hot-switch C and D to Room 2: both rooms recover independently with distinct room_ids.
+        assert svc_c.replace_transport(_make_transport("cccc3333cccc3333", "PC-C", "2")) is True
+        assert svc_d.replace_transport(_make_transport("dddd4444dddd4444", "PC-D", "2")) is True
+
+        snap_a, snap_b = svc_a.snapshot(), svc_b.snapshot()
+        snap_c, snap_d = svc_c.snapshot(), svc_d.snapshot()
+        assert snap_a.state == "connected" and snap_a.peer_device_id == "bbbb2222bbbb2222"
+        assert snap_b.state == "connected" and snap_b.peer_device_id == "aaaa1111aaaa1111"
+        assert snap_c.state == "connected" and snap_c.peer_device_id == "dddd4444dddd4444"
+        assert snap_d.state == "connected" and snap_d.peer_device_id == "cccc3333cccc3333"
+        assert snap_a.room_id != snap_c.room_id
+
+        assert svc_a.ping_peer(timeout_s=2.0).ok is True
+        assert svc_c.ping_peer(timeout_s=2.0).ok is True
+
+        # 5th PC E enters Room 1 -> triggers conflict -> switches to solo ('off') -> Room 1 recovers.
+        assert svc_e.start() is True
+        assert svc_a.snapshot().state == "conflict"
+        assert svc_e.replace_transport(None) is False
+        assert svc_e.configured is False
+        assert svc_a.snapshot().state == "connected"
+        assert svc_b.snapshot().state == "connected"
+    finally:
+        for svc in (svc_a, svc_b, svc_c, svc_d, svc_e):
+            svc.stop()
+
+
+def test_emqx_transport_stop_is_bounded_when_loop_stop_blocks() -> None:
+    from dataclasses import replace as dc_replace
+    import socket
+    import threading
+    import time
+
+    sock_closed = threading.Event()
+    unblock_loop = threading.Event()
+
+    class _FakeSocket:
+        def close(self) -> None:
+            sock_closed.set()
+            unblock_loop.set()
+
+    class _HangingMqttClient:
+        def __init__(self) -> None:
+            self.on_connect = None
+            self.on_disconnect = None
+            self.on_message = None
+            self._sock = _FakeSocket()
+
+        def connect_async(self, host: str, port: int, keepalive: int = 30) -> None:
+            _ = (host, port, keepalive)
+
+        def loop_start(self) -> None:
+            pass
+
+        def disconnect(self) -> None:
+            pass
+
+        def socket(self) -> _FakeSocket:
+            return self._sock
+
+        def loop_stop(self) -> None:
+            unblock_loop.wait(timeout=10.0)
+
+    cfg = _make_config()
+    transport = EmqxMqttTransport(
+        cfg,
+        device_id="aaaa1111aaaa1111",
+        device_name="PC-Hang",
+        mqtt_client_factory=lambda *_args: _HangingMqttClient(),
+    )
+    assert transport.start() is True
+    t0 = time.monotonic()
+    transport.stop()
+    elapsed = time.monotonic() - t0
+    assert elapsed < 2.5
+    assert sock_closed.is_set()
+
+    # Also verify real paho-mqtt against a local TCP listener that accepts and stalls TLS handshake.
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(2)
+    port = srv.getsockname()[1]
+    accepted: list[socket.socket] = []
+
+    def _stall_accept() -> None:
+        try:
+            conn, _ = srv.accept()
+            accepted.append(conn)
+        except OSError:
+            pass
+
+    threading.Thread(target=_stall_accept, daemon=True).start()
+    try:
+        real_cfg = dc_replace(cfg, broker_host="127.0.0.1", broker_port=port)
+        real_transport = EmqxMqttTransport(
+            real_cfg,
+            device_id="bbbb2222bbbb2222",
+            device_name="PC-RealHang",
+        )
+        assert real_transport.start() is True
+        time.sleep(0.25)
+        t1 = time.monotonic()
+        real_transport.stop()
+        assert time.monotonic() - t1 < 2.8
+    finally:
+        for conn in accepted:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        srv.close()

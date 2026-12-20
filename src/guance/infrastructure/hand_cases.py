@@ -217,7 +217,7 @@ _MODEL_VERSIONS = {
     "danks_v4_schema_v2", "danks_v4_schema_v2-v45-phase3-100k", "v45",
     "danks_v4_schema_v2-v46-r2-iter02", "danks_v4_schema_v2-v46-r2-iter03",
     "danks_v5_schema_v3", "danks_v5_schema_v3-v50-r4-iter03-a100",
-    "danks_v5_schema_v3-v51-dual-u0080", "v50",
+    "danks_v5_schema_v3-v51-dual-u0080", "danks_v5_schema_v3-p3-2-dual-shared-blade", "v50",
 }
 _SCORE_KINDS = {"danks_v3_selector_logit", "danks_v4_policy_logit", "danks_v5_policy_logit", "policy"}
 _META_VALUES = {
@@ -1236,8 +1236,11 @@ class HandCaseStore:
     def close(self):
         future = self._enqueue("close")
         if threading.current_thread() is not self._worker:
-            future.result()
-            self._worker.join()
+            try:
+                future.result(timeout=2.0)
+            except TimeoutError:
+                pass
+            self._worker.join(timeout=2.0)
 
     def _files(self, *, reserve=0, protect=None):
         # Case mtimes record local admission. Account for both the existing

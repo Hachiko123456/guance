@@ -12,6 +12,8 @@ Strict Prefix Superset Invariant (verified by unit tests against DanKS v4):
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
+import math
 from typing import Any
 
 import numpy as np
@@ -90,7 +92,9 @@ from guance.infrastructure.model.danks_v5.vendor.schema import (
     ACTION_OFFSET_RANK_LVL_OH,
     ALL_RANK_TO_IDX,
     BELIEF_CAT_MAT_BY_LEVEL,
+    BELIEF_CATS,
     BJ_CARD_IDX,
+    BJ_RANK_IDX,
     BOMB_KINDS,
     BOMB_KIND_INDICES,
     CARD_DIM,
@@ -132,11 +136,45 @@ from guance.infrastructure.model.danks_v5.vendor.schema import (
     LAST_PLAYER_TO_IDX,
     LEVEL_PERMS,
     LEVEL_RANK_STRENGTH,
+    NUM_LEVELS,
+    PARTNER_BELIEF_GT_DIM,
+    PARTNER_BELIEF_OFFSET_CAT_FRAC,
+    PARTNER_BELIEF_OFFSET_THREATS,
+    PARTNER_STATE_COL_CAN_FINISH_1TURN,
+    PARTNER_STATE_COL_CAN_FINISH_2TURNS,
+    PARTNER_STATE_COL_EST_TURNS,
+    PARTNER_STATE_COL_JOKERS,
+    PARTNER_STATE_COL_LEVEL_CARDS,
+    PARTNER_STATE_COL_MAX_BOMB_TIER,
+    PARTNER_STATE_COL_MIN_TEAM_TURNS,
+    PARTNER_STATE_COL_NAT_STRAIGHTS,
+    PARTNER_STATE_COL_OPEN_STRENGTH,
+    PARTNER_STATE_COL_OPP_ALIVE_SF_WIN,
+    PARTNER_STATE_COL_OPP_CAN_FK,
+    PARTNER_STATE_COL_OPP_MAX_BOMB_TIER,
+    PARTNER_STATE_COL_PARTNER_ACTIVE,
+    PARTNER_STATE_COL_PARTNER_BEATS_TRICK_BOMB,
+    PARTNER_STATE_COL_PARTNER_BEATS_TRICK_NB,
+    PARTNER_STATE_COL_PERFECT_INFO_ENDGAME,
+    PARTNER_STATE_COL_STRANDED_LOW_SINGLES,
+    PARTNER_STATE_COL_TEAM_BOMBS_SF,
+    PARTNER_STATE_COL_TEAM_CTRL_ADV,
+    PARTNER_STATE_COL_TEAM_UNBEATABLE_BOMB,
+    PARTNER_STATE_COL_TOTAL_BOMBS_SF,
+    PARTNER_STATE_COL_TRIPLE_PLUS_FEAS,
+    PARTNER_STATE_COL_TURNS_DIFF,
+    PARTNER_STATE_COL_WILD_COUNT,
+    PARTNER_STATE_DIM,
+    PARTNER_STATE_OFFSET_HAND_LVL,
+    PARTNER_STATE_OFFSET_HAND_NAT,
+    PARTNER_SYNERGY_DIM,
     PASS_RANK_IDX,
     PRIVILEGED_PER_SEAT_STATS_DIM,
     RJ_CARD_IDX,
+    RJ_RANK_IDX,
     SEAT_PASS_VOID_DIM,
     SEAT_STAT_DIM,
+    SEQUENCE_KIND_INDICES,
     SEQUENCE_KINDS,
     STATE_COL_ANY_OPP_EQ1,
     STATE_COL_ANY_OPP_LE2,
@@ -190,6 +228,22 @@ from guance.infrastructure.model.danks_v5.vendor.schema import (
     STATE_PUBLIC_SUMMARY_OFFSET,
     STRAIGHT_WINDOWS_IDX,
     STRAIGHT_WINDOW_RANK_MAT_T,
+    SYN_COL_BOMB_GT_OPP_MAX,
+    SYN_COL_BOMB_PARTNER_CHEAPER,
+    SYN_COL_EXACT_FEED_WEAK,
+    SYN_COL_FINISH_JIEFENG_READY,
+    SYN_COL_HIGHEST_VS_OPPS_ONLY,
+    SYN_COL_OPP_HIGHER_NORM,
+    SYN_COL_OVERRIDE_PARTNER_FASTER,
+    SYN_COL_PARTNER_BEAT_GAP,
+    SYN_COL_PARTNER_BEATS_NB,
+    SYN_COL_PARTNER_FINISH_1T_BOMB,
+    SYN_COL_PARTNER_FINISH_1T_NB,
+    SYN_COL_PASS_PARTNER_BEATS_NB,
+    SYN_COL_PASS_PARTNER_CTRL_2T,
+    SYN_COL_PASS_PARTNER_CTRL_STUCK,
+    SYN_COL_PASS_PARTNER_NEEDS_BOMB,
+    SYN_COL_TEAM_MIN_TURNS_AFTER,
     level_to_idx,
     normalize_card,
     normalize_kind,
@@ -1543,15 +1597,1488 @@ def encode_belief_targets(
     return belief_dist, belief_mask, belief_bombs
 
 
+# ---------------------------------------------------------------------------
+# Dual Shared-Hand (`danks_v5_dual_shared_v1`) Pure-Python/NumPy Inference
+# Encoder & Asynchronous RTT Fail-Safe Validator (Zero C++ / Engine Deps)
+# ---------------------------------------------------------------------------
+
+_FLUSH_WINDOW_BITMASKS: tuple[int, ...] = tuple(
+    sum(1 << r for r in win) for win in STRAIGHT_WINDOWS_IDX
+)
+_SP_WINDOWS_LOCAL: tuple[tuple[int, int, int], ...] = (
+    (12, 0, 1),
+    (0, 1, 2),
+    (1, 2, 3),
+    (2, 3, 4),
+    (3, 4, 5),
+    (4, 5, 6),
+    (5, 6, 7),
+    (6, 7, 8),
+    (7, 8, 9),
+    (8, 9, 10),
+    (9, 10, 11),
+    (10, 11, 12),
+)
+_ST_WINDOWS_LOCAL: tuple[tuple[int, int], ...] = (
+    (12, 0),
+    (0, 1),
+    (1, 2),
+    (2, 3),
+    (3, 4),
+    (4, 5),
+    (5, 6),
+    (6, 7),
+    (7, 8),
+    (8, 9),
+    (9, 10),
+    (10, 11),
+    (11, 12),
+)
+_SP_WINDOW_BITMASKS: tuple[int, ...] = tuple(
+    (1 << a) | (1 << b) | (1 << c) for a, b, c in _SP_WINDOWS_LOCAL
+)
+_ST_WINDOW_BITMASKS: tuple[int, ...] = tuple(
+    (1 << a) | (1 << b) for a, b in _ST_WINDOWS_LOCAL
+)
+
+
+def danks_seat_from_wire(wire_seat: int) -> int:
+    """Mirror-reflect a counter-clockwise Guance wire seat into DanKS clockwise seat ``0..3``.
+
+    Returns ``-1`` when ``wire_seat`` is not in ``0..3`` (e.g. unconfirmed ``-1``).
+    """
+    if isinstance(wire_seat, bool) or not isinstance(wire_seat, (int, np.integer)):
+        return -1
+    ws = int(wire_seat)
+    if not (0 <= ws <= 3):
+        return -1
+    return (-ws) % 4
+
+
+@dataclass(frozen=True)
+class PartnerHandObservation:
+    """Isolated optional teammate hand snapshot in DanKS clockwise coordinates.
+
+    Never merge this into ``my_hand`` or single-view ``encode_public_state``.
+    Use :func:`validate_partner_hand_snapshot` (or :func:`encode_dual_shared_v1_step`)
+    to perform fail-safe RTT / double-deck validation before calling the shared model.
+    """
+
+    cards: Sequence[str] | np.ndarray
+    partner_seat: int = -1
+    phase: str = "playing"
+    match_id: str | None = None
+    level: str | None = None
+    rev: int | None = None
+    state_version: int | None = None
+    first_seat: int | None = None
+    deal_ts: float | None = None
+    remaining_danks: tuple[int, int, int, int] | None = None
+
+    @classmethod
+    def from_wire_eval_obs(
+        cls,
+        *,
+        cards_labels: Sequence[str],
+        wire_seat: int,
+        phase: str = "playing",
+        match_id: str | None = None,
+        level: str | None = None,
+        rev: int | None = None,
+        state_version: int | None = None,
+        wire_first_seat: int | None = None,
+        deal_ts: float | None = None,
+        wire_remaining: Sequence[int] | None = None,
+    ) -> PartnerHandObservation:
+        """Construct from Guance E2EE ``eval_obs`` metadata + converted DanKS 54-card labels."""
+        partner_seat = danks_seat_from_wire(wire_seat)
+        first_seat = (
+            danks_seat_from_wire(wire_first_seat)
+            if wire_first_seat is not None
+            else None
+        )
+        rem_danks: tuple[int, int, int, int] | None = None
+        if wire_remaining is not None and len(wire_remaining) == 4:
+            mapped = [0, 0, 0, 0]
+            for ws in range(4):
+                mapped[(-ws) % 4] = int(wire_remaining[ws])
+            rem_danks = (mapped[0], mapped[1], mapped[2], mapped[3])
+        return cls(
+            cards=tuple(cards_labels),
+            partner_seat=partner_seat,
+            phase=str(phase),
+            match_id=match_id,
+            level=level,
+            rev=int(rev) if rev is not None else None,
+            state_version=int(state_version) if state_version is not None else None,
+            first_seat=first_seat,
+            deal_ts=float(deal_ts) if deal_ts is not None else None,
+            remaining_danks=rem_danks,
+        )
+
+
+@dataclass(frozen=True)
+class PartnerSnapshotValidation:
+    """Result of fail-safe teammate hand validation (never raises on partner errors)."""
+
+    known: bool
+    reason: str
+    partner_hand_54: np.ndarray | None
+    partner_active: bool
+    reconciled: bool = False
+
+
+@dataclass(frozen=True)
+class DualSharedStepInputs:
+    """Per-turn tensors for Guance dual-session ONNX routing (`v1` shared + `u0080` fallback).
+
+    ``state_vec``, ``history_seq``, and ``flat_actions`` are always strictly single-view
+    Schema v3 tensors (identical whether ``use_shared_model`` is True or False).
+    When ``use_shared_model`` is False, callers must route the step to the single-view
+    fallback ONNX session (e.g. ``v51_dual_u0080_deploy.onnx``).
+    """
+
+    use_shared_model: bool
+    partner_reason: str
+    partner_reconciled: bool
+    state_vec: np.ndarray
+    history_seq: np.ndarray
+    flat_actions: np.ndarray
+    partner_state: np.ndarray | None
+    partner_belief_gt: np.ndarray | None
+    action_synergy: np.ndarray | None
+
+
+def _safe_cards_to_int16_vec(
+    cards: Any,
+) -> tuple[np.ndarray | None, str | None]:
+    """Safely parse a card label sequence or 54-dim count array without raising."""
+    if cards is None or isinstance(cards, (str, bytes)):
+        return None, "invalid_card_sequence"
+    if isinstance(cards, np.ndarray):
+        if cards.shape != (CARD_DIM,):
+            return None, "invalid_card_vector_shape"
+        if not bool(np.isfinite(cards).all()):
+            return None, "nonfinite_card_vector"
+        rounded = np.rint(cards)
+        if float(np.max(np.abs(cards - rounded))) > 1e-4:
+            return None, "noninteger_card_vector"
+        vec = rounded.astype(np.int16)
+    else:
+        vec = np.zeros(CARD_DIM, dtype=np.int16)
+        c2i = CARD_TO_IDX
+        try:
+            for raw_c in cards:
+                if not isinstance(raw_c, str):
+                    return None, "invalid_card_label"
+                idx = c2i.get(raw_c)
+                if idx is None:
+                    idx = c2i[normalize_card(raw_c)]
+                vec[idx] += 1
+        except (TypeError, ValueError, KeyError):
+            return None, "invalid_card_label"
+
+    if int(vec.min()) < 0:
+        return None, "negative_partner_card_count"
+    if int(vec.max()) > 2:
+        return None, "partner_card_exceeds_two"
+    if int(vec.sum()) > 27:
+        return None, "partner_hand_exceeds_27"
+    return vec, None
+
+
+def _try_reconcile_partner_rtt_lag(
+    partner_54: np.ndarray,
+    *,
+    expected_partner_cnt: int,
+    my_seat: int,
+    history_events: Sequence[dict[str, Any]],
+    max_partner_plays_lag: int = 2,
+) -> np.ndarray | None:
+    """Opt-in bounded suffix subtraction when ``partner_obs`` lags 1..2 partner plays behind public history."""
+    delta = int(partner_54.sum()) - int(expected_partner_cnt)
+    if delta <= 0:
+        return None
+    suffix_54 = np.zeros(CARD_DIM, dtype=np.int16)
+    collected = 0
+    partner_plays = 0
+    for ev in reversed(history_events):
+        try:
+            rel_s = _extract_event_rel_seat(ev, my_seat)
+            raw_k = ev["combo_name"] if "combo_name" in ev else ev["kind"]
+            k = normalize_kind(raw_k)
+        except (KeyError, TypeError, ValueError):
+            return None
+        if rel_s != 2 or k == "PASS":
+            continue
+        cards = ev.get("cards")
+        if not cards:
+            return None
+        ev_vec, err = _safe_cards_to_int16_vec(cards)
+        if err is not None or ev_vec is None:
+            return None
+        ev_cnt = int(ev_vec.sum())
+        if ev_cnt <= 0:
+            return None
+        partner_plays += 1
+        if partner_plays > max_partner_plays_lag:
+            return None
+        suffix_54 += ev_vec
+        collected += ev_cnt
+        if collected == delta:
+            reconciled = partner_54 - suffix_54
+            if int(reconciled.min()) < 0 or int(reconciled.sum()) != expected_partner_cnt:
+                return None
+            return reconciled
+        if collected > delta:
+            return None
+    return None
+
+
+def validate_partner_hand_snapshot(
+    *,
+    my_seat: int,
+    level: str,
+    my_hand: Sequence[str] | np.ndarray,
+    public_counts_rel: Sequence[int],
+    played_by_rel_seat: np.ndarray | Sequence[Any],
+    partner_obs: PartnerHandObservation | Sequence[str] | np.ndarray | None = None,
+    played_by_self: Sequence[str] | np.ndarray | None = None,
+    local_match_id: str | None = None,
+    local_first_seat: int | None = None,
+    local_deal_ts: float | None = None,
+    deal_ts_tolerance_sec: float = 5.0,
+    history_events: Sequence[dict[str, Any]] | None = None,
+    local_state_version: int | None = None,
+    allow_suffix_reconcile: bool = False,
+    infer_empty_when_partner_finished: bool = True,
+) -> PartnerSnapshotValidation:
+    """Fail-safe validator for optional/asynchronous Guance teammate hand snapshots.
+
+    Guarantees:
+      - Never raises on missing, stale, out-of-phase, cross-round, or double-deck-conflicting
+        partner snapshots; returns ``PartnerSnapshotValidation(known=False, reason=...)`` instead.
+      - Never mutates or contaminates single-view public state.
+      - Verifies exact double-deck conservation (``my_hand + partner_hand + total_played <= 2``)
+        and opponent total remaining card count equality before marking ``known=True``.
+    """
+    try:
+        seat = int(my_seat)
+        if isinstance(my_seat, bool) or not (0 <= seat <= 3):
+            return PartnerSnapshotValidation(False, "invalid_my_seat", None, False)
+        if len(public_counts_rel) != 4:
+            return PartnerSnapshotValidation(False, "invalid_public_counts", None, False)
+        local_lvl = normalize_level(level)
+        my_cnt = int(public_counts_rel[0])
+        next_cnt = int(public_counts_rel[1])
+        partner_cnt = int(public_counts_rel[2])
+        prev_cnt = int(public_counts_rel[3])
+        if min(my_cnt, next_cnt, partner_cnt, prev_cnt) < 0 or max(my_cnt, next_cnt, partner_cnt, prev_cnt) > 27:
+            return PartnerSnapshotValidation(False, "invalid_public_counts", None, False)
+        my_hand_f = cards_to_count_vec(my_hand, dtype=np.float32)
+        _played_4, total_played_f = _parse_played_by_rel_seat(
+            played_by_rel_seat,
+            played_by_self=played_by_self,
+        )
+    except (TypeError, ValueError, KeyError):
+        return PartnerSnapshotValidation(False, "local_state_invalid", None, False)
+
+    my_hand_54 = np.rint(my_hand_f).astype(np.int16)
+    total_played_54 = np.rint(total_played_f).astype(np.int16)
+    if (
+        int(my_hand_54.min()) < 0
+        or int(total_played_54.min()) < 0
+        or int((my_hand_54 + total_played_54).max()) > 2
+    ):
+        return PartnerSnapshotValidation(False, "local_double_deck_invalid", None, False)
+    if int(my_hand_54.sum()) != my_cnt:
+        return PartnerSnapshotValidation(False, "local_hand_count_mismatch", None, False)
+
+    opp_cnt_sum = next_cnt + prev_cnt
+
+    # Partner already finished (0 cards left): publicly known empty hand regardless of E2EE lag.
+    if partner_cnt == 0 and infer_empty_when_partner_finished:
+        rem_sum = 108 - int((my_hand_54 + total_played_54).sum())
+        if rem_sum != opp_cnt_sum:
+            return PartnerSnapshotValidation(False, "opp_count_mismatch", None, False)
+        return PartnerSnapshotValidation(
+            known=True,
+            reason="partner_finished",
+            partner_hand_54=np.zeros(CARD_DIM, dtype=np.int16),
+            partner_active=False,
+        )
+
+    if partner_obs is None:
+        return PartnerSnapshotValidation(False, "missing", None, False)
+
+    obs_state_version: int | None = None
+    obs_remaining_danks: tuple[int, int, int, int] | None = None
+    expected_partner_seat = (seat + 2) % 4
+
+    if isinstance(partner_obs, PartnerHandObservation):
+        if str(partner_obs.phase).strip().lower() != "playing":
+            return PartnerSnapshotValidation(False, "phase_inactive", None, False)
+        if isinstance(partner_obs.partner_seat, bool) or not isinstance(
+            partner_obs.partner_seat, (int, np.integer)
+        ):
+            return PartnerSnapshotValidation(False, "seat_unconfirmed", None, False)
+        obs_seat = int(partner_obs.partner_seat)
+        if not (0 <= obs_seat <= 3):
+            return PartnerSnapshotValidation(False, "seat_unconfirmed", None, False)
+        if obs_seat != expected_partner_seat:
+            return PartnerSnapshotValidation(False, "seat_mismatch", None, False)
+        if (
+            local_match_id is not None
+            and partner_obs.match_id is not None
+            and str(partner_obs.match_id) != str(local_match_id)
+        ):
+            return PartnerSnapshotValidation(False, "match_id_mismatch", None, False)
+        if partner_obs.level is not None:
+            try:
+                obs_lvl = normalize_level(str(partner_obs.level))
+            except ValueError:
+                return PartnerSnapshotValidation(False, "level_invalid", None, False)
+            if obs_lvl != local_lvl:
+                return PartnerSnapshotValidation(False, "level_mismatch", None, False)
+        if (
+            local_first_seat is not None
+            and partner_obs.first_seat is not None
+            and int(partner_obs.first_seat) != int(local_first_seat)
+        ):
+            return PartnerSnapshotValidation(False, "first_seat_mismatch", None, False)
+        if local_deal_ts is not None and partner_obs.deal_ts is not None:
+            dts = float(partner_obs.deal_ts)
+            lts = float(local_deal_ts)
+            if (not math.isfinite(dts)) or (not math.isfinite(lts)):
+                return PartnerSnapshotValidation(False, "deal_ts_invalid", None, False)
+            if abs(dts - lts) > float(deal_ts_tolerance_sec):
+                return PartnerSnapshotValidation(False, "deal_ts_mismatch", None, False)
+        obs_state_version = partner_obs.state_version
+        obs_remaining_danks = partner_obs.remaining_danks
+        raw_cards: Any = partner_obs.cards
+    else:
+        raw_cards = partner_obs
+
+    partner_54, parse_err = _safe_cards_to_int16_vec(raw_cards)
+    if parse_err is not None or partner_54 is None:
+        return PartnerSnapshotValidation(False, parse_err or "invalid_card_label", None, False)
+
+    partner_tot = int(partner_54.sum())
+    if obs_remaining_danks is not None:
+        if len(obs_remaining_danks) != 4 or int(obs_remaining_danks[expected_partner_seat]) != partner_tot:
+            return PartnerSnapshotValidation(False, "snapshot_self_inconsistent", None, False)
+
+    reconciled = False
+    if partner_tot != partner_cnt:
+        if (
+            (not allow_suffix_reconcile)
+            or partner_tot < partner_cnt
+            or history_events is None
+        ):
+            return PartnerSnapshotValidation(False, "rtt_count_mismatch", None, False)
+        if (
+            obs_state_version is not None
+            and local_state_version is not None
+            and int(obs_state_version) >= int(local_state_version)
+        ):
+            return PartnerSnapshotValidation(False, "rtt_version_not_older", None, False)
+        reconciled_54 = _try_reconcile_partner_rtt_lag(
+            partner_54,
+            expected_partner_cnt=partner_cnt,
+            my_seat=seat,
+            history_events=history_events,
+        )
+        if reconciled_54 is None:
+            return PartnerSnapshotValidation(False, "rtt_reconcile_failed", None, False)
+        partner_54 = reconciled_54
+        reconciled = True
+
+    used_3 = my_hand_54 + partner_54 + total_played_54
+    if int(used_3.min()) < 0 or int(used_3.max()) > 2:
+        return PartnerSnapshotValidation(False, "double_deck_conflict", None, False)
+
+    opp_rem_sum = 108 - int(used_3.sum())
+    if opp_rem_sum != opp_cnt_sum:
+        return PartnerSnapshotValidation(False, "opp_count_mismatch", None, False)
+
+    return PartnerSnapshotValidation(
+        known=True,
+        reason="reconciled_ok" if reconciled else "ok",
+        partner_hand_54=partner_54,
+        partner_active=(partner_cnt > 0),
+        reconciled=reconciled,
+    )
+
+
+def _decompose_hand_54(
+    hand_54: np.ndarray,
+    lvl_idx: int,
+    w_idx: int,
+) -> tuple[np.ndarray, list[int], int, int, int, int]:
+    """Decompose ``(54,)`` integer card counts into ``(nat_rank_cnt[13], suit_mask[4], wilds, bj, rj, total)``."""
+    nat_rank_cnt = np.zeros(NUM_LEVELS, dtype=np.int64)
+    suit_mask = [0, 0, 0, 0]
+    for s in range(4):
+        sm = 0
+        base = s * NUM_LEVELS
+        for r in range(NUM_LEVELS):
+            cid = base + r
+            n = int(hand_54[cid])
+            if n > 0 and cid != w_idx:
+                nat_rank_cnt[r] += n
+                sm |= 1 << r
+        suit_mask[s] = sm
+    wilds = int(hand_54[w_idx])
+    bj = int(hand_54[BJ_CARD_IDX])
+    rj = int(hand_54[RJ_CARD_IDX])
+    total = int(hand_54.sum())
+    return nat_rank_cnt, suit_mask, wilds, bj, rj, total
+
+
+def _compute_hand_struct_metrics_py(
+    nat_rank_cnt: np.ndarray,
+    suit_mask: Sequence[int],
+    wilds: int,
+    bj: int,
+    rj: int,
+    total: int,
+    lvl_idx: int,
+) -> tuple[float, int, int, int, int, int, float]:
+    """Exact Python replica of C++ ``compute_hand_struct_metrics``.
+
+    Returns ``(est_turns, stranded_low_singles, nat_straights, tp_feas, total_bombs_sf, max_bomb_tier, open_strength)``.
+    """
+    if total <= 0:
+        return 0.0, 0, 0, 0, 0, 0, 0.0
+
+    est_t, strand_low, nat_str = estimate_hand_turns_batch(
+        nat_rank_cnt[None, :],
+        np.array([bj], dtype=np.int64),
+        np.array([rj], dtype=np.int64),
+        np.array([wilds], dtype=np.int64),
+        np.array([total], dtype=np.int64),
+        lvl_idx,
+    )
+    est_turns = float(est_t[0])
+    stranded_low_singles = int(strand_low[0])
+    nat_straights = int(nat_str[0])
+
+    nat4 = 0
+    nat5 = 0
+    nat6p = 0
+    triples_cnt = 0
+    pairs_cnt = 0
+    has_wild_5p = False
+    has_wild_4p = False
+    for r in range(NUM_LEVELS):
+        rc = int(nat_rank_cnt[r])
+        if rc == 2:
+            pairs_cnt += 1
+        elif rc == 3:
+            triples_cnt += 1
+        elif rc == 4:
+            nat4 += 1
+        elif rc == 5:
+            nat5 += 1
+        elif rc >= 6:
+            nat6p += 1
+        if rc > 0:
+            if rc + wilds >= 5:
+                has_wild_5p = True
+            if rc + wilds >= 4:
+                has_wild_4p = True
+
+    has_fk = 1 if (bj == 2 and rj == 2) else 0
+    nat_sf = 0
+    feas_sf = 0
+    for s in range(4):
+        sm = int(suit_mask[s])
+        for wm in _FLUSH_WINDOW_BITMASKS:
+            pc = (sm & wm).bit_count()
+            if pc >= 5:
+                nat_sf += 1
+            if pc + wilds >= 5:
+                feas_sf += 1
+
+    tp_feas = min(triples_cnt + wilds, pairs_cnt + triples_cnt)
+    if has_fk:
+        max_bomb_tier = 5
+    elif nat6p > 0:
+        max_bomb_tier = 4
+    elif feas_sf > 0:
+        max_bomb_tier = 3
+    elif nat5 > 0 or has_wild_5p:
+        max_bomb_tier = 2
+    elif nat4 > 0 or has_wild_4p:
+        max_bomb_tier = 1
+    else:
+        max_bomb_tier = 0
+
+    eff_rj = 0 if has_fk else rj
+    eff_bj = 0 if has_fk else bj
+    no_top_ctrl = (rj + bj + wilds) == 0
+    plain_lvl = int(nat_rank_cnt[lvl_idx]) if int(nat_rank_cnt[lvl_idx]) < 4 else 0
+    loose_low = max(0.0, float(stranded_low_singles) - float(wilds))
+    excess_singles = max(0.0, loose_low - 4.0)
+    open_strength = (
+        3.8 * float(has_fk)
+        + 1.6 * float(wilds)
+        + 0.9 * float(eff_rj)
+        + 0.45 * float(eff_bj)
+        + (2.5 if nat_sf > 0 else 0.0)
+        + 1.7 * float(nat4)
+        + 2.8 * float(nat5)
+        + 3.8 * float(nat6p)
+        + 0.45 * float(plain_lvl)
+        - 0.35 * excess_singles
+        - (0.50 if no_top_ctrl else 0.0)
+    )
+    total_bombs_sf = nat4 + nat5 + nat6p + has_fk + (1 if feas_sf > 0 else 0)
+    return (
+        est_turns,
+        stranded_low_singles,
+        nat_straights,
+        tp_feas,
+        total_bombs_sf,
+        max_bomb_tier,
+        open_strength,
+    )
+
+
+def _compute_seat_threats_5_py(
+    nat_rank_cnt: np.ndarray,
+    suit_mask: Sequence[int],
+    wilds: int,
+    bj: int,
+    rj: int,
+    total_cards: int,
+    lvl_idx: int,
+) -> tuple[float, float, float, float, float]:
+    """Exact Python replica of C++ ``write_belief_seat_threats`` for one seat."""
+    has_rank_bomb = False
+    has_rank_5p = False
+    rank_mask = 0
+    for r in range(NUM_LEVELS):
+        rc = int(nat_rank_cnt[r])
+        if rc + wilds >= 4:
+            has_rank_bomb = True
+        if rc > 0:
+            rank_mask |= 1 << r
+            if rc + wilds >= 5:
+                has_rank_5p = True
+
+    has_fk = bj == 2 and rj == 2
+    has_sf = False
+    for s in range(4):
+        if has_sf:
+            break
+        sm = int(suit_mask[s])
+        for wm in _FLUSH_WINDOW_BITMASKS:
+            if (sm & wm).bit_count() + wilds >= 5:
+                has_sf = True
+                break
+
+    has_bomb = has_rank_bomb or has_fk or has_sf
+    has_big_bomb = has_rank_5p or has_sf or has_fk
+    has_high_ctrl = (bj >= 1) or (rj >= 1) or ((int(nat_rank_cnt[lvl_idx]) + wilds) >= 2)
+
+    has_straight = any((rank_mask & wm).bit_count() + wilds >= 5 for wm in _FLUSH_WINDOW_BITMASKS)
+    has_triple_plus = False
+    if (not has_straight) and total_cards >= 5:
+        for r_t in range(NUM_LEVELS):
+            if has_triple_plus:
+                break
+            c_t = int(nat_rank_cnt[r_t])
+            if c_t == 0 and wilds < 3:
+                continue
+            need_t = max(0, 3 - c_t)
+            if need_t > wilds:
+                continue
+            rem_w = wilds - need_t
+            if bj == 2 or rj == 2:
+                has_triple_plus = True
+                break
+            for r_p in range(NUM_LEVELS):
+                if r_p == r_t:
+                    continue
+                c_p = int(nat_rank_cnt[r_p])
+                if c_p >= 2 or (c_p >= 1 and rem_w >= 1) or (rem_w >= 2):
+                    has_triple_plus = True
+                    break
+
+    has_5card_combo = has_straight or has_triple_plus
+    return (
+        1.0 if has_bomb else 0.0,
+        1.0 if has_sf else 0.0,
+        1.0 if has_big_bomb else 0.0,
+        1.0 if has_high_ctrl else 0.0,
+        1.0 if has_5card_combo else 0.0,
+    )
+
+
+def _bomb_beat_key_int(kind_idx: int, size: int, raw_rank_idx: int, lvl_idx: int) -> int:
+    """Exact integer bomb total-order key matching C++ ``card_repr.hpp::bomb_beat_key``."""
+    if kind_idx == KIND_FOUR_KINGS_IDX:
+        return 100 << 16
+    if kind_idx == KIND_STRAIGHT_FLUSH_IDX:
+        return (70 << 16) | int(raw_rank_idx)
+    lvl_str = int(LEVEL_RANK_STRENGTH[lvl_idx, raw_rank_idx])
+    if size >= 6:
+        tier = 80 + (size if size < 10 else 10)
+        return (tier << 16) | (size << 8) | lvl_str
+    if size == 5:
+        return (60 << 16) | (5 << 8) | lvl_str
+    return (50 << 16) | (size << 8) | lvl_str
+
+
+def _can_beat_idx(
+    a_kind: int,
+    a_rank: int,
+    a_size: int,
+    g_kind: int,
+    g_rank: int,
+    g_size: int,
+    lvl_idx: int,
+) -> bool:
+    """Exact replica of C++ ``card_repr.hpp::can_beat``."""
+    if g_kind == KIND_PASS_IDX:
+        return a_kind != KIND_PASS_IDX
+    if a_kind == KIND_PASS_IDX:
+        return False
+    a_bomb = bool(IS_BOMB_KIND_LUT[a_kind])
+    g_bomb = bool(IS_BOMB_KIND_LUT[g_kind])
+    if a_bomb:
+        if not g_bomb:
+            return True
+        return _bomb_beat_key_int(a_kind, a_size, a_rank, lvl_idx) > _bomb_beat_key_int(
+            g_kind, g_size, g_rank, lvl_idx
+        )
+    if g_bomb:
+        return False
+    if a_kind != g_kind or a_size != g_size:
+        return False
+    if a_kind in SEQUENCE_KIND_INDICES:
+        return a_rank > g_rank
+    return int(LEVEL_RANK_STRENGTH[lvl_idx, a_rank]) > int(LEVEL_RANK_STRENGTH[lvl_idx, g_rank])
+
+
+def _action_bomb_tier_from_meta(kind_idx: int, size: int) -> int:
+    if kind_idx == KIND_FOUR_KINGS_IDX:
+        return 5
+    if kind_idx == KIND_STRAIGHT_FLUSH_IDX:
+        return 3
+    if kind_idx == KIND_BOMB_IDX:
+        if size >= 6:
+            return 4
+        if size == 5:
+            return 2
+        return 1
+    return 0
+
+
+def _infer_sequence_high_rank_py(
+    counts_nat: Sequence[int] | np.ndarray,
+    wild_cnt: int,
+    group_size: int,
+) -> int:
+    """Exact replica of C++ ``move_gen.cpp::infer_sequence_high_rank`` (returns 255 if invalid)."""
+    if group_size <= 0:
+        return 255
+    min_idx = 0
+    while min_idx <= 11 and int(counts_nat[min_idx]) == 0:
+        min_idx += 1
+    if min_idx > 11:
+        return 255
+    max_idx = 11
+    while max_idx > min_idx and int(counts_nat[max_idx]) == 0:
+        max_idx -= 1
+
+    wild_left = int(wild_cnt)
+    g = int(group_size)
+    for idx in range(min_idx, max_idx + 1):
+        c = int(counts_nat[idx])
+        if c > g:
+            return 255
+        need = g - c
+        if wild_left < need:
+            return 255
+        wild_left -= need
+
+    c_a = int(counts_nat[12])
+    if c_a > 0:
+        if c_a > g:
+            return 255
+        need_a = g - c_a
+        if wild_left < need_a:
+            return 255
+        wild_left -= need_a
+        if (11 - max_idx) * g <= wild_left:
+            return 12
+        short_low = min_idx * g
+        if short_low > wild_left:
+            return 255
+        wild_left -= short_low
+        if wild_left > 0:
+            max_idx += wild_left // g
+    elif wild_left > 0:
+        short_to_a = (12 - max_idx) * g
+        if short_to_a <= wild_left:
+            return 12
+        max_idx += wild_left // g
+
+    if max_idx < 0 or max_idx > 11:
+        return 255
+    return max_idx
+
+
+def _partner_one_turn_finish_moves(
+    nat_rank_cnt: np.ndarray,
+    suit_mask: Sequence[int],
+    wilds: int,
+    bj: int,
+    rj: int,
+    total: int,
+    lvl_idx: int,
+) -> list[tuple[int, int, int]]:
+    """Return all exact full-hand 1-turn finishing ``(kind_idx, raw_rank_idx, size)`` plays when ``1 <= total <= 10``."""
+    if total <= 0 or total > 10:
+        return []
+
+    nz_ranks = [r for r in range(NUM_LEVELS) if int(nat_rank_cnt[r]) > 0]
+    moves: list[tuple[int, int, int]] = []
+
+    if total == 1:
+        if wilds == 1:
+            moves.append((KIND_SINGLE_IDX, lvl_idx, 1))
+        elif bj == 1:
+            moves.append((KIND_SINGLE_IDX, BJ_RANK_IDX, 1))
+        elif rj == 1:
+            moves.append((KIND_SINGLE_IDX, RJ_RANK_IDX, 1))
+        elif len(nz_ranks) == 1:
+            moves.append((KIND_SINGLE_IDX, nz_ranks[0], 1))
+        return moves
+
+    if total == 2:
+        if bj == 2:
+            moves.append((KIND_PAIR_IDX, BJ_RANK_IDX, 2))
+        elif rj == 2:
+            moves.append((KIND_PAIR_IDX, RJ_RANK_IDX, 2))
+        elif wilds == 2:
+            moves.append((KIND_PAIR_IDX, lvl_idx, 2))
+        elif bj == 0 and rj == 0 and len(nz_ranks) == 1:
+            r = nz_ranks[0]
+            if int(nat_rank_cnt[r]) + wilds == 2:
+                moves.append((KIND_PAIR_IDX, r, 2))
+        return moves
+
+    if total == 3:
+        if bj == 0 and rj == 0:
+            if wilds == 3:
+                moves.append((KIND_TRIPLE_IDX, lvl_idx, 3))
+            elif len(nz_ranks) == 1:
+                r = nz_ranks[0]
+                if int(nat_rank_cnt[r]) + wilds == 3:
+                    moves.append((KIND_TRIPLE_IDX, r, 3))
+        return moves
+
+    if total == 4:
+        if bj == 2 and rj == 2:
+            moves.append((KIND_FOUR_KINGS_IDX, RJ_RANK_IDX, 4))
+        elif bj == 0 and rj == 0:
+            if wilds == 4:
+                moves.append((KIND_BOMB_IDX, lvl_idx, 4))
+            elif len(nz_ranks) == 1:
+                r = nz_ranks[0]
+                if int(nat_rank_cnt[r]) + wilds == 4:
+                    moves.append((KIND_BOMB_IDX, r, 4))
+        return moves
+
+    if total == 5:
+        if bj == 0 and rj == 0:
+            if len(nz_ranks) == 1 and int(nat_rank_cnt[nz_ranks[0]]) + wilds == 5:
+                moves.append((KIND_BOMB_IDX, nz_ranks[0], 5))
+            elif len(nz_ranks) == 2:
+                r1, r2 = nz_ranks[0], nz_ranks[1]
+                c1, c2 = int(nat_rank_cnt[r1]), int(nat_rank_cnt[r2])
+                if 1 <= c1 <= 3 and 1 <= c2 <= 3 and (c1 + c2 + wilds == 5):
+                    if c1 == 3:
+                        tp_rank = r1
+                    elif c2 == 3:
+                        tp_rank = r2
+                    else:
+                        tp_rank = (
+                            r2
+                            if int(LEVEL_RANK_STRENGTH[lvl_idx, r2]) > int(LEVEL_RANK_STRENGTH[lvl_idx, r1])
+                            else r1
+                        )
+                    moves.append((KIND_TRIPLE_PLUS_IDX, tp_rank, 5))
+
+            if nz_ranks and all(int(nat_rank_cnt[r]) <= 1 for r in nz_ranks):
+                canon_r = _infer_sequence_high_rank_py(nat_rank_cnt, wilds, 1)
+                if canon_r != 255:
+                    n_suits = sum(1 for sm in suit_mask if sm != 0)
+                    if n_suits == 1:
+                        moves.append((KIND_STRAIGHT_FLUSH_IDX, canon_r, 5))
+                    elif n_suits >= 2:
+                        moves.append((KIND_STRAIGHT_IDX, canon_r, 5))
+        elif (bj == 2 and rj == 0) or (rj == 2 and bj == 0):
+            if len(nz_ranks) == 1:
+                r = nz_ranks[0]
+                if 1 <= int(nat_rank_cnt[r]) <= 3 and int(nat_rank_cnt[r]) + wilds == 3:
+                    moves.append((KIND_TRIPLE_PLUS_IDX, r, 5))
+        return moves
+
+    if total == 6:
+        if bj == 0 and rj == 0:
+            if len(nz_ranks) == 1 and int(nat_rank_cnt[nz_ranks[0]]) + wilds == 6:
+                moves.append((KIND_BOMB_IDX, nz_ranks[0], 6))
+            rank_mask = sum(1 << r for r in nz_ranks)
+            max_c = max((int(nat_rank_cnt[r]) for r in nz_ranks), default=0)
+            if nz_ranks and max_c <= 2 and any((rank_mask & ~wm) == 0 for wm in _SP_WINDOW_BITMASKS):
+                canon_sp = _infer_sequence_high_rank_py(nat_rank_cnt, wilds, 2)
+                if canon_sp != 255:
+                    moves.append((KIND_STRAIGHT_PAIR_IDX, canon_sp, 6))
+            if nz_ranks and max_c <= 3 and any((rank_mask & ~wm) == 0 for wm in _ST_WINDOW_BITMASKS):
+                canon_st = _infer_sequence_high_rank_py(nat_rank_cnt, wilds, 3)
+                if canon_st != 255:
+                    moves.append((KIND_STRAIGHT_TRIPLE_IDX, canon_st, 6))
+        return moves
+
+    # 7..10 cards: only rank bomb can clear in 1 turn.
+    if bj == 0 and rj == 0 and len(nz_ranks) == 1:
+        r = nz_ranks[0]
+        if int(nat_rank_cnt[r]) + wilds == total:
+            moves.append((KIND_BOMB_IDX, r, total))
+    return moves
+
+
+def encode_shared_partner_features(
+    my_hand: Sequence[str] | np.ndarray,
+    partner_hand: Sequence[str] | np.ndarray,
+    level: str,
+    public_counts_rel: Sequence[int],
+    played_by_rel_seat: np.ndarray | Sequence[Any],
+    current_kind: str | None,
+    current_rank: str | None,
+    current_size: int,
+    last_player_rel: int | str | None,
+    canonical_actions: Sequence[CanonicalAction],
+    *,
+    played_by_self: Sequence[str] | np.ndarray | None = None,
+    current_cards: Sequence[str] | np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Pure-Python/NumPy ``danks_v5_dual_shared_v1`` encoder bit-exact with C++20 ``FastTable``.
+
+    Derives ``opp_unseen = 2 - my_hand - partner_hand - total_played`` purely from public state
+    plus teammate hand (zero access to opponent hands or C++ engine).
+
+    Returns:
+      - ``partner_state``     : ``(132,)`` float32
+      - ``partner_belief_gt`` : ``(21,)``  float32
+      - ``action_synergy``    : ``(N, 16)`` float32
+    """
+    if len(public_counts_rel) != 4:
+        raise ValueError(f"public_counts_rel must have length 4, got {len(public_counts_rel)}")
+
+    lvl = normalize_level(level)
+    lvl_idx = level_to_idx(lvl)
+    perm = LEVEL_PERMS[lvl_idx]
+    w_idx = wild_card_idx(lvl_idx)
+    lvl_rank_row = LEVEL_RANK_STRENGTH[lvl_idx]
+
+    my_54 = np.rint(cards_to_count_vec(my_hand, dtype=np.float32)).astype(np.int64)
+    part_54 = np.rint(cards_to_count_vec(partner_hand, dtype=np.float32)).astype(np.int64)
+    _played_4, total_played_f = _parse_played_by_rel_seat(
+        played_by_rel_seat,
+        played_by_self=played_by_self,
+    )
+    total_played_54 = np.rint(total_played_f).astype(np.int64)
+
+    unseen_54 = 2 - my_54 - total_played_54
+    opp_54 = unseen_54 - part_54
+    if int(unseen_54.min()) < 0 or int(opp_54.min()) < 0 or int(part_54.min()) < 0:
+        raise ValueError(
+            "double-deck conservation violated in encode_shared_partner_features: "
+            "my_hand + partner_hand + total_played exceeds 2 copies"
+        )
+
+    my_nat_rank, my_suit_mask, my_wild, my_bj, my_rj, my_total = _decompose_hand_54(
+        my_54, lvl_idx, w_idx
+    )
+    part_nat_rank, part_suit_mask, part_wild, part_bj, part_rj, part_total = _decompose_hand_54(
+        part_54, lvl_idx, w_idx
+    )
+    opp_nat_rank, opp_suit_mask, opp_wild, opp_bj, opp_rj, _opp_total = _decompose_hand_54(
+        opp_54, lvl_idx, w_idx
+    )
+    unseen_nat_rank, _u_sm, unseen_wild, unseen_bj, unseen_rj, _u_tot = _decompose_hand_54(
+        unseen_54, lvl_idx, w_idx
+    )
+
+    # 1. Exact partner belief ground-truth [21]
+    partner_belief = np.zeros(PARTNER_BELIEF_GT_DIM, dtype=np.float32)
+    for r in range(NUM_LEVELS):
+        uc = int(unseen_nat_rank[r])
+        if uc > 0:
+            partner_belief[PARTNER_BELIEF_OFFSET_CAT_FRAC + r] = np.float32(part_nat_rank[r]) / np.float32(uc)
+    if unseen_wild > 0:
+        partner_belief[PARTNER_BELIEF_OFFSET_CAT_FRAC + 13] = np.float32(part_wild) / np.float32(unseen_wild)
+    if unseen_bj > 0:
+        partner_belief[PARTNER_BELIEF_OFFSET_CAT_FRAC + 14] = np.float32(part_bj) / np.float32(unseen_bj)
+    if unseen_rj > 0:
+        partner_belief[PARTNER_BELIEF_OFFSET_CAT_FRAC + 15] = np.float32(part_rj) / np.float32(unseen_rj)
+
+    threats_5 = _compute_seat_threats_5_py(
+        part_nat_rank, part_suit_mask, part_wild, part_bj, part_rj, part_total, lvl_idx
+    )
+    partner_belief[PARTNER_BELIEF_OFFSET_THREATS : PARTNER_BELIEF_OFFSET_THREATS + 5] = threats_5
+
+    # 2. Structural metrics & opponent unseen pool deterministic bounds
+    (
+        my_est_turns,
+        _my_strand,
+        _my_nat_str,
+        _my_tp,
+        my_total_bombs_sf,
+        my_max_bomb_tier,
+        _my_open_str,
+    ) = _compute_hand_struct_metrics_py(
+        my_nat_rank, my_suit_mask, my_wild, my_bj, my_rj, my_total, lvl_idx
+    )
+    (
+        part_est_turns,
+        part_strand_low,
+        part_nat_str,
+        part_tp_feas,
+        part_total_bombs_sf,
+        part_max_bomb_tier,
+        part_open_str,
+    ) = _compute_hand_struct_metrics_py(
+        part_nat_rank, part_suit_mask, part_wild, part_bj, part_rj, part_total, lvl_idx
+    )
+    part_active = part_total > 0
+
+    opp_lvl_rank_cnt = [0] * 15
+    for r in range(NUM_LEVELS):
+        opp_lvl_rank_cnt[int(lvl_rank_row[r])] += int(opp_nat_rank[r])
+    opp_lvl_rank_cnt[12] += opp_wild
+    opp_lvl_rank_cnt[13] = opp_bj
+    opp_lvl_rank_cnt[14] = opp_rj
+
+    opp_higher_by_lvl_rank = [0] * 15
+    run_hi = 0
+    for s in range(14, -1, -1):
+        opp_higher_by_lvl_rank[s] = run_hi
+        run_hi += opp_lvl_rank_cnt[s]
+
+    opp_higher_by_nat_rank = [0] * NUM_LEVELS
+    run_nat_hi = 0
+    for r in range(NUM_LEVELS - 1, -1, -1):
+        opp_higher_by_nat_rank[r] = 0 if r == ACE_RANK_IDX else (run_nat_hi + opp_wild)
+        run_nat_hi += int(opp_nat_rank[r])
+
+    opp_can_fk = opp_bj == 2 and opp_rj == 2
+    opp_alive_sf = 0
+    for s in range(4):
+        sm = int(opp_suit_mask[s])
+        for wm in _FLUSH_WINDOW_BITMASKS:
+            if (sm & wm).bit_count() + opp_wild >= 5:
+                opp_alive_sf += 1
+
+    opp_max_rank_bomb = 0
+    for r in range(NUM_LEVELS):
+        rc = int(opp_nat_rank[r])
+        if rc > 0:
+            tot = rc + opp_wild
+            if tot > opp_max_rank_bomb:
+                opp_max_rank_bomb = tot
+
+    if opp_can_fk:
+        opp_max_bomb_tier = 5
+    elif opp_max_rank_bomb >= 6:
+        opp_max_bomb_tier = 4
+    elif opp_alive_sf > 0:
+        opp_max_bomb_tier = 3
+    elif opp_max_rank_bomb >= 5:
+        opp_max_bomb_tier = 2
+    elif opp_max_rank_bomb >= 4:
+        opp_max_bomb_tier = 1
+    else:
+        opp_max_bomb_tier = 0
+
+    # 3. Partner per-kind non-bomb strength bitmasks + bomb key range + 1-turn finish moves
+    part_kind_mask = [0] * 8
+    part_min_bomb_key = 0xFFFFFFFF
+    part_max_bomb_key = 0
+    part_has_any_bomb = False
+
+    if part_active:
+        pw = part_wild
+        part_nat_mask = 0
+        for r in range(NUM_LEVELS):
+            rc = int(part_nat_rank[r])
+            ls = int(lvl_rank_row[r])
+            if rc > 0:
+                part_nat_mask |= 1 << r
+                part_kind_mask[KIND_SINGLE_IDX] |= 1 << ls
+            if rc + pw >= 2 and (rc > 0 or r == lvl_idx):
+                part_kind_mask[KIND_PAIR_IDX] |= 1 << ls
+            if rc + pw >= 3 and (rc > 0 or pw >= 3):
+                part_kind_mask[KIND_TRIPLE_IDX] |= 1 << ls
+                need_t = max(0, 3 - rc)
+                rem_w = pw - need_t
+                has_pair_kick = part_bj >= 2 or part_rj >= 2
+                if not has_pair_kick:
+                    for rp in range(NUM_LEVELS):
+                        if rp == r:
+                            continue
+                        cp = int(part_nat_rank[rp])
+                        if cp >= 2 or (cp >= 1 and rem_w >= 1) or (rem_w >= 2):
+                            has_pair_kick = True
+                            break
+                if has_pair_kick:
+                    part_kind_mask[KIND_TRIPLE_PLUS_IDX] |= 1 << ls
+            if rc > 0 and rc + pw >= 4:
+                max_sz = min(10, rc + pw)
+                for sz in range(4, max_sz + 1):
+                    bk = _bomb_beat_key_int(KIND_BOMB_IDX, sz, r, lvl_idx)
+                    part_has_any_bomb = True
+                    if bk < part_min_bomb_key:
+                        part_min_bomb_key = bk
+                    if bk > part_max_bomb_key:
+                        part_max_bomb_key = bk
+
+        if pw > 0:
+            part_kind_mask[KIND_SINGLE_IDX] |= 1 << 12
+        if part_bj >= 1:
+            part_kind_mask[KIND_SINGLE_IDX] |= 1 << 13
+        if part_rj >= 1:
+            part_kind_mask[KIND_SINGLE_IDX] |= 1 << 14
+        if part_bj >= 2:
+            part_kind_mask[KIND_PAIR_IDX] |= 1 << 13
+        if part_rj >= 2:
+            part_kind_mask[KIND_PAIR_IDX] |= 1 << 14
+
+        for w_i, wm in enumerate(_FLUSH_WINDOW_BITMASKS):
+            if (part_nat_mask & wm).bit_count() + pw >= 5:
+                part_kind_mask[KIND_STRAIGHT_IDX] |= 1 << (w_i + 3)
+
+        for w_i, (r0, r1, r2) in enumerate(_SP_WINDOWS_LOCAL):
+            need = max(0, 2 - int(part_nat_rank[r0])) + max(0, 2 - int(part_nat_rank[r1])) + max(
+                0, 2 - int(part_nat_rank[r2])
+            )
+            if need <= pw:
+                part_kind_mask[KIND_STRAIGHT_PAIR_IDX] |= 1 << (w_i + 1)
+
+        for w_i, (r0, r1) in enumerate(_ST_WINDOWS_LOCAL):
+            need = max(0, 3 - int(part_nat_rank[r0])) + max(0, 3 - int(part_nat_rank[r1]))
+            if need <= pw:
+                part_kind_mask[KIND_STRAIGHT_TRIPLE_IDX] |= 1 << w_i
+
+        for s in range(4):
+            sm = int(part_suit_mask[s])
+            for w_i, wm in enumerate(_FLUSH_WINDOW_BITMASKS):
+                if (sm & wm).bit_count() + pw >= 5:
+                    bk = _bomb_beat_key_int(KIND_STRAIGHT_FLUSH_IDX, 5, w_i + 3, lvl_idx)
+                    part_has_any_bomb = True
+                    if bk < part_min_bomb_key:
+                        part_min_bomb_key = bk
+                    if bk > part_max_bomb_key:
+                        part_max_bomb_key = bk
+
+        if part_bj == 2 and part_rj == 2:
+            bk = _bomb_beat_key_int(KIND_FOUR_KINGS_IDX, 4, RJ_RANK_IDX, lvl_idx)
+            part_has_any_bomb = True
+            if bk < part_min_bomb_key:
+                part_min_bomb_key = bk
+            if bk > part_max_bomb_key:
+                part_max_bomb_key = bk
+
+    part_finish_acts = (
+        _partner_one_turn_finish_moves(
+            part_nat_rank, part_suit_mask, part_wild, part_bj, part_rj, part_total, lvl_idx
+        )
+        if (part_active and part_total <= 10)
+        else []
+    )
+    part_can_finish_1t = len(part_finish_acts) > 0
+    part_can_finish_2t = part_active and (part_can_finish_1t or part_est_turns <= 2.0)
+
+    def _partner_beats_nonbomb(k: int, r: int, sz: int) -> tuple[bool, float]:
+        if (not part_active) or k == KIND_PASS_IDX or bool(IS_BOMB_KIND_LUT[k]):
+            return False, 0.0
+        if k == KIND_STRAIGHT_IDX and sz != 5:
+            return False, 0.0
+        if k == KIND_TRIPLE_PLUS_IDX and sz != 5:
+            return False, 0.0
+        if (k == KIND_STRAIGHT_PAIR_IDX or k == KIND_STRAIGHT_TRIPLE_IDX) and sz != 6:
+            return False, 0.0
+        str_val = r if (k in SEQUENCE_KIND_INDICES) else int(lvl_rank_row[r])
+        if str_val < 0 or str_val >= 15:
+            return False, 0.0
+        hi_mask = part_kind_mask[k] & (~((1 << (str_val + 1)) - 1) & 0xFFFF)
+        if hi_mask == 0:
+            return False, 0.0
+        min_beat = (hi_mask & -hi_mask).bit_length() - 1
+        return True, float(min_beat - str_val) / 14.0
+
+    # Parse current trick state
+    norm_ck = normalize_kind(current_kind)
+    cur_sz = int(current_size or 0)
+    is_free_lead = (norm_ck == "PASS") or (cur_sz <= 0)
+    trick_kind = KIND_PASS_IDX
+    trick_rank = PASS_RANK_IDX
+    if not is_free_lead:
+        trick_kind = ACTION_KIND_TO_IDX[norm_ck]
+        if is_missing_rank(current_rank):
+            if current_cards is None:
+                raise ValueError(
+                    f"current_rank is missing ({current_rank!r}) on non-free-lead turn "
+                    f"(kind={norm_ck!r}) and current_cards is None"
+                )
+            if isinstance(current_cards, np.ndarray):
+                inferred_cards = _count_vec_to_cards(current_cards)
+            else:
+                inferred_cards = list(current_cards)
+            norm_cr = infer_action_rank(norm_ck, inferred_cards, lvl)
+        else:
+            norm_cr = normalize_rank(current_rank)
+        trick_rank = ALL_RANK_TO_IDX[norm_cr]
+
+    part_beats_trick_nb = False
+    part_beats_trick_bomb = False
+    part_beats_trick_bomb_only = False
+    if (not is_free_lead) and trick_kind != KIND_PASS_IDX and part_active:
+        part_beats_trick_nb, _ = _partner_beats_nonbomb(trick_kind, trick_rank, cur_sz)
+        if part_has_any_bomb:
+            if not bool(IS_BOMB_KIND_LUT[trick_kind]):
+                part_beats_trick_bomb = True
+            else:
+                tk = _bomb_beat_key_int(trick_kind, cur_sz, trick_rank, lvl_idx)
+                part_beats_trick_bomb = part_max_bomb_key > tk
+        part_beats_trick_bomb_only = (not part_beats_trick_nb) and part_beats_trick_bomb
+
+    # 4. Write partner_state [132]
+    partner_state = np.zeros(PARTNER_STATE_DIM, dtype=np.float32)
+    part_f = part_54.astype(np.float32) * np.float32(0.5)
+    partner_state[PARTNER_STATE_OFFSET_HAND_NAT : PARTNER_STATE_OFFSET_HAND_NAT + CARD_DIM] = part_f
+    partner_state[PARTNER_STATE_OFFSET_HAND_LVL : PARTNER_STATE_OFFSET_HAND_LVL + CARD_DIM] = part_f[perm]
+
+    part_jokers = part_bj + part_rj
+    part_lvl_cards = int(part_nat_rank[lvl_idx]) + part_wild
+    my_ctrl = my_bj + my_rj + int(my_nat_rank[lvl_idx]) + my_wild
+    part_ctrl = part_jokers + part_lvl_cards
+    opp_ctrl = opp_bj + opp_rj + int(opp_nat_rank[lvl_idx]) + opp_wild
+
+    partner_state[PARTNER_STATE_COL_WILD_COUNT] = np.float32(part_wild) * np.float32(0.5)
+    partner_state[PARTNER_STATE_COL_EST_TURNS] = np.float32(part_est_turns) / np.float32(15.0)
+    partner_state[PARTNER_STATE_COL_STRANDED_LOW_SINGLES] = np.float32(part_strand_low) / np.float32(15.0)
+    partner_state[PARTNER_STATE_COL_NAT_STRAIGHTS] = np.float32(min(part_nat_str, 6)) / np.float32(6.0)
+    partner_state[PARTNER_STATE_COL_TRIPLE_PLUS_FEAS] = np.float32(min(part_tp_feas, 6)) / np.float32(6.0)
+    partner_state[PARTNER_STATE_COL_TOTAL_BOMBS_SF] = np.float32(min(part_total_bombs_sf, 6)) / np.float32(6.0)
+    partner_state[PARTNER_STATE_COL_MAX_BOMB_TIER] = np.float32(part_max_bomb_tier) / np.float32(5.0)
+    partner_state[PARTNER_STATE_COL_OPEN_STRENGTH] = np.float32(part_open_str) / np.float32(10.0)
+    partner_state[PARTNER_STATE_COL_JOKERS] = np.float32(part_jokers) * np.float32(0.25)
+    partner_state[PARTNER_STATE_COL_LEVEL_CARDS] = np.float32(part_lvl_cards) * np.float32(0.125)
+    partner_state[PARTNER_STATE_COL_CAN_FINISH_1TURN] = 1.0 if part_can_finish_1t else 0.0
+    partner_state[PARTNER_STATE_COL_CAN_FINISH_2TURNS] = 1.0 if part_can_finish_2t else 0.0
+
+    turns_diff = (
+        max(-1.0, min(1.0, (my_est_turns - part_est_turns) / 10.0))
+        if part_active
+        else 0.0
+    )
+    min_team_turns = min(my_est_turns, part_est_turns) if part_active else my_est_turns
+    team_max_bomb_tier = max(my_max_bomb_tier, part_max_bomb_tier)
+    team_unbeatable_bomb = (
+        (team_max_bomb_tier > opp_max_bomb_tier)
+        or (my_max_bomb_tier == 5)
+        or (part_max_bomb_tier == 5)
+    )
+    perfect_info_endgame = (int(public_counts_rel[1]) == 0) or (int(public_counts_rel[3]) == 0)
+
+    partner_state[PARTNER_STATE_COL_TURNS_DIFF] = np.float32(turns_diff)
+    partner_state[PARTNER_STATE_COL_MIN_TEAM_TURNS] = np.float32(min_team_turns) / np.float32(15.0)
+    partner_state[PARTNER_STATE_COL_TEAM_BOMBS_SF] = (
+        np.float32(min(my_total_bombs_sf + part_total_bombs_sf, 8)) / np.float32(8.0)
+    )
+    partner_state[PARTNER_STATE_COL_TEAM_CTRL_ADV] = np.float32(
+        max(-1.0, min(1.0, float((my_ctrl + part_ctrl) - opp_ctrl) / 12.0))
+    )
+    partner_state[PARTNER_STATE_COL_OPP_CAN_FK] = 1.0 if opp_can_fk else 0.0
+    partner_state[PARTNER_STATE_COL_OPP_MAX_BOMB_TIER] = np.float32(opp_max_bomb_tier) / np.float32(5.0)
+    partner_state[PARTNER_STATE_COL_TEAM_UNBEATABLE_BOMB] = 1.0 if team_unbeatable_bomb else 0.0
+    partner_state[PARTNER_STATE_COL_OPP_ALIVE_SF_WIN] = np.float32(min(opp_alive_sf, 10)) / np.float32(10.0)
+    partner_state[PARTNER_STATE_COL_PARTNER_BEATS_TRICK_NB] = 1.0 if part_beats_trick_nb else 0.0
+    partner_state[PARTNER_STATE_COL_PARTNER_BEATS_TRICK_BOMB] = 1.0 if part_beats_trick_bomb_only else 0.0
+    partner_state[PARTNER_STATE_COL_PERFECT_INFO_ENDGAME] = 1.0 if perfect_info_endgame else 0.0
+    partner_state[PARTNER_STATE_COL_PARTNER_ACTIVE] = 1.0 if part_active else 0.0
+
+    # 5. Write per-action synergy [N, 16]
+    n_act = len(canonical_actions)
+    action_synergy = np.zeros((n_act, PARTNER_SYNERGY_DIM), dtype=np.float32)
+    if n_act == 0:
+        return partner_state, partner_belief, action_synergy
+
+    lp_idx = _parse_last_player_rel(last_player_rel, is_free_lead=is_free_lead)
+    trick_by_partner = (not is_free_lead) and (lp_idx == 3)
+    part_stuck = part_active and (part_est_turns >= 5.0 or part_strand_low >= 3)
+
+    c2i = CARD_TO_IDX
+    k2i = ACTION_KIND_TO_IDX
+    r2i = ALL_RANK_TO_IDX
+
+    kind_idxs = np.empty(n_act, dtype=np.int64)
+    rank_idxs = np.empty(n_act, dtype=np.int64)
+    sizes = np.empty(n_act, dtype=np.int64)
+    flat_indices: list[int] = []
+    for i, act in enumerate(canonical_actions):
+        kind_idxs[i] = k2i[act.kind]
+        rank_idxs[i] = r2i[act.rank]
+        sizes[i] = len(act.cards)
+        if act.cards:
+            base = i * CARD_DIM
+            for c in act.cards:
+                flat_indices.append(base + c2i[c])
+
+    if flat_indices:
+        played_mat = np.bincount(
+            np.asarray(flat_indices, dtype=np.int64),
+            minlength=n_act * CARD_DIM,
+        ).reshape(n_act, CARD_DIM)
+    else:
+        played_mat = np.zeros((n_act, CARD_DIM), dtype=np.int64)
+
+    after_mat = my_54[None, :] - played_mat
+    if int(after_mat.min()) < 0:
+        bad_row = int(np.argmax(np.any(after_mat < 0, axis=1)))
+        raise ValueError(
+            f"canonical action {bad_row} ({canonical_actions[bad_row]}) uses cards not in my_hand"
+        )
+    after_wilds = after_mat[:, w_idx]
+    after_rank_cnt = after_mat[:, :52].reshape(n_act, 4, 13).sum(axis=1)
+    if my_wild:
+        after_rank_cnt[:, lvl_idx] -= after_wilds
+    after_totals = my_total - sizes
+    est_after_arr, _, _ = estimate_hand_turns_batch(
+        after_rank_cnt,
+        after_mat[:, BJ_CARD_IDX],
+        after_mat[:, RJ_CARD_IDX],
+        after_wilds,
+        after_totals,
+        lvl_idx,
+    )
+
+    def _partner_has_weak_in_kind(k: int) -> bool:
+        if (not part_active) or k == KIND_PASS_IDX or bool(IS_BOMB_KIND_LUT[k]):
+            return False
+        if k in SEQUENCE_KIND_INDICES:
+            return part_kind_mask[k] != 0
+        return (part_kind_mask[k] & 0x00FF) != 0
+
+    trick_bk = (
+        _bomb_beat_key_int(trick_kind, cur_sz, trick_rank, lvl_idx)
+        if ((not is_free_lead) and bool(IS_BOMB_KIND_LUT[trick_kind]))
+        else 0
+    )
+
+    for i in range(n_act):
+        k_i = int(kind_idxs[i])
+        r_i = int(rank_idxs[i])
+        sz_i = int(sizes[i])
+        is_pass = k_i == KIND_PASS_IDX
+        is_bomb = (not is_pass) and bool(IS_BOMB_KIND_LUT[k_i])
+        is_finish = (not is_pass) and (sz_i == my_total)
+
+        if is_pass:
+            my_turns_after = my_est_turns
+        elif is_finish:
+            my_turns_after = 0.0
+        else:
+            my_turns_after = float(est_after_arr[i])
+
+        row = action_synergy[i]
+        if not is_pass:
+            if not is_bomb:
+                p_beats, beat_gap = _partner_beats_nonbomb(k_i, r_i, sz_i)
+                row[SYN_COL_PARTNER_BEATS_NB] = 1.0 if p_beats else 0.0
+                row[SYN_COL_PARTNER_BEAT_GAP] = np.float32(beat_gap) if p_beats else 0.0
+                if is_free_lead and p_beats and _partner_has_weak_in_kind(k_i):
+                    row[SYN_COL_EXACT_FEED_WEAK] = 1.0
+
+                if k_i in SEQUENCE_KIND_INDICES:
+                    opp_hi = opp_higher_by_nat_rank[r_i] if r_i < NUM_LEVELS else 0
+                else:
+                    lvl_r = int(lvl_rank_row[r_i])
+                    opp_hi = opp_higher_by_lvl_rank[lvl_r] if (0 <= lvl_r < 15) else 0
+                row[SYN_COL_HIGHEST_VS_OPPS_ONLY] = 1.0 if (opp_hi == 0) else 0.0
+                row[SYN_COL_OPP_HIGHER_NORM] = np.float32(min(2.0, float(opp_hi) / 16.0))
+            else:
+                a_tier = _action_bomb_tier_from_meta(k_i, sz_i)
+                row[SYN_COL_BOMB_GT_OPP_MAX] = (
+                    1.0 if (a_tier > opp_max_bomb_tier or k_i == KIND_FOUR_KINGS_IDX) else 0.0
+                )
+                if (not is_free_lead) and (not trick_by_partner) and part_active:
+                    cheaper_part = part_beats_trick_nb
+                    if (not cheaper_part) and part_beats_trick_bomb:
+                        my_bk = _bomb_beat_key_int(k_i, sz_i, r_i, lvl_idx)
+                        if part_min_bomb_key < my_bk:
+                            if (not bool(IS_BOMB_KIND_LUT[trick_kind])) or (part_min_bomb_key > trick_bk):
+                                cheaper_part = True
+                    row[SYN_COL_BOMB_PARTNER_CHEAPER] = 1.0 if cheaper_part else 0.0
+
+            if part_finish_acts:
+                fin_nb = False
+                fin_bomb = False
+                for fa_k, fa_r, fa_sz in part_finish_acts:
+                    if _can_beat_idx(fa_k, fa_r, fa_sz, k_i, r_i, sz_i, lvl_idx):
+                        if bool(IS_BOMB_KIND_LUT[fa_k]):
+                            fin_bomb = True
+                        else:
+                            fin_nb = True
+                row[SYN_COL_PARTNER_FINISH_1T_NB] = 1.0 if fin_nb else 0.0
+                row[SYN_COL_PARTNER_FINISH_1T_BOMB] = 1.0 if fin_bomb else 0.0
+
+            if trick_by_partner and part_active and (my_turns_after + 1.0 < part_est_turns):
+                row[SYN_COL_OVERRIDE_PARTNER_FASTER] = 1.0
+            if is_finish and part_active and part_can_finish_2t:
+                row[SYN_COL_FINISH_JIEFENG_READY] = 1.0
+        else:
+            if (not trick_by_partner) and (not is_free_lead):
+                row[SYN_COL_PASS_PARTNER_BEATS_NB] = 1.0 if part_beats_trick_nb else 0.0
+                row[SYN_COL_PASS_PARTNER_NEEDS_BOMB] = 1.0 if part_beats_trick_bomb_only else 0.0
+            elif trick_by_partner:
+                row[SYN_COL_PASS_PARTNER_CTRL_2T] = 1.0 if part_can_finish_2t else 0.0
+                row[SYN_COL_PASS_PARTNER_CTRL_STUCK] = 1.0 if part_stuck else 0.0
+
+        team_min_after = min(my_turns_after, part_est_turns) if part_active else my_turns_after
+        row[SYN_COL_TEAM_MIN_TURNS_AFTER] = np.float32(team_min_after) / np.float32(15.0)
+
+    return partner_state, partner_belief, action_synergy
+
+
+def encode_dual_shared_v1_step(
+    *,
+    my_seat: int,
+    level: str,
+    my_hand: Sequence[str] | np.ndarray,
+    public_counts_rel: Sequence[int],
+    played_by_rel_seat: np.ndarray | Sequence[Any],
+    current_kind: str | None,
+    current_rank: str | None,
+    current_size: int,
+    current_cards: Sequence[str] | np.ndarray | None,
+    last_player_rel: int | str | None,
+    history_events: Sequence[dict[str, Any]],
+    canonical_actions: Sequence[CanonicalAction],
+    partner_obs: PartnerHandObservation | Sequence[str] | np.ndarray | None = None,
+    played_by_self: Sequence[str] | np.ndarray | None = None,
+    first_finisher_rel: int | None = None,
+    local_match_id: str | None = None,
+    local_first_seat: int | None = None,
+    local_deal_ts: float | None = None,
+    deal_ts_tolerance_sec: float = 5.0,
+    local_state_version: int | None = None,
+    allow_suffix_reconcile: bool = False,
+    infer_empty_when_partner_finished: bool = True,
+) -> DualSharedStepInputs:
+    """Single-call Guance inference helper for dual-session ``v1`` shared + ``u0080`` fallback routing."""
+    state_vec, history_seq = encode_public_state(
+        my_seat=my_seat,
+        level=level,
+        my_hand=my_hand,
+        public_counts_rel=public_counts_rel,
+        played_by_rel_seat=played_by_rel_seat,
+        current_kind=current_kind,
+        current_rank=current_rank,
+        current_size=current_size,
+        current_cards=current_cards,
+        last_player_rel=last_player_rel,
+        history_events=history_events,
+        played_by_self=played_by_self,
+        first_finisher_rel=first_finisher_rel,
+    )
+    flat_actions = encode_actions_vectorized(
+        my_hand,
+        level,
+        canonical_actions,
+        public_counts_rel,
+        current_kind,
+        last_player_rel=last_player_rel,
+    )
+    val = validate_partner_hand_snapshot(
+        my_seat=my_seat,
+        level=level,
+        my_hand=my_hand,
+        public_counts_rel=public_counts_rel,
+        played_by_rel_seat=played_by_rel_seat,
+        partner_obs=partner_obs,
+        played_by_self=played_by_self,
+        local_match_id=local_match_id,
+        local_first_seat=local_first_seat,
+        local_deal_ts=local_deal_ts,
+        deal_ts_tolerance_sec=deal_ts_tolerance_sec,
+        history_events=history_events,
+        local_state_version=local_state_version,
+        allow_suffix_reconcile=allow_suffix_reconcile,
+        infer_empty_when_partner_finished=infer_empty_when_partner_finished,
+    )
+    if not val.known or val.partner_hand_54 is None:
+        return DualSharedStepInputs(
+            use_shared_model=False,
+            partner_reason=val.reason,
+            partner_reconciled=False,
+            state_vec=state_vec,
+            history_seq=history_seq,
+            flat_actions=flat_actions,
+            partner_state=None,
+            partner_belief_gt=None,
+            action_synergy=None,
+        )
+
+    partner_state, partner_belief_gt, action_synergy = encode_shared_partner_features(
+        my_hand=my_hand,
+        partner_hand=val.partner_hand_54,
+        level=level,
+        public_counts_rel=public_counts_rel,
+        played_by_rel_seat=played_by_rel_seat,
+        current_kind=current_kind,
+        current_rank=current_rank,
+        current_size=current_size,
+        last_player_rel=last_player_rel,
+        canonical_actions=canonical_actions,
+        played_by_self=played_by_self,
+        current_cards=current_cards,
+    )
+    return DualSharedStepInputs(
+        use_shared_model=True,
+        partner_reason=val.reason,
+        partner_reconciled=val.reconciled,
+        state_vec=state_vec,
+        history_seq=history_seq,
+        flat_actions=flat_actions,
+        partner_state=partner_state,
+        partner_belief_gt=partner_belief_gt,
+        action_synergy=action_synergy,
+    )
+
+
 __all__ = [
+    "DualSharedStepInputs",
+    "PartnerHandObservation",
+    "PartnerSnapshotValidation",
     "cards_to_count_vec",
+    "danks_seat_from_wire",
     "encode_actions_vectorized",
     "encode_belief_targets",
+    "encode_dual_shared_v1_step",
     "encode_privileged_full_state",
     "encode_public_state",
+    "encode_shared_partner_features",
     "estimate_hand_turns_batch",
+    "validate_partner_hand_snapshot",
 ]
 
 # Vendored for Guance danks_v5 from DanKS versions/v5/DanKS_v5/core/features.py
-# source commit 61256febbabe08d107c2e32305e732ea02553a57; original sha256 98f48d36dc3f5ac83e65eaa923dace85e716da8f74f17b80b3aed1261427b7ac;
+# source commit 8ad7d0a647f0fc8599ec278a8a18f68827d805d8; original sha256 691db39cb18fb475485a36c0a7e6d3b614beac7f09485483a0a4c476ed23895a;
 # only absolute import roots were rewritten (DanKS_v5.core. -> guance.infrastructure.model.danks_v5.vendor.).

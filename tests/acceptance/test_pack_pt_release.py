@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 from typing import Any
@@ -314,7 +315,15 @@ def test_build_commands_and_export_step_error_propagation(tmp_path: Path) -> Non
     assert "--danks-rules-source" in rel_cmd
     assert eff_dist == (ROOT / "release").resolve()
     assert arc_path is not None
-    assert arc_path.name.endswith(f"-{ident.model_id}-win64.7z")
+    assert re.search(rf"-{re.escape(ident.model_id)}-\d{{8}}-\d{{4}}-win64\.7z\Z", arc_path.name)
+    dated_arc = pack.default_archive_path(
+        dist_dir=tmp_path,
+        model_id="danks-v5-p3-2-dual-shared-blade-20261220",
+        archive_fmt="7z",
+        build_timestamp="1340",
+    )
+    assert dated_arc is not None
+    assert dated_arc.name.endswith("-danks-v5-p3-2-dual-shared-blade-20261220-1340-win64.7z")
 
     # Exclude capture runtime & no archive
     rel_no_cap, _, arc_none = pack.build_release_command(
@@ -734,3 +743,84 @@ def test_dry_run_against_real_local_checkpoints_if_available(capsys: pytest.Capt
         assert rc_bad == 1
         err = capsys.readouterr().err
         assert "danks_v4_schema_v1" in err
+
+
+def test_resolve_emqx_preset_auto_explicit_disabled_and_errors(tmp_path: Path) -> None:
+    default_preset = tmp_path / "local_data" / "config" / "emqx_preset.json"
+    explicit_preset = tmp_path / "custom_emqx.json"
+
+    # 1. Missing default returns (None, "missing")
+    path, mode = pack.resolve_emqx_preset(None, disable=False, default_path=default_preset)
+    assert path is None and mode == "missing"
+
+    # 2. Existing default auto-detects as ("auto")
+    default_preset.parent.mkdir(parents=True, exist_ok=True)
+    default_preset.write_text('{"enabled": true}\n', encoding="utf-8")
+    path, mode = pack.resolve_emqx_preset(None, disable=False, default_path=default_preset)
+    assert path == default_preset.resolve() and mode == "auto"
+
+    # 3. --no-emqx-preset explicitly disables auto-detection
+    path, mode = pack.resolve_emqx_preset(None, disable=True, default_path=default_preset)
+    assert path is None and mode == "disabled"
+
+    # 4. Explicit --emqx-preset takes precedence over default
+    explicit_preset.write_text('{"enabled": true}\n', encoding="utf-8")
+    path, mode = pack.resolve_emqx_preset(explicit_preset, disable=False, default_path=default_preset)
+    assert path == explicit_preset.resolve() and mode == "explicit"
+
+    # 5. Mutually exclusive flags or missing explicit file fail closed
+    with pytest.raises(pack.PackError):
+        pack.resolve_emqx_preset(explicit_preset, disable=True, default_path=default_preset)
+    with pytest.raises(pack.PackError):
+        pack.resolve_emqx_preset(tmp_path / "does_not_exist.json", disable=False, default_path=default_preset)
+
+
+def test_no_bundled_models_thin_mode_and_resolve_model_hub_preset(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    default_hub = tmp_path / "local_data" / "config" / "model_hub.json"
+    explicit_hub = tmp_path / "custom_hub.json"
+
+    path, mode = pack.resolve_model_hub_preset(None, disable=False, default_path=default_hub)
+    assert path is None and mode == "missing"
+
+    default_hub.parent.mkdir(parents=True, exist_ok=True)
+    default_hub.write_text('{"provider": "modelscope"}\n', encoding="utf-8")
+    path, mode = pack.resolve_model_hub_preset(None, disable=False, default_path=default_hub)
+    assert path == default_hub.resolve() and mode == "auto"
+
+    path, mode = pack.resolve_model_hub_preset(None, disable=True, default_path=default_hub)
+    assert path is None and mode == "disabled"
+
+    explicit_hub.write_text('{"provider": "generic_http"}\n', encoding="utf-8")
+    path, mode = pack.resolve_model_hub_preset(explicit_hub, disable=False, default_path=default_hub)
+    assert path == explicit_hub.resolve() and mode == "explicit"
+
+    with pytest.raises(pack.PackError):
+        pack.resolve_model_hub_preset(explicit_hub, disable=True, default_path=default_hub)
+
+    rules_dir = tmp_path / "rules"
+    rules_dir.mkdir()
+    cmd, _dist, archive = pack.build_release_command(
+        bundle_dir=None,
+        model_id="thin-remote",
+        no_bundled_models=True,
+        rules_source=rules_dir,
+        model_hub_preset=explicit_hub,
+        dist_dir=tmp_path / "dist",
+    )
+    assert "--no-bundled-models" in cmd
+    assert "--catalog-bundle" not in cmd
+    assert "--model-hub-preset" in cmd
+    assert str(explicit_hub.resolve()) in cmd
+    assert archive is not None and "thin-remote" in archive.name
+
+    rc = pack.main(["--no-bundled-models", "--no-model-hub-preset", "--no-emqx-preset", "--exclude-capture-runtime", "--dry-run"])
+    assert rc == 0
+    plan = pack._parse_trailing_json(capsys.readouterr().out)
+    assert plan is not None
+    assert plan["mode"] == "thin_no_bundled_models"
+    assert plan["no_bundled_models"] is True
+    assert plan["bundle_dir"] is None
+    assert "--no-bundled-models" in plan["build_command"]

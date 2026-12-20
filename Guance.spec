@@ -27,7 +27,7 @@ from scripts.build_release import (
     BUILD_PROFILE_ENV, CAPTURE_BACKEND_ENV, CATALOG_BUNDLES_ENV, DANKS_V4_VENDOR_MANIFEST,
     DANKS_V5_VENDOR_MANIFEST, DANKS_VENDOR_MANIFEST, EXCLUDE_LEGACY_MODEL_ENV,
     HAND_REVIEW_GLYPHS, HAND_REVIEW_PLUGIN, HAND_REVIEW_PROFILES, HAND_REVIEW_QT_DLLS,
-    PLAY_BUTTON_TEMPLATES, REMATCH_TEMPLATES,
+    NO_BUNDLED_MODELS_ENV, PLAY_BUTTON_TEMPLATES, REMATCH_TEMPLATES,
     PROFILE_DANKS_CPU, PROFILE_DANKS_ONNX, PROFILE_DEFAULT,
     allowed_qt_or_media_file, bundle_provider_runtimes, hand_review_sources,
     is_skipped_catalog_bundle,
@@ -82,6 +82,7 @@ RUNTIME_HOOK = ROOT / "scripts" / "qt_runtime_hook.py"
 EXCLUDE_CAPTURE_RUNTIME = os.environ.get("GUANCE_EXPERIMENTAL_PACKAGE_NO_CAPTURE_RUNTIME") == "1"
 CAPTURE_BACKEND = os.environ.get(CAPTURE_BACKEND_ENV, "auto").strip().lower() or "auto"
 EXCLUDE_LEGACY_MODEL = os.environ.get(EXCLUDE_LEGACY_MODEL_ENV) == "1"
+NO_BUNDLED_MODELS = os.environ.get(NO_BUNDLED_MODELS_ENV) == "1"
 SELECTED_CATALOG_BUNDLES = tuple(
     Path(item).resolve()
     for item in os.environ.get(CATALOG_BUNDLES_ENV, "").split(os.pathsep)
@@ -175,8 +176,11 @@ TARGET_HIDDEN_IMPORTS = [
     "guance.infrastructure.storage.replays",
     "guance.infrastructure.storage.win_stats_repository",
     "guance.ports.peer_sync",
+    "guance.ports.model_hub",
     "guance.application.offline_eval_sync",
     "guance.application.peer_sync_service",
+    "guance.infrastructure.model.hub_preset",
+    "guance.infrastructure.model.hub_sync",
     "guance.infrastructure.sync",
     "guance.infrastructure.sync.e2ee",
     "guance.infrastructure.sync.preset_store",
@@ -199,11 +203,13 @@ TARGET_HIDDEN_IMPORTS = [
     "guance.infrastructure.model.danks_v5",
     "guance.infrastructure.model.danks_v5.provider",
     "guance.infrastructure.model.danks_v5.onnx_runtime",
+    "guance.infrastructure.model.danks_v5.native_loader",
     "guance.infrastructure.model.danks_v5.adapter",
     "guance.infrastructure.model.danks_v5.vendor",
     "guance.infrastructure.model.danks_v5.vendor.schema",
     "guance.infrastructure.model.danks_v5.vendor.canonical",
     "guance.infrastructure.model.danks_v5.vendor.features",
+    "guance.infrastructure.model.danks_v5.vendor.blade_math",
 ]
 hand_review_datas = []
 hand_review_binaries = []
@@ -359,6 +365,12 @@ def _validated_bundle_entries(bundle_root: Path) -> list[tuple[Path, Path]]:
     except (OSError, UnicodeError, ValueError, TypeError, json.JSONDecodeError) as exc:
         raise SystemExit(f"invalid default model bundle: {manifest_path}: {exc}") from None
     allowed = {manifest_path.resolve(), artifact_path}
+    is_dual_shared_blade = (
+        provider == "danks_v5"
+        and manifest.get("runtime_contract") == "danks.v5.dual_shared_blade.v1"
+    )
+    companion_rel = (relative.parent / "u0080_batched.onnx").as_posix() if is_dual_shared_blade else None
+    belief_rel = (relative.parent / "dual_belief_v2.onnx").as_posix() if is_dual_shared_blade else None
     sums = bundle_root / "SHA256SUMS"
     if sums.exists():
         if not sums.is_file():
@@ -381,9 +393,17 @@ def _validated_bundle_entries(bundle_root: Path) -> list[tuple[Path, Path]]:
             if (not target.is_relative_to(bundle_root.resolve()) or not target.is_file()
                     or sha256(target.read_bytes()).hexdigest() != parts[0]):
                 raise SystemExit(f"model checksum mismatch: {sums}")
+            if companion_rel is not None and key == companion_rel:
+                allowed.add(target)
+            if belief_rel is not None and key == belief_rel:
+                allowed.add(target)
         if str(relative) not in seen or manifest.get("artifact_sha256") != digest:
             raise SystemExit(f"model checksum does not cover artifact: {sums}")
+        if companion_rel is not None and companion_rel not in seen:
+            raise SystemExit(f"model checksum does not cover companion artifact {companion_rel}: {sums}")
         allowed.add(sums.resolve())
+    elif is_dual_shared_blade:
+        raise SystemExit(f"dual_shared_blade bundle requires SHA256SUMS: {bundle_root}")
     extras = [path for path in bundle_root.rglob("*") if path.is_file() and path.resolve() not in allowed]
     if extras:
         raise SystemExit(f"unexpected files in model bundle: {[str(path) for path in extras[:4]]}")
@@ -392,6 +412,8 @@ def _validated_bundle_entries(bundle_root: Path) -> list[tuple[Path, Path]]:
 
 def _model_bundle_datas() -> list[tuple[str, str]]:
     """Collect only declared, strictly validated bundle files; never copy a model tree."""
+    if NO_BUNDLED_MODELS:
+        return []
     if SELECTED_CATALOG_BUNDLES:
         entries: list[tuple[str, str]] = []
         seen_names: set[str] = set()

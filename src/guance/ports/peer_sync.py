@@ -18,6 +18,9 @@ MAX_CHUNK_RAW_BYTES = 48 * 1024  # 48 KiB raw (~64 KiB base64, well under EMQX l
 MAX_BLOB_BYTES = 16 * 1024 * 1024  # 16 MiB hard cap per chunked transfer
 REPLAY_WINDOW_SECONDS = 60.0
 MIN_E2EE_SECRET_LENGTH = 16
+PEER_SYNC_ROOM_DEFAULT = "1"
+PEER_SYNC_ROOM_OFF = "off"
+PEER_SYNC_PRESET_ROOMS = ("1", "2", "3", "4")
 
 # Transport-only allowlist active right now (no gameplay/business payloads yet).
 TRANSPORT_MESSAGE_TYPES = frozenset({
@@ -314,6 +317,42 @@ def validate_device_id(device_id: str) -> str:
     return clean
 
 
+def normalize_peer_sync_room(raw: str | None) -> str:
+    """Normalize a user-selected peer-sync room choice ('1'..'4', custom tag, or 'off')."""
+    clean = str(raw or "").strip()
+    if not clean or clean.lower() in {"1", "default"}:
+        return PEER_SYNC_ROOM_DEFAULT
+    if clean.lower() in {"off", "solo", "disabled", "none"}:
+        return PEER_SYNC_ROOM_OFF
+    if not _ROOM_TAG_RE.match(clean):
+        raise PeerSyncError("room choice must match [A-Za-z0-9._-]{1,64}")
+    return clean
+
+
+def resolve_effective_room_tag(base_room_tag: str, room_choice: str | None) -> str:
+    """Map logical room choice onto MQTT/E2EE room_tag while keeping '1' backward compatible."""
+    choice = normalize_peer_sync_room(room_choice)
+    base = str(base_room_tag or "").strip() or "default"
+    if choice == PEER_SYNC_ROOM_DEFAULT:
+        return base
+    if choice == PEER_SYNC_ROOM_OFF:
+        return base
+    return choice
+
+
+def format_peer_sync_room_label(room_choice: str | None) -> str:
+    """Return a compact human-readable room badge label ('1房', '2房', '单机', or custom tag)."""
+    try:
+        choice = normalize_peer_sync_room(room_choice)
+    except PeerSyncError:
+        choice = PEER_SYNC_ROOM_DEFAULT
+    if choice == PEER_SYNC_ROOM_OFF:
+        return "单机"
+    if choice.isdigit():
+        return f"{choice}房"
+    return choice[:12]
+
+
 CommandCallback = Callable[[PeerCommand], tuple[bool, str] | None]
 BlobCallback = Callable[[PeerBlob], None]
 SnapshotCallback = Callable[[PeerSyncSnapshot], None]
@@ -380,6 +419,9 @@ __all__ = [
     "OFFLINE_EVAL_MESSAGE_TYPES",
     "OFFLINE_EVAL_SYNC_ENV_VAR",
     "PEER_PROTOCOL_VERSION",
+    "PEER_SYNC_PRESET_ROOMS",
+    "PEER_SYNC_ROOM_DEFAULT",
+    "PEER_SYNC_ROOM_OFF",
     "PeerAck",
     "PeerBlob",
     "PeerClockSkewError",
@@ -395,7 +437,10 @@ __all__ = [
     "SECRET_FORBIDDEN_PAYLOAD_KEYS",
     "SnapshotCallback",
     "TRANSPORT_MESSAGE_TYPES",
+    "format_peer_sync_room_label",
     "is_offline_eval_host",
+    "normalize_peer_sync_room",
+    "resolve_effective_room_tag",
     "validate_device_id",
     "validate_peer_payload",
 ]

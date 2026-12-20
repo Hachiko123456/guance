@@ -17,10 +17,24 @@ class FloatingWindow(QQuickWindow):
     closeRequested = Signal()
     sizeModeChanged = Signal()
     nativeGeometryChanged = Signal()
+    allowCloseChanged = Signal()
 
     def __init__(self, parent: QQuickWindow | None = None) -> None:
         super().__init__(parent)
         self._size_mode = "fit"
+        self._allow_close = False
+
+    def _get_allow_close(self) -> bool:
+        return self._allow_close
+
+    def _set_allow_close(self, value: bool) -> None:
+        flag = bool(value)
+        if flag == self._allow_close:
+            return
+        self._allow_close = flag
+        self.allowCloseChanged.emit()
+
+    allowClose = Property(bool, _get_allow_close, _set_allow_close, notify=allowCloseChanged)
 
     def _get_size_mode(self) -> str:
         return self._size_mode
@@ -58,5 +72,8 @@ class FloatingWindow(QQuickWindow):
         super().showEvent(event)
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        if self._allow_close or not self.isVisible():
+            event.accept()
+            return
         self.closeRequested.emit()
         event.ignore()

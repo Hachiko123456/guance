@@ -1605,3 +1605,533 @@ def test_settings_peer_sync_card_hidden_when_unconfigured_and_pings_when_connect
     assert ping_btn is not None and ping_btn.property("enabled") is True
     vm.request_peer_sync_ping()
     assert pings == [True]
+
+
+def test_enlarged_primary_recommendation_partner_hand_strip_and_peer_sync_badge(split_ui) -> None:
+    app, _engine, root, vm = split_ui
+    root.resize(560, 820)
+    vm.apply_status({"phase": "ready", "running": True})
+    table = _table_fixture(6)
+    deck = full_deck()
+    table["hand"] = list(deck[:27])
+    partner_cards = list(deck[54:69])  # 15 teammate cards
+    vm.apply_table_state(table)
+    vm.apply_observation(table)
+    vm.apply_advice({
+        **table,
+        "status": "ready",
+        "elapsed_ms": 42,
+        "candidates": [
+            {"kind": "full_house", "cards": table["hand"][:5]},
+            {"kind": "single", "cards": table["hand"][:1]},
+        ],
+    })
+    _settle(app, 100)
+
+    assistant_page = _child(root, "assistantPage")
+    # 1. Primary recommendation cards are enlarged (>= 48px wide, >= 64px tall on tall desktop HUD).
+    rec_flow = _quick_named(assistant_page, "currentRecommendationFlow")
+    assert rec_flow is not None
+    rec_cards = [item for item in rec_flow.childItems() if "CardFace" in item.metaObject().className()]
+    assert len(rec_cards) == 5
+    assert all(card.width() >= 48 and card.height() >= 64 for card in rec_cards)
+
+    # 2. Partner hand panel is hidden by default (solo mode), then renders sorted cards when synced.
+    partner_panel = _quick_named(assistant_page, "partnerHandPanel")
+    assert partner_panel is not None
+    assert partner_panel.property("visible") is False
+    vm.apply_partner_hand({
+        "visible": True,
+        "synced": True,
+        "cards": partner_cards,
+        "level": 6,
+        "count": len(partner_cards),
+        "status": "synced",
+        "status_text": "实时同步",
+        "seat_label": "对家",
+    })
+    _settle(app, 90)
+    assert partner_panel.property("visible") is True
+    partner_flow = _quick_named(assistant_page, "partnerHandFlow")
+    assert partner_flow is not None
+    visible_partner_cards = [
+        item for item in partner_flow.childItems()
+        if "CardFace" in item.metaObject().className() and item.property("visible") is True
+    ]
+    assert len(visible_partner_cards) == len(partner_cards)
+
+    # 3. Assistant HUD live PeerSync status badge displays connected RTT.
+    vm.apply_peer_sync({
+        "configured": True,
+        "enabled": True,
+        "state": "connected",
+        "last_rtt_ms": 47.0,
+        "status_text": "队友在线 · 47 ms",
+        "tone": "success",
+    })
+    _settle(app, 70)
+    sync_badge = _quick_named(assistant_page, "assistantPeerSyncBadge")
+    sync_text = _quick_named(assistant_page, "assistantPeerSyncText")
+    assert sync_badge is not None and sync_badge.property("visible") is True
+    assert sync_text is not None and "47ms" in str(sync_text.property("text"))
+
+    # 4. Floating HUD also shows enlarged primary cards and synced partner hand strip.
+    _click(_child(root, "floatingButton"))
+    _settle(app, 120)
+    floating = _child(root, "floatingAdviceWindow")
+    float_rec = _quick_named(floating.contentItem(), "floatingRecommendationFlow")
+    assert float_rec is not None
+    float_cards = [item for item in float_rec.childItems() if "CardFace" in item.metaObject().className()]
+    assert len(float_cards) == 5
+    assert all(card.width() >= 40 and card.height() >= 54 for card in float_cards)
+    float_partner = _quick_named(floating.contentItem(), "floatingPartnerHandPanel")
+    assert float_partner is not None and float_partner.property("visible") is True
+
+
+def test_main_window_always_on_top_pin_and_non_overlapping_snap_beside_game(split_ui) -> None:
+    from guance.infrastructure.windows.window_layering import compute_non_overlapping_snap_rect
+
+    # Pure geometry checks across right, left, bottom, and full-screen refusal.
+    right = compute_non_overlapping_snap_rect(
+        (100, 60, 1050, 640), (0, 0, 1920, 1040), desired_width=540, desired_height=720
+    )
+    assert right["ok"] is True and right["side"] == "right" and right["x"] >= 1056
+    left = compute_non_overlapping_snap_rect(
+        (900, 60, 1880, 640), (0, 0, 1920, 1040), desired_width=540, desired_height=720
+    )
+    assert left["ok"] is True and left["side"] == "left" and left["x"] + left["width"] <= 894
+    bottom = compute_non_overlapping_snap_rect(
+        (100, 20, 1820, 560), (0, 0, 1920, 1040), desired_width=540, desired_height=360
+    )
+    assert bottom["ok"] is True and bottom["side"] == "bottom" and bottom["y"] >= 566
+    refused = compute_non_overlapping_snap_rect(
+        (0, 0, 1920, 1040), (0, 0, 1920, 1040), desired_width=540, desired_height=720
+    )
+    assert refused["ok"] is False and refused["reason"] == "no_non_overlapping_space"
+
+    # QML Main.qml pin button + snapBesideGame wiring.
+    app, _engine, root, vm = split_ui
+    topmost_calls: list[tuple[int, bool]] = []
+    saved_pins: list[bool] = []
+    vm.alwaysOnTopSaveRequested.connect(saved_pins.append)
+    vm.attach_window_layering(
+        topmost_fn=lambda hwnd, flag: topmost_calls.append((hwnd, flag)) or True,
+        game_window_info_fn=lambda: {"hwnd": 777, "rect": (40, 40, 740, 500), "monitor_rect": (0, 0, 1920, 1080)},
+    )
+    pin_btn = _child(root, "alwaysOnTopButton")
+    assert pin_btn.property("visible") is True
+    assert vm.alwaysOnTop is False
+
+    _click(pin_btn)
+    _settle(app, 80)
+    assert vm.alwaysOnTop is True
+    assert saved_pins == [True]
+    assert any(flag is True for _h, flag in topmost_calls)
+
+    root.snapBesideGame()
+    _settle(app, 80)
+    assert root.property("snapToastError") is False
+    assert "无遮挡" in str(root.property("snapToastText"))
+
+
+def test_peer_sync_badge_stays_visible_in_tight_mode_conflict_banner_and_settings_room_selector(split_ui) -> None:
+    app, _engine, root, vm = split_ui
+    room_requests: list[str] = []
+    vm.peerSyncRoomRequested.connect(room_requests.append)
+
+    # 1. Short manual window (600x298, tight=true) STILL shows PeerSync status badge with room label.
+    root.setProperty("mainSizeMode", "manual")
+    root.resize(600, 298)
+    vm.apply_peer_sync({
+        "configured": True,
+        "enabled": True,
+        "state": "connected",
+        "room_choice": "1",
+        "room_label": "1房",
+        "room_id": "6c2e76aa02735671",
+        "self_short_id": "aaaa1111",
+        "peer_short_id": "bbbb2222",
+        "peer_device_name": "PC-Beta",
+        "online_peer_count": 1,
+        "status_text": "队友在线：PC-Beta",
+        "tone": "success",
+    })
+    _settle(app, 100)
+
+    assistant_page = _child(root, "assistantPage")
+    assert assistant_page.property("tight") is True
+    sync_badge = _quick_named(assistant_page, "assistantPeerSyncBadge")
+    sync_text = _quick_named(assistant_page, "assistantPeerSyncText")
+    conflict_banner = _quick_named(assistant_page, "peerSyncConflictBanner")
+    assert sync_badge is not None and sync_badge.property("visible") is True
+    assert sync_text is not None and "1房" in str(sync_text.property("text"))
+    assert conflict_banner is not None and conflict_banner.property("visible") is False
+
+    # 2. >=3 PCs conflict automatically expands the in-window guidance banner with quick room buttons.
+    root.resize(560, 760)
+    vm.apply_peer_sync({
+        "configured": True,
+        "enabled": True,
+        "state": "conflict",
+        "room_choice": "1",
+        "room_label": "1房",
+        "room_id": "6c2e76aa02735671",
+        "online_peer_count": 3,
+        "active_peers": [
+            {"device_name": "PC-B", "short_id": "bbbb2222"},
+            {"device_name": "PC-C", "short_id": "cccc3333"},
+            {"device_name": "PC-D", "short_id": "dddd4444"},
+        ],
+        "status_text": "检测到 4 台设备同时在线（超出 2 台上限，已暂停联控）",
+        "tone": "warning",
+    })
+    _settle(app, 100)
+    assert conflict_banner.property("visible") is True
+    assert "超员" in str(sync_text.property("text"))
+    conflict_txt = _quick_named(assistant_page, "peerSyncConflictText")
+    assert conflict_txt is not None and "PC-B" in str(conflict_txt.property("text"))
+
+    room2_btn = _quick_named(assistant_page, "conflictRoomBtn_2")
+    assert room2_btn is not None and room2_btn.property("enabled") is True
+    _click(room2_btn)
+    _settle(app, 60)
+    assert room_requests == ["2"]
+
+    # Conflict clears -> banner auto-hides and badge updates to 2房.
+    vm.apply_peer_sync({
+        "configured": True,
+        "enabled": True,
+        "state": "connected",
+        "room_choice": "2",
+        "room_label": "2房",
+        "room_id": "fedcba9876543210",
+        "online_peer_count": 1,
+        "active_peers": [{"device_name": "PC-D", "short_id": "dddd4444"}],
+        "status_text": "队友在线：PC-D",
+        "tone": "success",
+    })
+    _settle(app, 80)
+    assert conflict_banner.property("visible") is False
+    assert "2房" in str(sync_text.property("text"))
+
+    # 3. Settings page peerSyncCard supports quick room switch, solo 'off', and custom room input.
+    vm.navigate("settings")
+    _settle(app, 80)
+    settings_page = _child(root, "settingsPage")
+    off_btn = _quick_named(settings_page, "peerSyncRoomBtn_off")
+    assert off_btn is not None
+    _click(off_btn)
+    _settle(app, 60)
+    assert room_requests[-1] == "off"
+
+    custom_field = _quick_named(settings_page, "peerSyncCustomRoomField")
+    apply_btn = _quick_named(settings_page, "peerSyncCustomRoomApplyButton")
+    assert custom_field is not None and apply_btn is not None
+    custom_field.setProperty("text", "teamA")
+    _settle(app, 40)
+    _click(apply_btn)
+    _settle(app, 60)
+    assert room_requests[-1] == "teamA"
+
+
+def test_card_counter_duo_display_toggle_syncs_main_and_floating_persists_and_honestly_falls_back(
+    split_ui, tmp_path: Path
+) -> None:
+    """CardCounter '双排' button changes display only (外剩 -> 敌剩), syncs main+floating, and persists."""
+    from guance.application.controller import GuanceController
+    from guance.config import load_preferences
+    from guance.domain.card_counter import count_visible_cards
+    from guance.domain.cards import full_deck
+
+    app, _engine, root, vm = split_ui
+    deck = list(full_deck())
+    own_hand = deck[:27]
+    partner_hand = deck[27:54]
+
+    saved_flags: list[bool] = []
+    vm.counterExcludePartnerSaveRequested.connect(lambda v: saved_flags.append(bool(v)))
+
+    vm.apply_status({"phase": "ready", "running": True})
+    vm.apply_table_state({
+        "session_id": "s-duo-cc",
+        "game_id": "g-duo-cc-1",
+        "state_version": 2,
+        "phase": "active",
+        "level": 5,
+        "my_seat": 0,
+        "first_seat": 0,
+        "current_seat": 0,
+        "hand": own_hand,
+        "remaining": [27, 27, 27, 27],
+        "history": [],
+        "free_lead": True,
+        "trick": 1,
+        "seat_confirmed": True,
+        "card_counter": count_visible_cards(own_hand, [], level=5),
+        "counter_unseen_total": 81,
+        "counter_public_remaining_total": 81,
+    })
+    _settle(app, 90)
+
+    main_cc = _child(root, "mainCardCounter")
+    duo_btn = _quick_named(main_cc, "cardCounterDuoButton")
+    total_lbl = _quick_named(main_cc, "cardCounterTotalLabel")
+    total_val = _quick_named(main_cc, "cardCounterTotal")
+    assert duo_btn is not None and duo_btn.property("visible") is True
+    assert total_lbl is not None and str(total_lbl.property("text")) == "外剩"
+    assert str(total_val.property("text")) == "81"
+    assert vm.counterExcludePartner is False
+    assert vm.counterExcludingPartnerActive is False
+
+    # 1. Click '双排' BEFORE partner hand syncs -> preference ON, but honestly stays '外剩' (81).
+    _click(duo_btn)
+    _settle(app, 70)
+    assert vm.counterExcludePartner is True
+    assert vm.counterExcludingPartnerActive is False
+    assert saved_flags == [True]
+    assert str(total_lbl.property("text")) == "外剩"
+    assert str(total_val.property("text")) == "81"
+
+    # 2. Sync teammate's 27-card hand -> immediately switches to '敌剩' (54) on BOTH main and floating HUD!
+    vm.apply_partner_hand({
+        "visible": True,
+        "synced": True,
+        "cards": partner_hand,
+        "level": 5,
+        "count": 27,
+        "status": "synced",
+        "status_text": "实时同步",
+        "seat_label": "对家",
+    })
+    _settle(app, 90)
+    assert vm.counterExcludingPartnerActive is True
+    assert str(total_lbl.property("text")) == "敌剩"
+    assert str(total_val.property("text")) == "54"
+    # Domain table snapshot stored in ViewModel stays strictly public (81, untouched by partner cards).
+    assert vm._table["counter_public_remaining_total"] == 81
+
+    # Open floating HUD and verify synchronized '双排' toggle & '敌剩 54'.
+    _click(_child(root, "floatingButton"))
+    _settle(app, 120)
+    floating = _child(root, "floatingAdviceWindow")
+    float_cc = _quick_named(floating.contentItem(), "floatingCardCounter")
+    float_duo_btn = _quick_named(float_cc, "cardCounterDuoButton")
+    float_lbl = _quick_named(float_cc, "cardCounterTotalLabel")
+    float_val = _quick_named(float_cc, "cardCounterTotal")
+    assert float_duo_btn is not None and float_duo_btn.property("visible") is True
+    assert str(float_lbl.property("text")) == "敌剩"
+    assert str(float_val.property("text")) == "54"
+
+    # 3. Toggle OFF on floating HUD -> immediately restores '外剩 81' on BOTH windows.
+    _click(float_duo_btn)
+    _settle(app, 80)
+    assert vm.counterExcludePartner is False
+    assert vm.counterExcludingPartnerActive is False
+    assert saved_flags == [True, False]
+    assert str(float_lbl.property("text")) == "外剩"
+    assert str(float_val.property("text")) == "81"
+    assert str(total_lbl.property("text")) == "外剩"
+    assert str(total_val.property("text")) == "81"
+    _click(_child(floating, "floatingCloseButton"))
+    _settle(app, 80)
+
+    # 4. Verify Controller restores and persists 'card_counter_exclude_partner' in preferences.json.
+    paths = {
+        "data_dir": tmp_path,
+        "config_dir": tmp_path / "config",
+        "logs_dir": tmp_path / "logs",
+        "cert_dir": tmp_path / "config" / "mitmproxy",
+        "runtime_dir": tmp_path / "runtime",
+        "exports_dir": tmp_path / "exports",
+        "models_dir": tmp_path / "models",
+        "catalog_dir": tmp_path / "models" / "catalog",
+        "active_model_file": tmp_path / "models" / "active_model.json",
+        "root_dir": tmp_path,
+    }
+    vm_p = GuanceViewModel()
+    ctrl = GuanceController(vm_p, paths=paths)
+    try:
+        assert vm_p.counterExcludePartner is False
+        vm_p.set_counter_exclude_partner(True)
+        assert load_preferences(paths)["card_counter_exclude_partner"] is True
+    finally:
+        ctrl.close()
+    vm_p2 = GuanceViewModel()
+    ctrl2 = GuanceController(vm_p2, paths=paths)
+    try:
+        assert vm_p2.counterExcludePartner is True
+    finally:
+        ctrl2.close()
+
+
+def test_main_window_defaults_to_autofit_on_launch_side_snap_and_width_resize(qapp: QApplication) -> None:
+    vm = GuanceViewModel()
+    # Even if a prior run saved main_layout with sizeMode='manual', launching defaults to 'fit'
+    # while preserving the saved width/position.
+    vm.restore_main_layout({
+        "saved": True,
+        "sizeMode": "manual",
+        "x": 120,
+        "y": 80,
+        "width": 540,
+        "height": 720,
+    })
+    game_rect = [(20, 40, 380, 500)]
+    vm.attach_window_layering(
+        topmost_fn=lambda _h, _f: True,
+        game_window_info_fn=lambda: {
+            "hwnd": 777,
+            "rect": game_rect[0],
+            "monitor_rect": (0, 0, 800, 800),
+        },
+    )
+    engine = create_ui(qapp, vm)
+    root = engine.rootObjects()[0]
+    try:
+        _settle(qapp, 120)
+        auto_item = _child(root, "autoFitMenuItem")
+        assert root.property("mainSizeMode") == "fit"
+        assert int(root.width()) == 540
+        assert int(root.height()) <= 440
+        assert auto_item.property("checkable") is True
+        assert auto_item.property("checked") is True
+
+        # Pure horizontal width change preserves auto-fit height mode.
+        root.setWidth(500)
+        _settle(qapp, 120)
+        assert root.property("mainSizeMode") == "fit"
+        assert auto_item.property("checked") is True
+
+        # Snapping horizontally beside Daguandan (right/left column) keeps auto-fit height mode.
+        root.snapBesideGame()
+        _settle(qapp, 120)
+        assert root.property("snapToastError") is False
+        assert "右侧" in str(root.property("snapToastText"))
+        assert root.property("mainSizeMode") == "fit"
+        assert auto_item.property("checked") is True
+
+        # Snapping vertically below Daguandan fixes height ('manual') to avoid expanding into game.
+        game_rect[0] = (40, 40, 740, 500)
+        root.snapBesideGame()
+        _settle(qapp, 120)
+        assert root.property("snapToastError") is False
+        assert "下方" in str(root.property("snapToastText"))
+        assert root.property("mainSizeMode") == "manual"
+        assert auto_item.property("checked") is False
+
+        # Re-enabling via menu restores auto-fit height; toggling again switches to manual.
+        auto_item.triggered.emit()
+        _settle(qapp, 80)
+        assert root.property("mainSizeMode") == "fit"
+        assert auto_item.property("checked") is True
+
+        auto_item.triggered.emit()
+        _settle(qapp, 80)
+        assert root.property("mainSizeMode") == "manual"
+        assert auto_item.property("checked") is False
+    finally:
+        root.hide()
+        qapp.processEvents()
+
+
+def test_floating_window_allows_app_exit_after_being_shown_while_preserving_close_to_main(qapp: QApplication) -> None:
+    from PySide6.QtCore import QCoreApplication
+    from PySide6.QtGui import QCloseEvent
+
+    vm = GuanceViewModel()
+    engine = create_ui(qapp, vm)
+    root = engine.rootObjects()[0]
+    try:
+        qapp.processEvents()
+        floating = _child(root, "floatingAdviceWindow")
+        trigger = _child(root, "floatingButton")
+
+        # 1) While floating window is visible, closeEvent returns to main window and ignores close.
+        _click(trigger)
+        qapp.processEvents()
+        assert floating.property("visible") is True
+        assert floating.property("allowClose") is False
+
+        ev_visible = QCloseEvent()
+        QCoreApplication.sendEvent(floating, ev_visible)
+        qapp.processEvents()
+        assert ev_visible.isAccepted() is False
+        assert floating.property("visible") is False
+        assert root.property("visible") is True
+
+        # 2) Once hidden (after having been shown), closeAllWindows() sending QCloseEvent must be accepted
+        #    so Qt's quitOnLastWindowClosed / app.quit() is never aborted.
+        ev_hidden = QCloseEvent()
+        QCoreApplication.sendEvent(floating, ev_hidden)
+        assert ev_hidden.isAccepted() is True
+
+        # 3) Re-opening floating resets allowClose=False; closing main window sets allowClose=True
+        #    so even a visible floating window accepts QCloseEvent during shutdown.
+        _click(trigger)
+        qapp.processEvents()
+        assert floating.property("visible") is True
+        assert floating.property("allowClose") is False
+
+        prev_quit = qapp.quitOnLastWindowClosed()
+        qapp.setQuitOnLastWindowClosed(False)
+        try:
+            root.close()
+            qapp.processEvents()
+            assert floating.property("allowClose") is True
+            assert floating.property("visible") is False
+            ev_after_main_close = QCloseEvent()
+            QCoreApplication.sendEvent(floating, ev_after_main_close)
+            assert ev_after_main_close.isAccepted() is True
+        finally:
+            qapp.setQuitOnLastWindowClosed(prev_quit)
+    finally:
+        root.hide()
+        qapp.processEvents()
+
+
+def test_settings_page_displays_model_hub_sync_status_progress_and_emits_request(ui) -> None:
+    app, _engine, root, vm = ui
+    vm.navigate("settings")
+    app.processEvents()
+
+    bar = _child(root, "modelHubSyncBar")
+    status_txt = _child(root, "modelHubStatusText")
+    check_btn = _child(root, "modelHubCheckButton")
+    prog_bar = _child(root, "modelHubProgressBar")
+
+    # Hidden by default when unconfigured
+    assert bar.property("visible") is False
+
+    # Configured idle state shows status and enables Check Updates button
+    vm.apply_model_hub({
+        "configured": True,
+        "enabled": True,
+        "state": "up_to_date",
+        "status_text": "云端模型已是最新：danks-v5-p3-3",
+        "tone": "success",
+        "progress": 1.0,
+    })
+    app.processEvents()
+    assert bar.property("visible") is True
+    assert "danks-v5-p3-3" in str(status_txt.property("text"))
+    assert prog_bar.property("visible") is False
+    assert check_btn.property("enabled") is True
+
+    sync_requests: list[bool] = []
+    vm.modelHubSyncRequested.connect(lambda: sync_requests.append(True))
+    _click(check_btn)
+    app.processEvents()
+    assert sync_requests == [True]
+
+    # Downloading state shows progress bar and disables button while busy
+    vm.apply_model_hub({
+        "configured": True,
+        "enabled": True,
+        "state": "downloading",
+        "status_text": "正在同步 danks-v5-p3-4：55% (复用 82.0 MB)",
+        "tone": "info",
+        "progress": 0.55,
+    })
+    app.processEvents()
+    assert prog_bar.property("visible") is True
+    assert check_btn.property("enabled") is False

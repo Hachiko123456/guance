@@ -12,6 +12,7 @@ ScrollView {
     property bool modelDetailsExpanded: false
     readonly property var transferData: (viewModel && viewModel.dataTransfer) ? viewModel.dataTransfer : ({})
     readonly property var peerSyncData: (viewModel && viewModel.peerSync) ? viewModel.peerSync : ({})
+    readonly property var modelHubData: (viewModel && viewModel.modelHub) ? viewModel.modelHub : ({})
     readonly property bool transferBusy: (viewModel && viewModel.dataTransferBusy !== undefined) ? !!viewModel.dataTransferBusy : false
     readonly property string transferFeedback: (viewModel && viewModel.dataTransferFeedback !== undefined) ? String(viewModel.dataTransferFeedback || "") : ""
     readonly property string transferTone: String((transferData && transferData.feedback_tone) ? transferData.feedback_tone : "neutral")
@@ -363,6 +364,71 @@ ScrollView {
                     font.pixelSize: 11
                     Layout.fillWidth: true
                     elide: Text.ElideMiddle
+                }
+
+                Rectangle {
+                    id: modelHubSyncBar
+                    objectName: "modelHubSyncBar"
+                    visible: !!(page.modelHubData && page.modelHubData.configured)
+                    Layout.fillWidth: true
+                    implicitHeight: modelHubCol.implicitHeight + 12
+                    radius: Theme.radiusSm
+                    color: Theme.inset
+                    border.color: Theme.lineSubtle
+                    readonly property string hubState: String((page.modelHubData && page.modelHubData.state) ? page.modelHubData.state : "")
+                    readonly property bool hubBusy: hubState === "checking" || hubState === "downloading" || hubState === "verifying"
+                    readonly property string hubTone: String((page.modelHubData && page.modelHubData.tone) ? page.modelHubData.tone : "neutral")
+
+                    ColumnLayout {
+                        id: modelHubCol
+                        anchors.fill: parent
+                        anchors.margins: 6
+                        spacing: 4
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+                            Text {
+                                objectName: "modelHubStatusText"
+                                Layout.fillWidth: true
+                                text: "云端同步：" + String((page.modelHubData && page.modelHubData.status_text) ? page.modelHubData.status_text : "")
+                                color: modelHubSyncBar.hubTone === "success" ? Theme.accent
+                                     : (modelHubSyncBar.hubTone === "warning" ? Theme.amber
+                                     : (modelHubSyncBar.hubTone === "danger" ? Theme.danger : Theme.muted))
+                                font.family: Theme.family
+                                font.pixelSize: 11
+                                elide: Text.ElideRight
+                                textFormat: Text.PlainText
+                            }
+                            ActionButton {
+                                objectName: "modelHubCheckButton"
+                                text: modelHubSyncBar.hubBusy ? "同步中" : "检查更新"
+                                subtle: true
+                                implicitHeight: 24
+                                horizontalPadding: 8
+                                font.pixelSize: 11
+                                enabled: !!(viewModel && !viewModel.demoMode && page.modelHubData && page.modelHubData.enabled && !modelHubSyncBar.hubBusy)
+                                onClicked: if (viewModel && typeof viewModel.request_model_hub_sync === "function") viewModel.request_model_hub_sync()
+                            }
+                        }
+
+                        Rectangle {
+                            objectName: "modelHubProgressBar"
+                            visible: modelHubSyncBar.hubState === "downloading" || modelHubSyncBar.hubState === "verifying"
+                            Layout.fillWidth: true
+                            height: 4
+                            radius: 2
+                            color: Theme.lineSubtle
+                            Rectangle {
+                                anchors.left: parent.left
+                                anchors.top: parent.top
+                                anchors.bottom: parent.bottom
+                                radius: 2
+                                color: Theme.accent
+                                width: Math.max(4, Math.round(parent.width * Math.max(0, Math.min(1, Number((page.modelHubData && page.modelHubData.progress) ? page.modelHubData.progress : 0)))))
+                            }
+                        }
+                    }
                 }
 
                 Text {
@@ -813,11 +879,28 @@ ScrollView {
         }
 
         SectionCard {
+            id: peerSyncCardSection
             objectName: "peerSyncCard"
             visible: !!(page.peerSyncData && page.peerSyncData.configured)
             title: "双机加密通道（EMQX）"
-            subtitle: "后台自动加密连线，仅维持在线心跳"
+            subtitle: "2 台默认同在 1 房免配；3 台及以上请按组切房"
             contentPadding: 14
+            readonly property string activeRoomChoice: {
+                var r = String((page.peerSyncData && page.peerSyncData.room_choice) ? page.peerSyncData.room_choice : "1").trim()
+                return r !== "" ? r : "1"
+            }
+            readonly property string activeRoomLabel: {
+                var lbl = String((page.peerSyncData && page.peerSyncData.room_label) ? page.peerSyncData.room_label : "").trim()
+                if (lbl !== "") return lbl
+                if (activeRoomChoice === "off") return "单机"
+                return /^\d+$/.test(activeRoomChoice) ? (activeRoomChoice + "房") : activeRoomChoice.slice(0, 12)
+            }
+            function applyRoomChoice(code) {
+                var clean = String(code || "").trim()
+                if (clean === "") return
+                if (viewModel && typeof viewModel.request_peer_sync_room === "function")
+                    viewModel.request_peer_sync_room(clean)
+            }
 
             RowLayout {
                 Layout.fillWidth: true
@@ -856,12 +939,97 @@ ScrollView {
                     onClicked: if (viewModel && typeof viewModel.request_peer_sync_ping === "function") viewModel.request_peer_sync_ping()
                 }
             }
+
+            Flow {
+                Layout.fillWidth: true
+                spacing: 6
+
+                Repeater {
+                    model: [
+                        { code: "1", label: "1房（默认）" },
+                        { code: "2", label: "2房" },
+                        { code: "3", label: "3房" },
+                        { code: "4", label: "4房" },
+                        { code: "off", label: "单机关闭" }
+                    ]
+                    delegate: ActionButton {
+                        required property var modelData
+                        objectName: "peerSyncRoomBtn_" + modelData.code
+                        text: modelData.label
+                        primary: peerSyncCardSection.activeRoomChoice === modelData.code
+                        subtle: false
+                        implicitHeight: 26
+                        horizontalPadding: 10
+                        font.pixelSize: 11
+                        enabled: viewModel ? !viewModel.demoMode : false
+                        onClicked: peerSyncCardSection.applyRoomChoice(modelData.code)
+                    }
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                TextField {
+                    id: peerSyncCustomRoomField
+                    objectName: "peerSyncCustomRoomField"
+                    Layout.fillWidth: true
+                    implicitHeight: 30
+                    placeholderText: "自定义组队房号（字母/数字，如 team2）"
+                    placeholderTextColor: Theme.faint
+                    color: Theme.ink
+                    font.family: Theme.family
+                    font.pixelSize: 12
+                    leftPadding: 10
+                    rightPadding: 10
+                    enabled: viewModel ? !viewModel.demoMode : false
+                    background: Rectangle {
+                        radius: Theme.radiusMd
+                        color: Theme.inset
+                        border.width: 1
+                        border.color: peerSyncCustomRoomField.activeFocus ? Theme.accent : Theme.line
+                    }
+                    onAccepted: {
+                        var trimmed = text.trim()
+                        if (trimmed !== "") peerSyncCardSection.applyRoomChoice(trimmed)
+                    }
+                }
+
+                ActionButton {
+                    objectName: "peerSyncCustomRoomApplyButton"
+                    text: "切换房间"
+                    subtle: true
+                    implicitHeight: 30
+                    horizontalPadding: 10
+                    font.pixelSize: 12
+                    enabled: viewModel ? (!viewModel.demoMode && peerSyncCustomRoomField.text.trim() !== "") : false
+                    onClicked: peerSyncCardSection.applyRoomChoice(peerSyncCustomRoomField.text.trim())
+                }
+            }
+
+            Text {
+                objectName: "peerSyncRoomErrorText"
+                visible: String((page.peerSyncData && page.peerSyncData.room_error) ? page.peerSyncData.room_error : "") !== ""
+                Layout.fillWidth: true
+                text: String((page.peerSyncData && page.peerSyncData.room_error) ? page.peerSyncData.room_error : "")
+                color: Theme.danger
+                font.family: Theme.family
+                font.pixelSize: 11
+                wrapMode: Text.WordWrap
+                textFormat: Text.PlainText
+            }
+
             Text {
                 visible: String((page.peerSyncData && page.peerSyncData.room_id) ? page.peerSyncData.room_id : "") !== ""
+                    || peerSyncCardSection.activeRoomChoice === "off"
                 Layout.fillWidth: true
-                text: "房间：" + String(page.peerSyncData.room_id || "")
-                    + " · 本机：" + String(page.peerSyncData.self_short_id || "")
-                    + (String(page.peerSyncData.peer_short_id || "") !== "" ? (" · 队友：" + String(page.peerSyncData.peer_short_id)) : "")
+                text: peerSyncCardSection.activeRoomChoice === "off"
+                    ? ("当前：单机模式 · 本机：" + String(page.peerSyncData.self_short_id || ""))
+                    : ("房间：" + peerSyncCardSection.activeRoomLabel
+                       + (String(page.peerSyncData.room_id || "") !== "" ? ("（" + String(page.peerSyncData.room_id || "") + "）") : "")
+                       + " · 本机：" + String(page.peerSyncData.self_short_id || "")
+                       + (String(page.peerSyncData.peer_short_id || "") !== "" ? (" · 队友：" + String(page.peerSyncData.peer_short_id)) : ""))
                 color: Theme.faint
                 font.family: Theme.family
                 font.pixelSize: 11

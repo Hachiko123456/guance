@@ -9,8 +9,8 @@ from typing import Any, Callable, TextIO, TypeVar
 
 from guance.contracts import (
     CanonicalAdviceResult, CanonicalPublicGameView, CONFIRMED_DECISION_RECOMMENDATION_KIND,
-    DeclaredFacts, ModelMetadata, PUBLIC_RECOMMENDATION_KIND, decode_canonical_advice,
-    validate_advice_for_view,
+    DeclaredFacts, ModelMetadata, PUBLIC_RECOMMENDATION_KIND, PartnerEvalObservationWire,
+    decode_canonical_advice, validate_advice_for_view,
 )
 from guance.ports.model import ModelAdvisor, ModelBackendError, public_error
 from .codec import (IDENTITY_FIELDS, MAX_LINE, WORKER_PROTOCOL_VERSION, dumps, envelope,
@@ -105,7 +105,9 @@ def run(weights_path: str = "", threads: int = 2, *, requested_device: str = "au
                     if request_kind == PUBLIC_RECOMMENDATION_KIND:
                         if set(item) not in (base | {"request_kind", "observation"},
                                              base | {"request_kind", "observation",
-                                                     "declared_facts"}):
+                                                     "declared_facts"},
+                                             base | {"request_kind", "observation",
+                                                     "declared_facts", "partner_eval_obs"}):
                             raise ModelBackendError("PROTOCOL_INVALID")
                     elif request_kind == CONFIRMED_DECISION_RECOMMENDATION_KIND:
                         if (set(item) != base | {"request_kind", "decision"}
@@ -125,6 +127,7 @@ def run(weights_path: str = "", threads: int = 2, *, requested_device: str = "au
                     load(item["source"], ids)
                     continue
                 declared_facts = None
+                partner_eval_obs = None
                 if kind == "recommend" and item["request_kind"] == PUBLIC_RECOMMENDATION_KIND:
                     view = CanonicalPublicGameView.from_dict(item["observation"])
                     if (view.session_id, view.game_id, view.state_version) != (
@@ -133,6 +136,10 @@ def run(weights_path: str = "", threads: int = 2, *, requested_device: str = "au
                     if "declared_facts" in item:
                         declared_facts = DeclaredFacts.from_dict(item["declared_facts"])
                         declared_facts.validate_for_view(view)
+                    if "partner_eval_obs" in item:
+                        partner_eval_obs = PartnerEvalObservationWire.from_dict(
+                            item["partner_eval_obs"]
+                        )
                 else:
                     decision = item["decision"]
                     decision_key = (decision.get("session_id"), decision.get("game_id"),
@@ -147,11 +154,15 @@ def run(weights_path: str = "", threads: int = 2, *, requested_device: str = "au
                 if advisor is None:
                     raise ModelBackendError("MODEL_NOT_LOADED")
                 if request_kind == PUBLIC_RECOMMENDATION_KIND:
-                    if getattr(advisor, "supports_declared_facts", False):
+                    if getattr(advisor, "supports_partner_eval_obs", False):
+                        result = _provider_call(lambda: advisor.recommend(
+                            view, ids["request_id"], declared_facts=declared_facts,
+                            partner_eval_obs=partner_eval_obs))
+                    elif getattr(advisor, "supports_declared_facts", False):
                         result = _provider_call(lambda: advisor.recommend(
                             view, ids["request_id"], declared_facts=declared_facts))
                     else:
-                        # Legacy advisor protocol: never receives the facts member.
+                        # Legacy advisor protocol: never receives the facts or partner_eval_obs member.
                         result = _provider_call(lambda: advisor.recommend(view, ids["request_id"]))
                     if result.key != view.key or result.request_id != ids["request_id"]:
                         raise ModelBackendError("RESPONSE_MISMATCH")

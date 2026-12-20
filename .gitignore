@@ -37,6 +37,7 @@ env/
 
 # Local logs, recordings, proxy leases and preferences
 /local_data/
+/reports/
 /logs/*
 !/logs/.gitkeep
 /debug/captures/
@@ -50,6 +51,8 @@ proxy-lease.json
 proxy-lease.journal.jsonl
 preferences.json
 active_model.json
+emqx_preset.json
+model_hub.json
 
 # Certificate material and secrets, including packaged key stores
 *.pem

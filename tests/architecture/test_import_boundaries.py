@@ -103,7 +103,7 @@ def test_vision_and_windows_infrastructure_do_not_import_application():
 
 
 def test_ports_vision_has_no_inner_layer_dependencies():
-    for port_name in ("vision.py", "peer_sync.py"):
+    for port_name in ("vision.py", "peer_sync.py", "model_hub.py"):
         imports = _imports(SRC / "ports" / port_name)
         forbidden = sorted(name for name in imports if name.startswith("guance."))
         assert not forbidden, (port_name, forbidden)

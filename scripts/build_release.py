@@ -21,6 +21,10 @@ from guance.infrastructure.model.danks_v3.native_loader import (
     REQUIRED_EXTENSIONS as DANKS_NATIVE_EXTENSIONS,
     expected_native_specs,
 )
+from guance.infrastructure.model.danks_v5.native_loader import (
+    EXTENSION_NAME as DANKS_V5_NATIVE_EXTENSION,
+    expected_native_specs as expected_v5_native_specs,
+)
 from guance.infrastructure.model.danks_v3.source_identity import CHECKPOINT_BYTES, CHECKPOINT_SHA256
 from guance.infrastructure.model.marvel_v2.rules_oracle import verified_rules_files
 from guance.infrastructure.model.package_assets import (
@@ -68,6 +72,7 @@ CAPTURE_BACKEND_GO = "go"
 CAPTURE_BACKEND_MITMPROXY = "mitmproxy"
 CATALOG_BUNDLES_ENV = "GUANCE_BUILD_CATALOG_BUNDLES"
 EXCLUDE_LEGACY_MODEL_ENV = "GUANCE_BUILD_EXCLUDE_LEGACY_MODEL"
+NO_BUNDLED_MODELS_ENV = "GUANCE_BUILD_NO_BUNDLED_MODELS"
 PROFILE_DEFAULT = "default"
 PROFILE_MARVEL_GPU = "marvel-gpu"
 PROFILE_DANKS_CPU = "danks-cpu"
@@ -214,6 +219,7 @@ def _build_environment(*, exclude_capture_runtime: bool,
                        profile: str = PROFILE_DEFAULT,
                        catalog_bundles: tuple[Path, ...] = (),
                        exclude_legacy_model: bool = False,
+                       no_bundled_models: bool = False,
                        capture_backend: str = CAPTURE_BACKEND_AUTO) -> dict[str, str]:
     """Return an explicit environment so build modes cannot inherit each other."""
     env = os.environ.copy()
@@ -222,7 +228,10 @@ def _build_environment(*, exclude_capture_runtime: bool,
     env.pop(CAPTURE_BACKEND_ENV, None)
     env.pop(CATALOG_BUNDLES_ENV, None)
     env.pop(EXCLUDE_LEGACY_MODEL_ENV, None)
-    if catalog_bundles:
+    env.pop(NO_BUNDLED_MODELS_ENV, None)
+    if no_bundled_models:
+        env[NO_BUNDLED_MODELS_ENV] = "1"
+    elif catalog_bundles:
         env[CATALOG_BUNDLES_ENV] = os.pathsep.join(str(path) for path in catalog_bundles)
     if exclude_legacy_model:
         env[EXCLUDE_LEGACY_MODEL_ENV] = "1"
@@ -452,6 +461,20 @@ def _validate_bundle_directory(bundle: Path, *, legacy: bool,
     except (OSError, UnicodeError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
         raise RuntimeError(f"invalid default model bundle {manifest_path}: {exc}") from None
     allowed = {manifest_path.resolve(), artifact_path}
+    is_dual_shared_blade = (
+        provider == "danks_v5"
+        and manifest.get("runtime_contract") == "danks.v5.dual_shared_blade.v1"
+    )
+    companion_rel = (
+        (PurePosixPath(artifact).parent / "u0080_batched.onnx").as_posix()
+        if is_dual_shared_blade
+        else None
+    )
+    belief_rel = (
+        (PurePosixPath(artifact).parent / "dual_belief_v2.onnx").as_posix()
+        if is_dual_shared_blade
+        else None
+    )
     sums = bundle / "SHA256SUMS"
     if sums.exists():
         if not sums.is_file():
@@ -474,9 +497,17 @@ def _validate_bundle_directory(bundle: Path, *, legacy: bool,
             if (not target.is_relative_to(bundle.resolve()) or not target.is_file()
                     or _sha256(target) != parts[0]):
                 raise RuntimeError(f"model checksum mismatch: {sums}")
+            if companion_rel is not None and key == companion_rel:
+                allowed.add(target)
+            if belief_rel is not None and key == belief_rel:
+                allowed.add(target)
         if PurePosixPath(artifact).as_posix() not in seen or manifest.get("artifact_sha256") != digest:
             raise RuntimeError(f"model checksum does not cover artifact: {sums}")
+        if companion_rel is not None and companion_rel not in seen:
+            raise RuntimeError(f"model checksum does not cover companion artifact {companion_rel}: {sums}")
         allowed.add(sums.resolve())
+    elif is_dual_shared_blade:
+        raise RuntimeError(f"dual_shared_blade bundle requires SHA256SUMS: {bundle}")
     extras = [path for path in bundle.rglob("*") if path.is_file() and path.resolve() not in allowed]
     if extras:
         raise RuntimeError(f"unexpected files in model bundle: {[str(path) for path in extras[:4]]}")
@@ -485,8 +516,11 @@ def _validate_bundle_directory(bundle: Path, *, legacy: bool,
 
 def _model_bundle_files(root: Path, *,
                         catalog_bundles: tuple[Path, ...] = (),
+                        no_bundled_models: bool = False,
                         profile: str = PROFILE_DEFAULT) -> list[tuple[Path, Path]]:
     """Return explicit source/package file pairs for approved default bundles."""
+    if no_bundled_models:
+        return []
     if catalog_bundles:
         pairs: list[tuple[Path, Path]] = []
         seen_names: set[str] = set()
@@ -708,6 +742,24 @@ def _verified_danks_native_files(native_dir: Path) -> list[tuple[str, Path]]:
     return verified
 
 
+def _optional_verified_danks_v5_native_files(native_dir: Path) -> list[tuple[str, Path]]:
+    """Verify optional manifest-pinned DanKS v5 C++ ``_danks_v5_cpp`` native ``.pyd`` when present."""
+    spec = expected_v5_native_specs().get(DANKS_V5_NATIVE_EXTENSION)
+    if not spec:
+        return []
+    filename = str(spec.get("filename") or "")
+    expected_sha = str(spec.get("sha256") or "")
+    expected_bytes = int(spec.get("bytes") or 0)
+    if not filename or len(expected_sha) != 64 or expected_bytes <= 0:
+        raise RuntimeError(f"danks_v5 vendor_manifest.json has invalid native spec for {DANKS_V5_NATIVE_EXTENSION}")
+    candidate = (native_dir / filename).resolve()
+    if not candidate.is_file():
+        return []
+    if candidate.stat().st_size != expected_bytes or _sha256(candidate) != expected_sha:
+        raise RuntimeError(f"DanKS v5 native binary identity mismatch: {candidate}")
+    return [(filename, candidate)]
+
+
 def _danks_inputs(rules_source: Path | None, *,
                   native_dir: Path | None = None,
                   root: Path | None = None) -> dict[str, Path]:
@@ -814,7 +866,10 @@ def _install_danks_runtime(package: Path, inputs: dict[str, Path]) -> dict[str, 
     native_dir = inputs.get("native_dir")
     native_copied = 0
     if native_dir is not None:
-        for filename, source in _verified_danks_native_files(native_dir):
+        for filename, source in (
+            *_verified_danks_native_files(native_dir),
+            *_optional_verified_danks_v5_native_files(native_dir),
+        ):
             _copy_file(source, runtime_root / DANKS_NATIVE_DIR_NAME / filename)
             native_copied += 1
             copied += 1
@@ -1053,7 +1108,10 @@ def _install_danks_onnx_runtime(package: Path, inputs: dict[str, Path]) -> dict[
     native_dir = inputs.get("native_dir")
     native_copied = 0
     if native_dir is not None:
-        for filename, source in _verified_danks_native_files(native_dir):
+        for filename, source in (
+            *_verified_danks_native_files(native_dir),
+            *_optional_verified_danks_v5_native_files(native_dir),
+        ):
             _copy_file(source, runtime_root / DANKS_NATIVE_DIR_NAME / filename)
             native_copied += 1
             copied += 1
@@ -1066,6 +1124,7 @@ def _install_danks_onnx_runtime(package: Path, inputs: dict[str, Path]) -> dict[
 
 def _validate_danks_onnx_package(package: Path, inputs: dict[str, Path], *,
                                  catalog_bundles: tuple[Path, ...] = (),
+                                 no_bundled_models: bool = False,
                                  root: Path | None = None) -> None:
     internal = package / "_internal"
     runtime_root = internal / DANKS_RUNTIME_DIR_NAME
@@ -1132,26 +1191,41 @@ def _validate_danks_onnx_package(package: Path, inputs: dict[str, Path], *,
         raise RuntimeError(f"danks-onnx package validation failed; .pt weights are present: {stray_pt}")
     models_root = internal / "data" / "models"
     catalog_root = models_root / "catalog"
-    if not catalog_root.is_dir():
-        raise RuntimeError("danks-onnx package validation failed; catalog directory is missing")
-    if catalog_bundles:
-        for bundle in catalog_bundles:
-            packaged_bundle = catalog_root / bundle.name
-            _validate_bundle_directory(packaged_bundle, legacy=False, profile=PROFILE_DANKS_ONNX)
-    danks_bundle_count = 0
-    for bundle_dir in sorted(path for path in catalog_root.iterdir() if path.is_dir()):
-        _validate_bundle_directory(bundle_dir, legacy=False, profile=PROFILE_DANKS_ONNX)
-        manifest = json.loads((bundle_dir / "manifest.json").read_text(encoding="utf-8"))
-        if manifest.get("provider") in _DANKS_ONNX_PROVIDERS:
-            _validate_danks_onnx_bundle(bundle_dir)
-            danks_bundle_count += 1
-    if danks_bundle_count == 0:
-        raise RuntimeError(
-            "danks-onnx package validation failed; at least one verified DanKS V3 ONNX bundle (or DanKS V4/V5 ONNX bundle) is required"
+    if no_bundled_models:
+        stray_onnx = sorted(
+            path.relative_to(package).as_posix()
+            for path in package.rglob("*")
+            if path.is_file() and path.suffix.lower() == ".onnx"
         )
+        if stray_onnx:
+            raise RuntimeError(
+                f"danks-onnx thin package validation failed; bundled .onnx weights present: {stray_onnx}"
+            )
+    else:
+        if not catalog_root.is_dir():
+            raise RuntimeError("danks-onnx package validation failed; catalog directory is missing")
+        if catalog_bundles:
+            for bundle in catalog_bundles:
+                packaged_bundle = catalog_root / bundle.name
+                _validate_bundle_directory(packaged_bundle, legacy=False, profile=PROFILE_DANKS_ONNX)
+        danks_bundle_count = 0
+        for bundle_dir in sorted(path for path in catalog_root.iterdir() if path.is_dir()):
+            _validate_bundle_directory(bundle_dir, legacy=False, profile=PROFILE_DANKS_ONNX)
+            manifest = json.loads((bundle_dir / "manifest.json").read_text(encoding="utf-8"))
+            if manifest.get("provider") in _DANKS_ONNX_PROVIDERS:
+                _validate_danks_onnx_bundle(bundle_dir)
+                danks_bundle_count += 1
+        if danks_bundle_count == 0:
+            raise RuntimeError(
+                "danks-onnx package validation failed; at least one verified DanKS V3 ONNX bundle (or DanKS V4/V5 ONNX bundle) is required"
+            )
     if "native_dir" in inputs:
         packaged_native = runtime_root / DANKS_NATIVE_DIR_NAME
         _verified_danks_native_files(packaged_native)
+        src_v5_native = _optional_verified_danks_v5_native_files(inputs["native_dir"])
+        pkg_v5_native = _optional_verified_danks_v5_native_files(packaged_native)
+        if [name for name, _ in pkg_v5_native] != [name for name, _ in src_v5_native]:
+            raise RuntimeError("danks-onnx package validation failed; DanKS v5 native binary mismatch")
         packaged_manifest = internal / DANKS_VENDOR_MANIFEST
         if not packaged_manifest.is_file():
             raise RuntimeError("danks-onnx package validation failed; vendor_manifest.json is missing")
@@ -1159,6 +1233,13 @@ def _validate_danks_onnx_package(package: Path, inputs: dict[str, Path], *,
             source_manifest = root / "src" / DANKS_VENDOR_MANIFEST
             if source_manifest.is_file() and _sha256(packaged_manifest) != _sha256(source_manifest):
                 raise RuntimeError("danks-onnx package validation failed; vendor_manifest.json differs from source")
+            source_v5_manifest = root / "src" / DANKS_V5_VENDOR_MANIFEST
+            packaged_v5_manifest = internal / DANKS_V5_VENDOR_MANIFEST
+            if source_v5_manifest.is_file():
+                if not packaged_v5_manifest.is_file():
+                    raise RuntimeError("danks-onnx package validation failed; danks_v5 vendor_manifest.json is missing")
+                if _sha256(packaged_v5_manifest) != _sha256(source_v5_manifest):
+                    raise RuntimeError("danks-onnx package validation failed; danks_v5 vendor_manifest.json differs from source")
     go_helper = internal / "runtime" / "capture" / "guance-capture.exe"
     mitm_helper = internal / "runtime" / "mitmproxy"
     if "rules_source" in inputs:
@@ -1185,6 +1266,7 @@ def _validate_package(root: Path, package: Path | None = None, *, capture_runtim
                       danks_onnx_inputs: dict[str, Path] | None = None,
                       catalog_bundles: tuple[Path, ...] = (),
                       exclude_legacy_model: bool = False,
+                      no_bundled_models: bool = False,
                       profile: str | None = None) -> None:
     package = package if package is not None else root / "release" / "Guance"
     internal = package / "_internal"
@@ -1286,7 +1368,7 @@ def _validate_package(root: Path, package: Path | None = None, *, capture_runtim
         raise RuntimeError("package validation failed; packaged legacy model differs from the source model")
 
     expected_bundles = _model_bundle_files(
-        root, catalog_bundles=catalog_bundles, profile=resolved_profile,
+        root, catalog_bundles=catalog_bundles, no_bundled_models=no_bundled_models, profile=resolved_profile,
     )
     actual_bundle_root = internal / "data" / "models"
     # Expected destinations are relative to _internal (they carry the
@@ -1336,7 +1418,8 @@ def _validate_package(root: Path, package: Path | None = None, *, capture_runtim
         )
     elif danks_onnx_inputs is not None:
         _validate_danks_onnx_package(
-            package, danks_onnx_inputs, catalog_bundles=catalog_bundles, root=root,
+            package, danks_onnx_inputs, catalog_bundles=catalog_bundles,
+            no_bundled_models=no_bundled_models, root=root,
         )
     elif (internal / DANKS_RUNTIME_DIR_NAME).exists():
         raise RuntimeError("package validation failed; DanKS runtime is present in a non-danks profile")
@@ -1512,6 +1595,16 @@ def main() -> int:
         help="omit legacy data/profiles/tencent_daguandan/models/best.npz from the package",
     )
     parser.add_argument(
+        "--no-bundled-models", action="store_true",
+        help="omit bundled catalog model weights (thin danks-onnx release synced via remote model hub)",
+    )
+    parser.add_argument(
+        "--model-hub-preset",
+        type=Path,
+        default=None,
+        help="optional local model_hub.json to seal as portable_v1 into <package>/config/model_hub.json (never committed to Git)",
+    )
+    parser.add_argument(
         "--dist-archive",
         choices=("none", "7z", "zip"),
         default="none",
@@ -1570,7 +1663,10 @@ def main() -> int:
             danks_onnx_inputs = _danks_onnx_inputs(
                 args.danks_rules_source, native_dir=args.danks_native_dir, root=root,
             )
-            if catalog_bundles:
+            if args.no_bundled_models:
+                if catalog_bundles:
+                    raise RuntimeError("--no-bundled-models cannot be combined with --catalog-bundle")
+            elif catalog_bundles:
                 danks_count = 0
                 for bundle in catalog_bundles:
                     _validate_bundle_directory(bundle, legacy=False, profile=PROFILE_DANKS_ONNX)
@@ -1629,6 +1725,7 @@ def main() -> int:
         "capture_runtime": "excluded" if args.exclude_capture_runtime else "included",
         "capture_backend": None if args.exclude_capture_runtime else args.capture_backend,
         "catalog_bundles": [path.name for path in catalog_bundles],
+        "no_bundled_models": bool(args.no_bundled_models),
         "exclude_legacy_model": bool(args.exclude_legacy_model),
         "danks_native": str(active_danks_inputs["native_dir"]) if active_danks_inputs and "native_dir" in active_danks_inputs else None,
         "dist": str(dist),
@@ -1676,6 +1773,7 @@ def main() -> int:
             profile=args.profile,
             catalog_bundles=catalog_bundles,
             exclude_legacy_model=args.exclude_legacy_model,
+            no_bundled_models=bool(args.no_bundled_models),
             capture_backend=args.capture_backend,
         )
         build = subprocess.run(command, cwd=root, env=build_env, check=False)
@@ -1698,8 +1796,38 @@ def main() -> int:
             danks_onnx_inputs=danks_onnx_inputs,
             catalog_bundles=catalog_bundles,
             exclude_legacy_model=args.exclude_legacy_model,
+            no_bundled_models=bool(args.no_bundled_models),
             profile=args.profile,
         )
+        if args.model_hub_preset is not None:
+            from dataclasses import replace as _dc_replace
+            from guance.infrastructure.model.hub_preset import (
+                DEFAULT_MODEL_HUB_FILENAME,
+                load_model_hub_preset_file,
+                redact_model_hub_config,
+                write_portable_model_hub_preset,
+            )
+
+            hub_cfg = load_model_hub_preset_file(args.model_hub_preset.resolve(), source="release_build")
+            dest_hub_dir = dist / "Guance" / "config"
+            dest_hub_dir.mkdir(parents=True, exist_ok=True)
+            if hub_cfg.ca_cert_path:
+                src_ca = Path(hub_cfg.ca_cert_path)
+                if src_ca.is_file():
+                    dest_ca = dest_hub_dir / "model_hub_ca.pem"
+                    shutil.copy2(src_ca, dest_ca)
+                    hub_cfg = _dc_replace(hub_cfg, ca_cert_path="model_hub_ca.pem")
+            dest_hub = dest_hub_dir / DEFAULT_MODEL_HUB_FILENAME
+            write_portable_model_hub_preset(dest_hub, hub_cfg)
+            print(
+                json.dumps(
+                    {
+                        "model_hub_preset_installed": str(dest_hub),
+                        "model_hub_preset": redact_model_hub_config(hub_cfg),
+                    },
+                    sort_keys=True,
+                )
+            )
         if args.emqx_preset is not None:
             from guance.infrastructure.sync.preset_store import (
                 DEFAULT_PRESET_FILENAME,

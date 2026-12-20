@@ -314,22 +314,29 @@ def human_input_since_tick(own_tick_ms: int, *, grace_ms: int = 400) -> bool | N
     return delta > max(0, int(grace_ms))
 
 
-def point_hits_window(point: tuple[int, int], game_hwnd: int) -> bool:
-    """Return True only if the topmost visible window at physical ``point`` belongs to ``game_hwnd``."""
+def check_point_occlusion(point: tuple[int, int], game_hwnd: int) -> tuple[bool, int]:
+    """Return ``(hits_game, root_hwnd)`` for the topmost visible window at physical ``point``."""
     if sys.platform != "win32" or not isinstance(game_hwnd, int) or game_hwnd <= 0:
-        return False
+        return (False, 0)
     try:
         with dpi_aware_v2():
             pt = W.POINT(int(point[0]), int(point[1]))
             hit = int(_user32("WindowFromPoint", W.HWND, W.POINT)(pt) or 0)
             if hit <= 0:
-                return False
+                return (False, 0)
             if hit == game_hwnd:
-                return True
+                return (True, game_hwnd)
             root = int(_user32("GetAncestor", W.HWND, W.HWND, W.UINT)(hit, _GA_ROOT) or 0)
-            return root == game_hwnd
+            effective_root = root if root > 0 else hit
+            return (effective_root == game_hwnd, effective_root)
     except Exception:
-        return False
+        return (False, 0)
+
+
+def point_hits_window(point: tuple[int, int], game_hwnd: int) -> bool:
+    """Return True only if the topmost visible window at physical ``point`` belongs to ``game_hwnd``."""
+    hits, _root = check_point_occlusion(point, game_hwnd)
+    return hits
 
 
 @contextmanager

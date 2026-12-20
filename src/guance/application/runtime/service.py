@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from guance.contracts import SourceFrame
 from guance.infrastructure.capture.diagnostics import BoundedDiagnostics, redact_text, redact_value
@@ -30,6 +31,38 @@ from guance.ports.capture import (
     UpstreamProxy,
     is_go_capture_helper,
 )
+
+
+def _describe_existing_pac_conflict(url: str) -> str:
+    """Return a sanitized, actionable conflict message for an active AutoConfigURL."""
+    raw = str(url or "").strip()
+    try:
+        parsed = urlsplit(raw)
+        hostname = (parsed.hostname or "").strip().lower()
+        scheme = (parsed.scheme or "").strip().lower()
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+    except ValueError:
+        hostname = ""
+        scheme = ""
+        port = None
+    if hostname:
+        host_part = f"[{hostname}]" if ":" in hostname else hostname
+        host_port = f"{host_part}:{port}" if port is not None else host_part
+        safe_origin = f"{scheme}://{host_port}" if scheme else host_port
+        is_loopback = hostname in {"127.0.0.1", "localhost", "::1"} or hostname.startswith("127.")
+        if is_loopback:
+            return (
+                f"系统已启用本地代理脚本（使用设置脚本：{safe_origin}），可能是上次残留或本机代理软件的 PAC。"
+                "请先确认任务管理器无残留 Guance 进程，并在 Windows 代理设置中关闭「使用设置脚本」（或点击「修复网络」）后重试。"
+            )
+        return (
+            f"系统已启用其他代理脚本（使用设置脚本：{safe_origin}）。"
+            "为保留原网络配置，采集未启动；请先在 Windows 代理设置中关闭「使用设置脚本」（或将代理切换为手动系统代理模式）后重试。"
+        )
+    return "系统已启用其他代理脚本（使用设置脚本）。为保留原网络配置，采集未启动；请先在 Windows 代理设置中关闭「使用设置脚本」后重试。"
 
 
 @dataclass(frozen=True, slots=True)
@@ -610,7 +643,7 @@ class RuntimeService:
         self, config: CaptureConfig, original: ProxySnapshot,
     ) -> tuple[CaptureConfig, ProxySnapshot]:
         if original.auto_config_url:
-            raise ProxyRoutingError("系统已启用其他代理脚本（使用设置脚本）。为保留原网络配置，采集未启动。")
+            raise ProxyRoutingError(_describe_existing_pac_conflict(original.auto_config_url))
         if original.auto_detect and self._proxy.wpad_available():
             raise ProxyRoutingError("系统「自动检测设置」发现了网络代理脚本（WPAD）。请关闭 Windows 代理中的「自动检测设置」后重试。")
         routing = build_scoped_routing(original, config.allowed_hosts, config.listen_host, config.listen_port)

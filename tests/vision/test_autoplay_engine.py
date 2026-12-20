@@ -1330,3 +1330,93 @@ def test_duo_team_settlement_uniformly_clicks_play_again_on_initial_and_retry_wh
     assert WIN[0] + switch_box[0] <= sx <= WIN[0] + switch_box[2]
     assert WIN[1] + switch_box[1] <= sy <= WIN[1] + switch_box[3]
 
+
+def test_duo_team_settlement_routes_captain_to_switch_and_teammate_to_again_with_fallback() -> None:
+    """Auto captain detection clicks '换对手' for captain, '再来一局' for teammate, with 5s anti-deadlock fallback."""
+    from guance.application.autoplay import REMATCH_STALE_RETRY_SECONDS
+    from guance.ports.vision import Scene
+
+    clock = FakeClock(1200.0)
+    again_box = (660, 540, 810, 582)
+    switch_box = (320, 540, 480, 582)
+    team_scene = Scene(
+        "settlement",
+        button=again_box,
+        switch_button=switch_box,
+        reason="verified_team_settlement",
+    )
+
+    # 1. Auto-detected CAPTAIN (>=3 clean teammate_not_captain frames, 0 captain badge hits) -> clicks '换对手'.
+    engine = AutoPlayEngine(clock=clock)
+    engine.set_running(True)
+    engine.set_continue_mode("continuous", 0)
+    engine.set_game_state("s-cap", "g-cap-1", "active", history_len=2)
+    engine.set_enabled(True)
+    assert engine.needs_captain_vote() is True
+    for _ in range(3):
+        engine.observe_captain_signal("teammate_not_captain")
+    assert engine.needs_captain_vote() is False
+    assert engine.snapshot()["detected_team_role"] == "captain"
+
+    engine.set_game_state("s-cap", "g-cap-1", "settled", history_len=80)
+    assert engine.observe(AutoPlayObservation(WIN, 1, clock(), HandReading(), None, ActionButtons(), team_scene)) is None
+    clock.advance(SETTLEMENT_SETTLE_SECONDS)
+    cap_plan = engine.observe(AutoPlayObservation(WIN, 2, clock(), HandReading(), None, ActionButtons(), team_scene))
+    assert cap_plan is not None and cap_plan.kind == "rematch"
+    assert cap_plan.is_team_rematch is True
+    assert cap_plan.label == "换对手"
+    cx, cy = cap_plan.points[0]
+    assert WIN[0] + switch_box[0] <= cx <= WIN[0] + switch_box[2]
+    assert WIN[1] + switch_box[1] <= cy <= WIN[1] + switch_box[3]
+    engine.complete_plan(cap_plan, ok=True)
+    assert "换对手" in str(engine.snapshot()["message"])
+
+    # 2. Belt-and-suspenders 5s stale-settlement fallback in auto mode: degrades retry to '再来一局' so never deadlocks.
+    clock.advance(REMATCH_STALE_RETRY_SECONDS + 0.1)
+    assert engine.observe(AutoPlayObservation(WIN, 3, clock(), HandReading(), None, ActionButtons(), team_scene)) is None
+    clock.advance(SETTLEMENT_SETTLE_SECONDS)
+    fb_plan = engine.observe(AutoPlayObservation(WIN, 4, clock(), HandReading(), None, ActionButtons(), team_scene))
+    assert fb_plan is not None and fb_plan.kind == "rematch"
+    assert fb_plan.request_key[-1] == "rematch_retry"
+    assert fb_plan.label == "再来一局"
+    fx, fy = fb_plan.points[0]
+    assert WIN[0] + again_box[0] <= fx <= WIN[0] + again_box[2]
+    assert WIN[1] + again_box[1] <= fy <= WIN[1] + again_box[3]
+    engine.complete_plan(fb_plan, ok=True)
+
+    # 3. New game resets votes cleanly; >=2 teammate_captain hits -> TEAMMATE -> clicks '再来一局' (positive evidence wins).
+    engine.set_game_state("s-cap", "g-cap-2", "active", history_len=1)
+    assert engine.snapshot()["detected_team_role"] == "unknown"
+    assert engine.needs_captain_vote() is True
+    engine.observe_captain_signal("teammate_not_captain")
+    engine.observe_captain_signal("teammate_captain")
+    engine.observe_captain_signal("teammate_captain")
+    assert engine.snapshot()["detected_team_role"] == "teammate"
+    assert engine.needs_captain_vote() is False
+
+    engine.set_game_state("s-cap", "g-cap-2", "settled", history_len=70)
+    assert engine.observe(AutoPlayObservation(WIN, 5, clock(), HandReading(), None, ActionButtons(), team_scene)) is None
+    clock.advance(SETTLEMENT_SETTLE_SECONDS)
+    mate_plan = engine.observe(AutoPlayObservation(WIN, 6, clock(), HandReading(), None, ActionButtons(), team_scene))
+    assert mate_plan is not None and mate_plan.kind == "rematch"
+    assert mate_plan.label == "再来一局"
+    mx, my = mate_plan.points[0]
+    assert WIN[0] + again_box[0] <= mx <= WIN[0] + again_box[2]
+    assert WIN[1] + again_box[1] <= my <= WIN[1] + again_box[3]
+    engine.complete_plan(mate_plan, ok=True)
+
+    # 4. Explicit manual override works with zero visual votes and is locked while armed.
+    engine.set_enabled(False)
+    engine.set_team_settlement_role("captain")
+    assert engine.snapshot()["team_settlement_role"] == "captain"
+    engine.set_game_state("s-cap", "g-cap-3", "active", history_len=1)
+    engine.set_enabled(True)
+    assert engine.needs_captain_vote() is False
+    engine.set_team_settlement_role("teammate")  # ignored while armed
+    assert engine.snapshot()["team_settlement_role"] == "captain"
+    engine.set_game_state("s-cap", "g-cap-3", "settled", history_len=65)
+    assert engine.observe(AutoPlayObservation(WIN, 7, clock(), HandReading(), None, ActionButtons(), team_scene)) is None
+    clock.advance(SETTLEMENT_SETTLE_SECONDS)
+    forced_plan = engine.observe(AutoPlayObservation(WIN, 8, clock(), HandReading(), None, ActionButtons(), team_scene))
+    assert forced_plan is not None and forced_plan.label == "换对手"
+

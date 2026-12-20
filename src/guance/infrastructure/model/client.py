@@ -144,11 +144,23 @@ class InferenceClient:
                 return None
             declared_facts = getattr(request, "declared_facts", None)
             if declared_facts is not None:
-                from guance.contracts import (DeclaredFacts,
+                from guance.contracts import (DeclaredFacts, PartnerEvalObservationWire,
                                               PublicRecommendationRequestV2)
+                raw_partner = getattr(request, "partner_eval_obs", None)
+                try:
+                    partner_wire = (
+                        PartnerEvalObservationWire.from_dict(raw_partner.to_dict())
+                        if raw_partner is not None
+                        else None
+                    )
+                except Exception as exc:
+                    self.invalidate()
+                    self._notify_status({"model_status": "error", **public_error(exc, "MODEL_INPUT_INVALID")})
+                    return None
                 request = PublicRecommendationRequestV2(
                     request.identity, view,
-                    DeclaredFacts.from_dict(declared_facts.to_dict()))
+                    DeclaredFacts.from_dict(declared_facts.to_dict()),
+                    partner_eval_obs=partner_wire)
             else:
                 request = PublicRecommendationRequest(request.identity, view)
         else:
@@ -391,6 +403,9 @@ class InferenceClient:
                         declared_facts = getattr(request, "declared_facts", None)
                         if declared_facts is not None:
                             body["declared_facts"] = declared_facts.to_dict()
+                        partner_eval_obs = getattr(request, "partner_eval_obs", None)
+                        if partner_eval_obs is not None:
+                            body["partner_eval_obs"] = partner_eval_obs.to_dict()
                     else:
                         body = {"request_kind": kind, "decision": dict(request.decision)}
                     self._send(envelope("recommend", ids, **body))

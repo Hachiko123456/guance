@@ -12,6 +12,7 @@ from guance.presentation.presenters import (
     build_hand_history,
     build_lead_action_summary,
     format_advice_candidates,
+    project_card_counter_excluding_partner,
 )
 from guance.presentation.viewmodel import GuanceViewModel
 
@@ -158,3 +159,60 @@ def test_default_theme_is_dark_and_persists_via_controller(tmp_path: Path) -> No
         assert load_preferences(paths)["theme"] == "system"
     finally:
         controller.close()
+
+
+def test_project_card_counter_excluding_partner_deduplicates_played_and_updates_bomb_risk() -> None:
+    from copy import deepcopy
+    from guance.domain.card_counter import count_visible_cards
+    from guance.domain.cards import full_deck
+
+    deck = list(full_deck())
+    own_hand = deck[:27]
+    partner_initial = deck[27:54]
+    # Partner just played their first 2 cards on table, while stale E2EE snapshot still lists them.
+    partner_played = partner_initial[:2]
+    table = {
+        "level": 5,
+        "hand": own_hand,
+        "history": [
+            {"index": 1, "player": 2, "kind": "play", "cards": partner_played, "trick": 0},
+        ],
+        "card_counter": count_visible_cards(own_hand, partner_played, level=5),
+        "counter_public_remaining_total": 79,
+    }
+    snapshot_before = deepcopy(table)
+
+    # Public counter shows 79 unseen cards (25 partner + 54 opponents).
+    pub_rows, pub_total = build_card_counter(table)
+    assert pub_total == 79
+
+    # Excluding stale 27-card partner_initial must deduplicate partner_played -> exactly 54 enemy cards!
+    enemy_rows, enemy_total = project_card_counter_excluding_partner(
+        table, partner_cards=partner_initial
+    )
+    assert enemy_total == 54
+    assert table == snapshot_before  # strictly read-only, never mutates table snapshot
+
+    # Verify rank-level deduction & bombRisk flip when partner holds cards of a rank.
+    # Build targeted rank-1 (Ace): 0 own, 3 played (public remaining=5 -> bombRisk=True); partner holds 2 -> enemy=3 -> bombRisk=False.
+    aces = [c for c in deck if (c & 0x0F) == 1]
+    ace_table = {
+        "level": 5,
+        "hand": [],
+        "history": [{"index": 1, "player": 1, "kind": "play", "cards": aces[:3], "trick": 0}],
+        "card_counter": count_visible_cards([], aces[:3], level=5),
+        "counter_public_remaining_total": 105,
+    }
+    pub_ace = {r["rank"]: r for r in build_card_counter(ace_table)[0]}[1]
+    assert pub_ace["remaining"] == 5 and pub_ace["bombRisk"] is True
+
+    # Include 1 already-played ace (aces[0]) + 2 unplayed partner aces (aces[3], aces[4]):
+    # deduplication must deduct only 2 (not 3!), leaving enemy_rem == 3 and bombRisk == False.
+    enemy_ace_rows, _ = project_card_counter_excluding_partner(
+        ace_table, partner_cards=[aces[0], aces[3], aces[4]]
+    )
+    enemy_ace = {r["rank"]: r for r in enemy_ace_rows}[1]
+    assert enemy_ace["remaining"] == 3
+    assert enemy_ace["partnerInHand"] == 2
+    assert enemy_ace["publicRemaining"] == 5
+    assert enemy_ace["bombRisk"] is False

@@ -32,6 +32,9 @@ DOUBLE_MODES: tuple[DoubleMode, ...] = (
 )
 DEFAULT_DOUBLE_MODE: DoubleMode = "selective_2x"
 DEFAULT_DOUBLE_THRESHOLD: float = 7.30
+DEFAULT_DUAL_TEAM_DOUBLE_THRESHOLD: float = 11.00
+DEFAULT_DUAL_OPP_4X_BRAKE_DELTA: float = 2.50
+DEFAULT_SINGLE_OPP_4X_BRAKE_DELTA: float = 1.20
 LOOSE_LOW_SINGLE_FREE_LIMIT: int = 4
 LOOSE_LOW_SINGLE_PENALTY: float = 0.35
 NO_TOP_CONTROL_PENALTY: float = 0.50
@@ -223,8 +226,23 @@ def evaluate_opening_double(
     mode: DoubleMode | str = DEFAULT_DOUBLE_MODE,
     exchange_status: str = "none",
     threshold: float = DEFAULT_DOUBLE_THRESHOLD,
+    partner_hand: Sequence[int] | None = None,
+    opp_has_4x: bool = False,
+    dual_team_enabled: bool = True,
+    team_threshold: float = DEFAULT_DUAL_TEAM_DOUBLE_THRESHOLD,
+    opp_4x_brake_delta: float = DEFAULT_DUAL_OPP_4X_BRAKE_DELTA,
+    single_opp_4x_brake_delta: float = DEFAULT_SINGLE_OPP_4X_BRAKE_DELTA,
 ) -> OpeningDoubleDecision:
-    """Decide pre-play doubling action with strict fail-closed fallbacks to ``no_double``."""
+    """Decide pre-play doubling action with strict fail-closed fallbacks to ``no_double``.
+
+    When ``dual_team_enabled=True`` and ``partner_hand`` is a valid 27-card hand
+    strictly disjoint from ``hand`` (54 distinct wire codes), evaluates the
+    symmetric team score ``self_score + partner_score`` against
+    ``team_threshold`` (raised by ``opp_4x_brake_delta`` when ``opp_has_4x`` is
+    observed from live ``cmd=3003``). Partner cards and partner's individual
+    score are never exposed in the returned decision. Any missing, incomplete,
+    overlapping, or invalid partner hand fails closed to single-hand scoring.
+    """
     resolved_mode = normalize_double_mode(mode)
     cutoff = round(float(threshold), 4)
 
@@ -305,19 +323,95 @@ def evaluate_opening_double(
             would_double=False,
         )
 
-    if feats.score < cutoff:
+    # Dual 54-card symmetric team evaluation when synced partner hand is complete & disjoint.
+    if (
+        dual_team_enabled
+        and partner_hand is not None
+        and len(partner_hand) == 27
+    ):
+        hand_set = set(hand)
+        partner_set = set(partner_hand)
+        if len(partner_set) == 27 and hand_set.isdisjoint(partner_set):
+            try:
+                partner_feats = extract_opening_hand_features(partner_hand, level)
+            except (ValueError, TypeError):
+                partner_feats = None
+            if partner_feats is not None:
+                team_score = round(feats.score + partner_feats.score, 4)
+                base_team_cutoff = round(float(team_threshold), 4)
+                eff_team_cutoff = round(
+                    base_team_cutoff + (float(opp_4x_brake_delta) if opp_has_4x else 0.0),
+                    4,
+                )
+                if team_score < eff_team_cutoff:
+                    below_reason = (
+                        f"dual_team_opp4x_brake<{eff_team_cutoff:.2f}"
+                        if (opp_has_4x and team_score >= base_team_cutoff)
+                        else "dual_team_below_threshold"
+                    )
+                    return OpeningDoubleDecision(
+                        mode=resolved_mode,
+                        action="no_double",
+                        decision="no_double",
+                        reason=below_reason,
+                        score=team_score,
+                        threshold=eff_team_cutoff,
+                        would_double=False,
+                        features=feats,
+                    )
+                team_reason = (
+                    f"dual_team_opp4x>={eff_team_cutoff:.2f}"
+                    if opp_has_4x
+                    else f"dual_team>={eff_team_cutoff:.2f}"
+                )
+                if resolved_mode == "selective_2x_dry_run":
+                    return OpeningDoubleDecision(
+                        mode="selective_2x_dry_run",
+                        action="no_double",
+                        decision="dry_run_would_double",
+                        reason=team_reason,
+                        score=team_score,
+                        threshold=eff_team_cutoff,
+                        would_double=True,
+                        features=feats,
+                    )
+                return OpeningDoubleDecision(
+                    mode="selective_2x",
+                    action="double_2x",
+                    decision="double_2x",
+                    reason=team_reason,
+                    score=team_score,
+                    threshold=eff_team_cutoff,
+                    would_double=True,
+                    features=feats,
+                )
+
+    eff_single_cutoff = round(
+        cutoff + (float(single_opp_4x_brake_delta) if opp_has_4x else 0.0),
+        4,
+    )
+    if feats.score < eff_single_cutoff:
+        single_below_reason = (
+            f"opp4x_brake<{eff_single_cutoff:.2f}"
+            if (opp_has_4x and feats.score >= cutoff)
+            else "below_threshold"
+        )
         return OpeningDoubleDecision(
             mode=resolved_mode,
             action="no_double",
             decision="no_double",
-            reason="below_threshold",
+            reason=single_below_reason,
             score=feats.score,
-            threshold=cutoff,
+            threshold=eff_single_cutoff,
             would_double=False,
             features=feats,
         )
 
-    reason = f"score>={cutoff:.2f}"
+    reason = (
+        f"score_opp4x>={eff_single_cutoff:.2f}"
+        if opp_has_4x
+        else f"score>={eff_single_cutoff:.2f}"
+    )
     if resolved_mode == "selective_2x_dry_run":
         return OpeningDoubleDecision(
             mode="selective_2x_dry_run",
@@ -325,7 +419,7 @@ def evaluate_opening_double(
             decision="dry_run_would_double",
             reason=reason,
             score=feats.score,
-            threshold=cutoff,
+            threshold=eff_single_cutoff,
             would_double=True,
             features=feats,
         )
@@ -336,7 +430,7 @@ def evaluate_opening_double(
         decision="double_2x",
         reason=reason,
         score=feats.score,
-        threshold=cutoff,
+        threshold=eff_single_cutoff,
         would_double=True,
         features=feats,
     )
@@ -345,6 +439,9 @@ def evaluate_opening_double(
 __all__ = [
     "DEFAULT_DOUBLE_MODE",
     "DEFAULT_DOUBLE_THRESHOLD",
+    "DEFAULT_DUAL_OPP_4X_BRAKE_DELTA",
+    "DEFAULT_DUAL_TEAM_DOUBLE_THRESHOLD",
+    "DEFAULT_SINGLE_OPP_4X_BRAKE_DELTA",
     "DOUBLE_MODES",
     "DoubleAction",
     "DoubleDecisionKind",

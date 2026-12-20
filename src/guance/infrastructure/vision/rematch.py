@@ -1009,8 +1009,75 @@ def _room(rgb: np.ndarray, gray: np.ndarray, name: str, score: int | None) -> Sc
     return Scene("other", reason="venue_terms_unverified")
 
 
+def detect_teammate_captain_badge(rgb: np.ndarray) -> str:
+    """Classify the top-center teammate avatar's vertical orange '队长' ribbon on a live table frame.
+
+    Returns:
+      - ``"teammate_captain"`` when the live green felt is visible and the top-center
+        teammate avatar top-left corner strongly matches the pure ``队长`` ribbon template.
+      - ``"teammate_not_captain"`` when the live green felt AND top-center ``队友`` anchor
+        are confirmed unoccluded, and the captain ribbon ROI clearly does not match.
+      - ``"unknown"`` on non-table/dimmed/occluded/ambiguous frames.
+    """
+    box = _content_box(rgb)
+    if box is None:
+        return "unknown"
+    image = cv2.resize(
+        _region(rgb, box),
+        (_WIDTH, _HEIGHT),
+        interpolation=cv2.INTER_AREA if box[2] - box[0] >= _WIDTH else cv2.INTER_LINEAR,
+    )
+    if _blocked(image) or not _felt(image):
+        return "unknown"
+    patch = _templates().get("captain_badge")
+    if patch is None or patch.pixels.ndim != 3 or patch.pixels.shape[2] != 3:
+        return "unknown"
+    tpl_rgb = patch.pixels
+    tpl_gray = cv2.cvtColor(tpl_rgb, cv2.COLOR_RGB2GRAY)
+    h, w = tpl_gray.shape[:2]
+    x1, y1, x2, y2 = patch.box
+    sx1, sy1 = max(0, x1 - 6), max(0, y1 - 6)
+    sx2, sy2 = min(_WIDTH, x2 + 6), min(_HEIGHT, y2 + 6)
+    gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
+    area = gray[sy1:sy2, sx1:sx2]
+    if area.shape[0] < h or area.shape[1] < w:
+        return "unknown"
+    _, peak, _, (px, py) = cv2.minMaxLoc(
+        cv2.matchTemplate(area, tpl_gray, cv2.TM_CCOEFF_NORMED)
+    )
+    crop = image[sy1 + py : sy1 + py + h, sx1 + px : sx1 + px + w].astype(np.int16)
+    mad = float(np.abs(crop - tpl_rgb.astype(np.int16)).mean())
+    orange_ratio = float(
+        (
+            (crop[:, :, 0] > 180)
+            & (crop[:, :, 1] > 95)
+            & (crop[:, :, 1] < 215)
+            & (crop[:, :, 2] < 95)
+        ).mean()
+    )
+    white_ratio = float(
+        (
+            (crop[:, :, 0] > 205)
+            & (crop[:, :, 1] > 195)
+            & (crop[:, :, 2] > 165)
+        ).mean()
+    )
+    if peak >= 0.85 and mad <= 22.0 and orange_ratio >= 0.30 and white_ratio >= 0.14:
+        return "teammate_captain"
+    teammate_visible = _matches(gray, "teammate", 0.72) or (
+        _find_char_shift(gray, "teammate", 0.72, dx=14, dy=16) is not None
+    )
+    if teammate_visible and peak < 0.72 and mad >= 26.0 and orange_ratio < 0.15:
+        return "teammate_not_captain"
+    return "unknown"
+
+
 class RematchDetector:
     """Read the visible controls without carrying authorization or previous-frame state."""
+
+    def detect_teammate_captain(self, rgb: np.ndarray) -> str:
+        """Return 'teammate_captain', 'teammate_not_captain', or 'unknown' for a live table frame."""
+        return detect_teammate_captain_badge(rgb)
 
     def detect(self, rgb: np.ndarray) -> Scene:
         return self._detect(rgb, require_clock=True, allow_ad_popup_close=False)

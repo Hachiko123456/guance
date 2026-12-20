@@ -211,6 +211,7 @@ def _run_frozen_smoke(args: Any) -> int:
             "theme": getattr(args, "smoke_theme", "system"),
             "state": getattr(args, "smoke_state", "default"),
             "data_dir": str(paths["data_dir"].resolve()),
+            "catalog_seed": _catalog_seed,
             "screenshot": str(screenshot_path) if screenshot_path else "",
             "screenshot_saved": image_saved,
             "screenshot_pixels": image_size,
@@ -526,6 +527,7 @@ def _install_peer_sync(
         mqtt_client_factory: Any | None = None,
 ) -> Any | None:
     """Start 0-config EMQX E2EE transport quietly if an untracked preset file is present."""
+    from dataclasses import replace as dataclass_replace
     import threading
     from .application.offline_eval_sync import OfflineEvalSyncCoordinator
     from .application.peer_sync_service import PeerSyncService
@@ -536,8 +538,14 @@ def _install_peer_sync(
         FORBIDDEN_PAYLOAD_KEYS,
         OFFLINE_EVAL_MESSAGE_TYPES,
         OFFLINE_EVAL_SYNC_ENV_VAR,
+        PEER_SYNC_ROOM_DEFAULT,
+        PEER_SYNC_ROOM_OFF,
+        PeerSyncError,
         SECRET_FORBIDDEN_PAYLOAD_KEYS,
         TRANSPORT_MESSAGE_TYPES,
+        format_peer_sync_room_label,
+        normalize_peer_sync_room,
+        resolve_effective_room_tag,
     )
 
     env_map = os.environ if env is None else env
@@ -545,8 +553,56 @@ def _install_peer_sync(
         preset = load_peer_sync_preset(paths, env=env_map, app_base_dir=app_base_dir())
     except Exception as exc:
         controller.log.write("peer_sync_preset_invalid", level="WARNING", message=type(exc).__name__)
+        if hasattr(vm, "apply_peer_sync"):
+            vm.apply_peer_sync({
+                "configured": False,
+                "enabled": False,
+                "state": "offline",
+                "room_choice": PEER_SYNC_ROOM_DEFAULT,
+                "room_label": format_peer_sync_room_label(PEER_SYNC_ROOM_DEFAULT),
+                "room_error": "",
+                "last_error": f"preset_invalid:{type(exc).__name__}",
+                "status_text": "双机预设无效（请重新打包或配置 emqx_preset.json）",
+                "tone": "warning",
+            })
         return None
-    if preset is None or not preset.enabled:
+    if preset is None:
+        controller.log.write(
+            "peer_sync_not_configured",
+            level="INFO",
+            message="no emqx_preset.json found in env/local_config/bundled_preset",
+        )
+        if hasattr(vm, "apply_peer_sync"):
+            vm.apply_peer_sync({
+                "configured": False,
+                "enabled": False,
+                "state": "disabled",
+                "room_choice": PEER_SYNC_ROOM_DEFAULT,
+                "room_label": format_peer_sync_room_label(PEER_SYNC_ROOM_DEFAULT),
+                "room_error": "",
+                "last_error": "",
+                "status_text": "双机未配置（未找到 emqx_preset.json）",
+                "tone": "neutral",
+            })
+        return None
+    if not preset.enabled:
+        controller.log.write(
+            "peer_sync_disabled",
+            level="INFO",
+            message=f"emqx_preset.json disabled source={preset.source}",
+        )
+        if hasattr(vm, "apply_peer_sync"):
+            vm.apply_peer_sync({
+                "configured": True,
+                "enabled": False,
+                "state": "disabled",
+                "room_choice": PEER_SYNC_ROOM_OFF,
+                "room_label": format_peer_sync_room_label(PEER_SYNC_ROOM_OFF),
+                "room_error": "",
+                "last_error": "",
+                "status_text": "双机同步已禁用（enabled=false）",
+                "tone": "neutral",
+            })
         return None
     try:
         from guance import __version__ as _guance_version
@@ -569,19 +625,71 @@ def _install_peer_sync(
     forbidden_keys = (
         SECRET_FORBIDDEN_PAYLOAD_KEYS if offline_eval_enabled else FORBIDDEN_PAYLOAD_KEYS
     )
-    transport = EmqxMqttTransport(
-        preset,
-        device_id=identity.device_id,
-        device_name=identity.device_name,
-        app_version=str(_guance_version),
-        allowed_types=allowed_types,
-        forbidden_keys=forbidden_keys,
-        mqtt_client_factory=mqtt_client_factory,
+
+    prefs = getattr(controller, "preferences", None)
+    raw_saved_room = (
+        prefs.get("peer_sync_room", PEER_SYNC_ROOM_DEFAULT)
+        if isinstance(prefs, Mapping)
+        else PEER_SYNC_ROOM_DEFAULT
     )
+    try:
+        initial_room = normalize_peer_sync_room(raw_saved_room)
+    except PeerSyncError:
+        initial_room = PEER_SYNC_ROOM_DEFAULT
+
+    def _build_transport(room_choice: str) -> tuple[EmqxMqttTransport | None, Any | None]:
+        if room_choice == PEER_SYNC_ROOM_OFF:
+            return None, None
+        effective_tag = resolve_effective_room_tag(preset.room_tag, room_choice)
+        effective_cfg = dataclass_replace(preset, room_tag=effective_tag)
+        return (
+            EmqxMqttTransport(
+                effective_cfg,
+                device_id=identity.device_id,
+                device_name=identity.device_name,
+                app_version=str(_guance_version),
+                allowed_types=allowed_types,
+                forbidden_keys=forbidden_keys,
+                mqtt_client_factory=mqtt_client_factory,
+            ),
+            effective_cfg,
+        )
+
+    room_state_lock = threading.Lock()
+    current_room = [initial_room]
     last_diag_error_logged = [""]
 
     def _on_peer_sync_snapshot(snap: Any) -> None:
-        vm.apply_peer_sync(snap.to_dict())
+        with room_state_lock:
+            active_room = current_room[0]
+        if active_room == PEER_SYNC_ROOM_OFF:
+            vm.apply_peer_sync({
+                "configured": True,
+                "enabled": False,
+                "state": "disabled",
+                "self_device_id": identity.device_id,
+                "self_short_id": identity.device_id[:8],
+                "self_device_name": identity.device_name,
+                "room_choice": PEER_SYNC_ROOM_OFF,
+                "room_label": format_peer_sync_room_label(PEER_SYNC_ROOM_OFF),
+                "room_error": "",
+                "room_id": "",
+                "peer_device_id": "",
+                "peer_short_id": "",
+                "peer_device_name": "",
+                "online_peer_count": 0,
+                "active_peers": [],
+                "last_rtt_ms": None,
+                "last_error": "",
+                "status_text": "单机模式（已暂停双机联机，可随时切回房间）",
+                "tone": "neutral",
+            })
+            return
+        payload = snap.to_dict()
+        payload["room_choice"] = active_room
+        payload["room_label"] = format_peer_sync_room_label(active_room)
+        payload["room_error"] = ""
+        vm.apply_peer_sync(payload)
         err = str(getattr(snap, "last_error", "") or "")
         if err.startswith("clock_skew:") and err != last_diag_error_logged[0]:
             last_diag_error_logged[0] = err
@@ -606,15 +714,96 @@ def _install_peer_sync(
         ):
             last_diag_error_logged[0] = ""
 
+    initial_transport, initial_cfg = _build_transport(initial_room)
     service = PeerSyncService(
-        transport,
+        initial_transport,
         on_snapshot=_on_peer_sync_snapshot,
     )
+    attach_peer_fn = getattr(controller, "attach_peer_sync", None)
+    if callable(attach_peer_fn):
+        attach_peer_fn(service)
     if offline_eval_enabled:
         coordinator = OfflineEvalSyncCoordinator(service)
         attach_fn = getattr(controller, "attach_offline_eval_sync", None)
         if callable(attach_fn):
             attach_fn(coordinator)
+
+    switch_exec_lock = threading.Lock()
+    pending_lock = threading.Lock()
+    pending_room: list[str | None] = [None]
+    switcher_running = [False]
+
+    def _switch_room_sync(raw_room: str) -> bool:
+        try:
+            choice = normalize_peer_sync_room(raw_room)
+        except PeerSyncError:
+            vm.apply_peer_sync({
+                "room_error": "房号仅支持字母、数字、点、短横线或下划线（1～64位）",
+            })
+            return False
+        with switch_exec_lock:
+            save_fn = getattr(controller, "save_peer_sync_room", None)
+            if callable(save_fn):
+                try:
+                    save_fn(choice)
+                except Exception:
+                    pass
+            clear_fn = getattr(controller, "clear_offline_eval_partner_cache", None)
+            if callable(clear_fn):
+                try:
+                    clear_fn()
+                except Exception:
+                    pass
+            with room_state_lock:
+                current_room[0] = choice
+                last_diag_error_logged[0] = ""
+            new_transport, new_cfg = _build_transport(choice)
+            service.replace_transport(new_transport)
+            if callable(clear_fn):
+                try:
+                    clear_fn()
+                except Exception:
+                    pass
+            meta_sw = redact_peer_sync_config(new_cfg) if new_cfg is not None else {}
+            controller.log.write(
+                "peer_sync_room_switched",
+                room_choice=choice,
+                room_id=meta_sw.get("room_id", ""),
+                enabled=(choice != PEER_SYNC_ROOM_OFF),
+            )
+            return True
+
+    def _drain_room_switches() -> None:
+        while True:
+            with pending_lock:
+                nxt = pending_room[0]
+                pending_room[0] = None
+                if nxt is None:
+                    switcher_running[0] = False
+                    return
+            _switch_room_sync(nxt)
+
+    def _schedule_room_switch(raw_room: str) -> None:
+        try:
+            normalize_peer_sync_room(raw_room)
+        except PeerSyncError:
+            vm.apply_peer_sync({
+                "room_error": "房号仅支持字母、数字、点、短横线或下划线（1～64位）",
+            })
+            return
+        with pending_lock:
+            pending_room[0] = str(raw_room)
+            if switcher_running[0]:
+                return
+            switcher_running[0] = True
+        threading.Thread(
+            target=_drain_room_switches,
+            name="guance-peer-room-switch",
+            daemon=True,
+        ).start()
+
+    service.set_room_switcher(_switch_room_sync)
+
     ping_lock = threading.Lock()
 
     def _run_ping() -> None:
@@ -629,14 +818,83 @@ def _install_peer_sync(
         vm.peerSyncPingRequested.connect(
             lambda: threading.Thread(target=_run_ping, name="guance-peer-ping", daemon=True).start()
         )
+    if hasattr(vm, "peerSyncRoomRequested"):
+        vm.peerSyncRoomRequested.connect(_schedule_room_switch)
+
     service.start()
-    meta = redact_peer_sync_config(preset)
+    meta = redact_peer_sync_config(initial_cfg) if initial_cfg is not None else redact_peer_sync_config(preset)
     controller.log.write(
         "peer_sync_started",
         message=f"room={meta.get('room_id', '')} source={meta.get('source', '')}",
+        room_choice=initial_room,
         offline_eval_sync=offline_eval_enabled,
     )
     return service
+
+
+def _install_model_hub(
+    vm: GuanceViewModel,
+    paths: dict[str, Path],
+    controller: Any,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> Any | None:
+    """Install optional remote model hub incremental sync if model_hub.json is present."""
+    from .infrastructure.model.hub_preset import load_model_hub_preset, redact_model_hub_config
+    from .infrastructure.model.hub_sync import ModelHubSyncService
+
+    env_map = os.environ if env is None else env
+    try:
+        cfg = load_model_hub_preset(paths, env=env_map, app_base_dir=app_base_dir())
+    except Exception as exc:
+        controller.log.write("model_hub_preset_invalid", level="WARNING", message=type(exc).__name__)
+        if hasattr(vm, "apply_model_hub"):
+            vm.apply_model_hub({
+                "configured": True,
+                "enabled": False,
+                "state": "error",
+                "status_text": "云端模型配置无效（请检查 model_hub.json）",
+                "tone": "warning",
+                "last_error": type(exc).__name__,
+            })
+        return None
+    if cfg is None:
+        return None
+
+    def _on_snapshot(snap: Any) -> None:
+        if hasattr(vm, "apply_model_hub"):
+            vm.apply_model_hub(snap.to_dict())
+
+    def _on_bundle_ready(model_id: str, auto_apply: bool) -> str:
+        handler = getattr(controller, "handle_remote_model_ready", None)
+        if callable(handler):
+            return str(handler(model_id, auto_apply=auto_apply) or "ready")
+        return "ready"
+
+    active_provider = getattr(controller, "active_catalog_model_id", None)
+    hub = ModelHubSyncService(
+        cfg,
+        paths["catalog_dir"],
+        on_snapshot=_on_snapshot,
+        on_bundle_ready=_on_bundle_ready,
+        active_model_id_provider=active_provider if callable(active_provider) else None,
+    )
+    attach_fn = getattr(controller, "attach_model_hub", None)
+    if callable(attach_fn):
+        attach_fn(hub)
+    if hasattr(vm, "modelHubSyncRequested"):
+        vm.modelHubSyncRequested.connect(lambda: hub.check_and_sync(force=True))
+    _on_snapshot(hub.snapshot())
+    meta = redact_model_hub_config(cfg)
+    controller.log.write(
+        "model_hub_configured",
+        provider=meta.get("provider", ""),
+        endpoint=meta.get("endpoint", ""),
+        source=meta.get("source", ""),
+        enabled=bool(meta.get("enabled", False)),
+        auto_apply=bool(meta.get("auto_apply_latest", False)),
+    )
+    return hub
 
 
 def run_gui(args: Any, extra: list[str] | None = None) -> int:
@@ -673,13 +931,27 @@ def run_gui(args: Any, extra: list[str] | None = None) -> int:
     paths = app_paths()
     ensure_app_paths(paths)
     vm = GuanceViewModel()
+    if sys.platform == "win32":
+        try:
+            from .infrastructure.windows.window_layering import (
+                find_game_window_info,
+                set_window_topmost,
+            )
+            vm.attach_window_layering(
+                topmost_fn=set_window_topmost,
+                game_window_info_fn=find_game_window_info,
+            )
+        except Exception:
+            pass
     controller = create_live_controller(vm, paths)
     recovery = controller.recover_stale_runtime_proxy()
     if not recovery.get("ok", False):
         instance.leave()
         return 1
-    app.aboutToQuit.connect(controller.close)
-    app.aboutToQuit.connect(instance.leave)
+    game_window = None
+    hand_session = None
+    rematch = None
+    autoplay = None
     try:
         from .infrastructure.hand_cases import HandCaseStore
         from .infrastructure.model.package_assets import DANKS_BUNDLE_DIR_NAME
@@ -698,7 +970,6 @@ def run_gui(args: Any, extra: list[str] | None = None) -> int:
         vm.set_hand_cases([], "手牌预览组件无法加载")
         controller.log.write("hand_preview_unavailable", level="ERROR", message=type(exc).__name__)
     else:
-        app.aboutToQuit.connect(hand_session.close)
         if sys.platform == "win32" and not getattr(args, "demo", False):
             try:
                 from .infrastructure.vision.rematch import (
@@ -722,8 +993,6 @@ def run_gui(args: Any, extra: list[str] | None = None) -> int:
                 )
             except (ImportError, OSError, ValueError) as exc:
                 controller.log.write("rematch_unavailable", level="ERROR", message=type(exc).__name__)
-            else:
-                app.aboutToQuit.connect(rematch.close)
             try:
                 from .infrastructure.vision.hand import HandReader, diagnose_hand_failure
                 from .infrastructure.vision.incident_snapshots import IncidentSnapshotStore
@@ -734,8 +1003,25 @@ def run_gui(args: Any, extra: list[str] | None = None) -> int:
                 )
                 from .infrastructure.windows import mouse_input
                 from .infrastructure.windows.rematch_input import capture_window_ref_tolerant
+                from .infrastructure.windows.window_layering import (
+                    find_game_window_info,
+                    set_window_topmost,
+                )
                 from .presentation.autoplay_session import install_autoplay
+                vm.attach_window_layering(
+                    topmost_fn=set_window_topmost,
+                    game_window_info_fn=lambda: find_game_window_info(game_window.current_hwnd),
+                )
                 incident_dir = paths["data_dir"] / "diagnostics" / "autoplay_incidents"
+                unattended_flag = os.environ.get("GUANCE_UNATTENDED_RESILIENCE", "1").strip().lower() not in (
+                    "0", "false", "no", "off",
+                )
+                dual_team_double_flag = os.environ.get("GUANCE_DUAL_TEAM_DOUBLE", "1").strip().lower() not in (
+                    "0", "false", "no", "off",
+                )
+                late_double_delay_flag = os.environ.get("GUANCE_LATE_DOUBLE_DELAY", "1").strip().lower() not in (
+                    "0", "false", "no", "off",
+                )
                 autoplay = install_autoplay(
                     vm,
                     game_window,
@@ -747,33 +1033,74 @@ def run_gui(args: Any, extra: list[str] | None = None) -> int:
                     window_ref=capture_window_ref_tolerant,
                     click_fn=mouse_input.click_points,
                     hotkey_poll=mouse_input.poll_hotkey_edge,
+                    point_occlusion_fn=mouse_input.check_point_occlusion,
                     hand_diagnoser=diagnose_hand_failure,
                     settlement_diagnoser=diagnose_settlement_unverified,
                     incident_store=IncidentSnapshotStore(incident_dir),
+                    unattended_resilience=unattended_flag,
+                    dual_team_double=dual_team_double_flag,
+                    late_random_double_delay=late_double_delay_flag,
                 )
             except (ImportError, OSError, ValueError) as exc:
                 controller.log.write("autoplay_unavailable", level="ERROR", message=type(exc).__name__)
-            else:
-                app.aboutToQuit.connect(autoplay.close)
     controller.refresh_preflight()
     peer_sync = None
+    model_hub = None
     if not getattr(args, "demo", False):
         try:
             peer_sync = _install_peer_sync(vm, paths, controller)
         except Exception as exc:
             controller.log.write("peer_sync_unavailable", level="WARNING", message=type(exc).__name__)
-        else:
-            if peer_sync is not None:
-                app.aboutToQuit.connect(peer_sync.close)
+        try:
+            model_hub = _install_model_hub(vm, paths, controller)
+        except Exception as exc:
+            controller.log.write("model_hub_unavailable", level="WARNING", message=type(exc).__name__)
+
+    shutdown_done = False
+
+    def shutdown_all() -> None:
+        nonlocal shutdown_done
+        if shutdown_done:
+            return
+        shutdown_done = True
+        # Shut down observers, capture/proxy/model controller, and peer sync
+        # BEFORE releasing the single-instance lock so a relaunch never races
+        # an unfinished proxy/process teardown.
+        steps = (
+            model_hub.close if model_hub is not None else None,
+            autoplay.close if autoplay is not None else None,
+            rematch.close if rematch is not None else None,
+            hand_session.close if hand_session is not None else None,
+            game_window.stop if game_window is not None else None,
+            controller.close,
+            peer_sync.close if peer_sync is not None else None,
+            instance.leave,
+        )
+        for step in steps:
+            if step is None:
+                continue
+            try:
+                step()
+            except Exception:
+                pass
+
+    app.aboutToQuit.connect(shutdown_all)
     if getattr(args, "demo", False):
         vm.enable_demo()
     engine = create_ui(app, vm)
     root_holder["root"] = engine.rootObjects()[0] if engine.rootObjects() else None
-    engine._guance_keepalive = (paths, vm, controller, instance, peer_sync)
+    engine._guance_keepalive = (paths, vm, controller, instance, peer_sync, model_hub)
     if getattr(args, "exit_after", 0):
         QTimer.singleShot(int(float(args.exit_after) * 1000), app.quit)
+    elif not getattr(args, "demo", False):
+        # Warm up the selected model worker asynchronously right after the window
+        # renders so it becomes ready in ~1s instead of sitting on "待加载".
+        QTimer.singleShot(200, controller.preload_model)
+        if model_hub is not None:
+            QTimer.singleShot(350, model_hub.start_initial_sync)
     try:
         return int(app.exec())
     finally:
+        shutdown_all()
         root_holder["root"] = None
         _destroy_qml_engine(app, engine)

@@ -6,10 +6,12 @@ directly unit-testable without a Qt event loop.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections import Counter
+from collections.abc import Iterable, Mapping
 import math
 from typing import Any
 
+from guance.domain.cards import CardCodecError, card_parts
 from .formatting import (
     counter_rank_order,
     display_card,
@@ -315,6 +317,8 @@ def build_card_counter(data: Mapping[str, Any]) -> tuple[list[dict[str, Any]], i
             "total": total_value,
             "played": played_value,
             "inHand": in_hand_value,
+            "partnerInHand": 0,
+            "publicRemaining": remaining_value,
             "remaining": remaining_value,
             "unseen": remaining_value,
             "isLevel": bool(item.get("is_level", False)),
@@ -331,6 +335,73 @@ def build_card_counter(data: Mapping[str, Any]) -> tuple[list[dict[str, Any]], i
     except (TypeError, ValueError):
         total = sum(item["unseen"] for item in result)
     return result, max(0, total)
+
+
+def project_card_counter_excluding_partner(
+    data: Mapping[str, Any],
+    *,
+    partner_cards: Iterable[int],
+) -> tuple[list[dict[str, Any]], int]:
+    """Pure display-only card counter excluding synced teammate unplayed cards.
+
+    Deduplicates against own physical hand codes and publicly played physical card
+    codes so transient E2EE/WebSocket timing skew never double-subtracts a card.
+    Never mutates ``data`` or any domain/storage structure.
+    """
+    base_rows, _base_total = build_card_counter(data)
+    known_seen: set[int] = set()
+    raw_hand = data.get("hand", ())
+    if isinstance(raw_hand, (list, tuple, set, frozenset)):
+        for code in raw_hand:
+            if type(code) is int:
+                try:
+                    card_parts(code)
+                    known_seen.add(code)
+                except (CardCodecError, ValueError, TypeError):
+                    pass
+    raw_history = data.get("history", ())
+    if isinstance(raw_history, (list, tuple)):
+        for entry in raw_history:
+            if not isinstance(entry, Mapping):
+                continue
+            if str(entry.get("kind", "")).strip().lower() != "play":
+                continue
+            played_cards = entry.get("cards", ())
+            if isinstance(played_cards, (list, tuple)):
+                for code in played_cards:
+                    if type(code) is int:
+                        try:
+                            card_parts(code)
+                            known_seen.add(code)
+                        except (CardCodecError, ValueError, TypeError):
+                            pass
+
+    partner_unplayed: set[int] = set()
+    for code in partner_cards:
+        if type(code) is int and code not in known_seen:
+            try:
+                card_parts(code)
+                partner_unplayed.add(code)
+            except (CardCodecError, ValueError, TypeError):
+                pass
+    partner_by_rank = Counter(card_parts(code)[1] for code in partner_unplayed)
+
+    projected: list[dict[str, Any]] = []
+    for row in base_rows:
+        rank = int(row["rank"])
+        pub_rem = max(0, int(row["remaining"]))
+        partner_cnt = min(pub_rem, int(partner_by_rank.get(rank, 0)))
+        enemy_rem = max(0, pub_rem - partner_cnt)
+        projected.append({
+            **row,
+            "partnerInHand": partner_cnt,
+            "publicRemaining": pub_rem,
+            "remaining": enemy_rem,
+            "unseen": enemy_rem,
+            "bombRisk": bool(rank < 14 and enemy_rem >= 4),
+        })
+    enemy_total = sum(int(row["remaining"]) for row in projected)
+    return projected, max(0, enemy_total)
 
 
 def build_hand_history(
@@ -496,6 +567,7 @@ def format_advice_candidates(data: Mapping[str, Any], *, level: int) -> list[dic
 __all__ = [
     "DEVICE_REASON_LABELS",
     "build_card_counter",
+    "project_card_counter_excluding_partner",
     "build_hand_history",
     "build_lead_action_summary",
     "build_table_rows",

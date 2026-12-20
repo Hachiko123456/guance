@@ -9,8 +9,8 @@ from typing import Any
 from guance.contracts import (
     CanonicalAdviceResult, CanonicalPublicGameView, ConfirmedDecisionRecommendationRequest,
     GameObservation, ModelContractError, ModelLifecycleState, ModelRecommendationRequest,
-    DeclaredFacts, ModelStatusSnapshot, PublicRecommendationRequest,
-    PublicRecommendationRequestV2, RequestIdentity,
+    DeclaredFacts, ModelStatusSnapshot, PartnerEvalObservationWire,
+    PublicRecommendationRequest, PublicRecommendationRequestV2, RequestIdentity,
     decode_canonical_advice,
 )
 from guance.ports.model import (
@@ -306,6 +306,7 @@ class ModelService:
 
     def submit(self, observation: GameObservation | CanonicalPublicGameView,
                *, declared_facts: 'DeclaredFacts | None' = None,
+               partner_eval_obs: 'PartnerEvalObservationWire | None' = None,
                metrics_sample_id: str | None = None,
                budget_seconds: float | None = None) -> None:
         try:
@@ -326,7 +327,12 @@ class ModelService:
         if declared_facts is None:
             request = PublicRecommendationRequest(identity, view)
         else:
-            request = PublicRecommendationRequestV2(identity, view, declared_facts)
+            request = PublicRecommendationRequestV2(
+                identity,
+                view,
+                declared_facts,
+                partner_eval_obs=partner_eval_obs,
+            )
             request.validate()
         self._submit_request(request, timeout_seconds=budget_seconds,
                              metrics_sample_id=metrics_sample_id)
@@ -377,7 +383,14 @@ class ModelService:
                 self._early_result = None
                 self._latest_key = request.identity.key
                 self._latest_request_id = None
-                self._latest_public_request = request if isinstance(request, PublicRecommendationRequestV2) else None
+                # Strip ephemeral partner_eval_obs before caching for public result/review callbacks.
+                self._latest_public_request = (
+                    PublicRecommendationRequestV2(
+                        request.identity, request.view, request.declared_facts
+                    )
+                    if isinstance(request, PublicRecommendationRequestV2)
+                    else None
+                )
             if not self._calls.acquire(timeout=2.0):
                 self.fail_selection('MODEL_SELECTION_BUSY', epoch=epoch)
                 return

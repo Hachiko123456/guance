@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
+import random
 from threading import RLock
 import time
 from typing import Literal
@@ -18,6 +19,8 @@ from guance.application.hand_review import StableHand
 from guance.domain.opening_strength import (
     DEFAULT_DOUBLE_MODE,
     DEFAULT_DOUBLE_THRESHOLD,
+    DEFAULT_DUAL_OPP_4X_BRAKE_DELTA,
+    DEFAULT_DUAL_TEAM_DOUBLE_THRESHOLD,
     DOUBLE_MODES,
     DoubleMode,
     evaluate_opening_double,
@@ -32,14 +35,31 @@ MAX_SAME_POPUP_DISMISSALS = 2
 SETTLEMENT_SETTLE_SECONDS = 1.0
 REMATCH_STALE_RETRY_SECONDS = 5.0
 DOUBLE_BUTTON_FALLBACK_SECONDS = 1.5
+LATE_DOUBLE_MAIN_MIN_SECONDS = 7.0
+LATE_DOUBLE_MAIN_MAX_SECONDS = 9.2
+LATE_DOUBLE_EARLY_MIN_SECONDS = 5.0
+LATE_DOUBLE_EARLY_MAX_SECONDS = 7.0
+LATE_DOUBLE_MAIN_PROB = 0.70
+LATE_DOUBLE_BOTH_OPPS_EXTRA_MIN_SECONDS = 0.6
+LATE_DOUBLE_BOTH_OPPS_EXTRA_MAX_SECONDS = 1.6
+LATE_DOUBLE_HARD_DEADLINE_SECONDS = 9.5
+LATE_DOUBLE_URGENT_FALLBACK_SECONDS = 0.5
 ACK_TIMEOUT_SECONDS = 2.5
 SETTLEMENT_WAIT_TIMEOUT_SECONDS = 25.0
 REMATCH_NEW_GAME_TIMEOUT_SECONDS = 30.0
 TEAM_REMATCH_NEW_GAME_TIMEOUT_SECONDS = 65.0
+STALLED_PLAY_PASS_FALLBACK_SECONDS = 6.5
+STALLED_FREE_LEAD_PLAY_FALLBACK_SECONDS = 7.5
+UNATTENDED_MAX_CONSECUTIVE_ACK_TIMEOUTS = 3
+UNATTENDED_TEAM_REMATCH_REWAIT_LIMIT = 3
 FRAME_MAX_AGE_SECONDS = 1.5
 
 ContinueMode = Literal["single", "count", "continuous"]
+TeamSettlementRole = Literal["auto", "captain", "teammate"]
 _CONTINUE_MODES = {"single", "count", "continuous"}
+_TEAM_SETTLEMENT_ROLES = {"auto", "captain", "teammate"}
+TEAM_CAPTAIN_MIN_POSITIVE_VOTES = 2
+TEAM_CAPTAIN_MIN_NEGATIVE_VOTES = 3
 _TERMINAL_PHASES = {"ended", "settled"}
 _EXIT_SCENE_REASONS = {"blocking_dialog", "replay", "lobby"}
 _DISMISSIBLE_POPUP_REASONS = {"settlement_ad_popup", "settlement_promo_popup"}
@@ -52,6 +72,7 @@ _PAUSE_MESSAGES = {
     "input_held": "检测到手动键鼠操作，已暂停自动出牌",
     "guard_closed": "回合或窗口状态已变更，已暂停",
     "window_not_foreground": "大掼蛋窗口未在前台，请切回前台后重新开启",
+    "window_occluded": "大掼蛋点击区域被其他窗口遮挡，请移开遮挡窗口后再开启",
     "window_changed": "窗口位置或尺寸变更，已暂停自动出牌",
     "window_lost": "大掼蛋窗口已关闭或最小化，已暂停自动出牌",
     "send_input_blocked": "系统拦截了鼠标输入（请确认权限一致），已暂停",
@@ -97,6 +118,7 @@ class AutoPlayObservation:
     selection: SelectionCheck | None
     buttons: ActionButtons
     settlement_scene: Scene | None = None
+    captain_signal: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,16 +147,25 @@ def _boxes_close(first: Box | None, second: Box | None, tol: int = 4) -> bool:
     return all(abs(a - b) <= tol for a, b in zip(first, second, strict=True))
 
 
-def _settlement_target_and_label(scene: Scene) -> tuple[Box | None, str, bool]:
+def _settlement_target_and_label(
+    scene: Scene, *, team_role: str = "unknown"
+) -> tuple[Box | None, str, bool]:
     """Choose the verified settlement CTA box, display label, and duo-team flag.
 
-    In duo team-play (``verified_team_settlement``), only the captain can trigger
-    the left blue 「换对手」 button (non-captain teammates only see a toast and
-    stay on the settlement sheet), so both captain and teammate uniformly click
-    the verified right orange 「再来一局」 button (``scene.button``). Solo
-    classic-room settlement (``verified_again``) keeps clicking 「换桌」.
+    In duo team-play (``verified_team_settlement``):
+      - When confirmed ``captain`` (visually via top-center teammate avatar lacking
+        the orange vertical 「队长」 ribbon across >=3 live-table frames with 0 badge
+        hits, or explicit user override), clicks the left blue 「换对手」 button
+        (``scene.switch_button``) once.
+      - When confirmed ``teammate`` (top-center teammate avatar displays 「队长」)
+        or ``unknown`` (fail-closed when armed mid-settlement without live-table
+        evidence), clicks the verified right orange 「再来一局」 button
+        (``scene.button``).
+    Solo classic-room settlement (``verified_again``) always keeps clicking 「换桌」.
     """
     if scene.reason == "verified_team_settlement":
+        if team_role == "captain" and scene.switch_button is not None:
+            return (scene.switch_button, "换对手", True)
         return (scene.button, "再来一局", True)
     if scene.switch_button is not None:
         return (scene.switch_button, "换桌", False)
@@ -144,8 +175,24 @@ def _settlement_target_and_label(scene: Scene) -> tuple[Box | None, str, bool]:
 class AutoPlayEngine:
     """Coordinate pre-play no-double, card selection, turn submission, and continuous rematch."""
 
-    def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        unattended_resilience: bool = False,
+        dual_team_double: bool = True,
+        dual_team_threshold: float = DEFAULT_DUAL_TEAM_DOUBLE_THRESHOLD,
+        dual_opp_4x_brake_delta: float = DEFAULT_DUAL_OPP_4X_BRAKE_DELTA,
+        late_random_double_delay: bool = False,
+        double_delay_rng: Callable[[], float] | None = None,
+    ) -> None:
         self._clock = clock
+        self._unattended_resilience = bool(unattended_resilience)
+        self._dual_team_double = bool(dual_team_double)
+        self._dual_team_threshold = float(dual_team_threshold)
+        self._dual_opp_4x_brake_delta = float(dual_opp_4x_brake_delta)
+        self._late_random_double_delay = bool(late_random_double_delay)
+        self._double_delay_rng = double_delay_rng if callable(double_delay_rng) else random.random
         self._lock = RLock()
         self._enabled = False
         self._stop_after_game = False
@@ -159,6 +206,7 @@ class AutoPlayEngine:
         self._double_threshold: float = DEFAULT_DOUBLE_THRESHOLD
         self._auto_no_double = True
         self._continue_mode: ContinueMode = "continuous"
+        self._team_settlement_role: TeamSettlementRole = "auto"
         self._game_limit = 0
         self._external_rematch_active = False
 
@@ -169,6 +217,12 @@ class AutoPlayEngine:
         self._opening_hand: tuple[int, ...] = ()
         self._opening_level = 0
         self._exchange_status = "none"
+        self._partner_opening_hand: tuple[int, ...] = ()
+        self._opp_has_4x = False
+        self._both_opps_acted = False
+        self._double_first_seen_at = 0.0
+        self._double_target_wait_s = 0.0
+        self._double_both_opps_deadline = 0.0
         self._seat_confirmed = True
         self._game_state_version = 0
         self._game_free_lead = False
@@ -191,6 +245,7 @@ class AutoPlayEngine:
         self._turn: TurnContext | None = None
         self._stability = StableHand()
         self._last_pass_box: Box | None = None
+        self._fallback_play_box: Box | None = None
         self._last_no_double_box: Box | None = None
         self._last_double_box: Box | None = None
         self._double_wait_since = 0.0
@@ -210,6 +265,11 @@ class AutoPlayEngine:
         self._awaiting_rematch_from: tuple[str, str] | None = None
         self._awaiting_rematch_since = 0.0
         self._awaiting_rematch_is_team = False
+        self._awaiting_rematch_label = ""
+        self._awaiting_rematch_was_captain_switch = False
+        self._team_captain_pos_votes = 0
+        self._team_captain_neg_votes = 0
+        self._detected_team_role: Literal["unknown", "captain", "teammate"] = "unknown"
         self._submitted: deque[tuple[str, str, int]] = deque(maxlen=256)
 
         # Counters.
@@ -224,6 +284,9 @@ class AutoPlayEngine:
         self._current_opening_strength: float | None = None
         self._rematches = 0
         self._pauses = 0
+        self._unattended_recoveries = 0
+        self._consecutive_ack_timeouts = 0
+        self._team_rematch_rewait_count = 0
         self._last_pause_reason = ""
         self._last_pause_detail = ""
 
@@ -246,8 +309,75 @@ class AutoPlayEngine:
 
     def _awaiting_new_game_message(self) -> str:
         if self._awaiting_rematch_is_team:
+            if self._awaiting_rematch_label == "换对手":
+                return "已点击「换对手」（队长），等待新局发牌"
             return "已点击「再来一局」，等待队友准备与新局发牌"
         return "已点击「换桌」，等待下一局发牌"
+
+    def _reset_captain_votes_locked(self) -> None:
+        self._team_captain_pos_votes = 0
+        self._team_captain_neg_votes = 0
+        self._detected_team_role = "unknown"
+
+    def _record_captain_signal_locked(self, signal: str) -> None:
+        if (
+            self._game_key is None
+            or not self._game_phase
+            or self._game_phase in _TERMINAL_PHASES
+        ):
+            return
+        if signal == "teammate_captain":
+            self._team_captain_pos_votes += 1
+        elif signal == "teammate_not_captain":
+            self._team_captain_neg_votes += 1
+        else:
+            return
+        if self._team_captain_pos_votes >= TEAM_CAPTAIN_MIN_POSITIVE_VOTES:
+            self._detected_team_role = "teammate"
+        elif (
+            self._team_captain_pos_votes == 0
+            and self._team_captain_neg_votes >= TEAM_CAPTAIN_MIN_NEGATIVE_VOTES
+        ):
+            self._detected_team_role = "captain"
+        else:
+            self._detected_team_role = "unknown"
+
+    def _effective_team_role_locked(self) -> Literal["unknown", "captain", "teammate"]:
+        if self._team_settlement_role == "captain":
+            return "captain"
+        if self._team_settlement_role == "teammate":
+            return "teammate"
+        return self._detected_team_role
+
+    def set_team_settlement_role(self, role: str) -> None:
+        with self._lock:
+            if self._enabled or role not in _TEAM_SETTLEMENT_ROLES:
+                return
+            self._team_settlement_role = role  # type: ignore[assignment]
+
+    def observe_captain_signal(self, signal: str) -> str:
+        """Record one live-table teammate captain-badge observation for the active game."""
+        with self._lock:
+            if self._running:
+                self._record_captain_signal_locked(str(signal or ""))
+            return self._detected_team_role
+
+    def needs_captain_vote(self) -> bool:
+        """True while passive live-table frames are still needed to classify captain vs teammate."""
+        with self._lock:
+            return bool(
+                self._enabled
+                and self._running
+                and self._continue_mode != "single"
+                and self._in_flight is None
+                and self._awaiting_turn is None
+                and self._team_settlement_role == "auto"
+                and self._game_key is not None
+                and bool(self._game_phase)
+                and self._game_phase not in _TERMINAL_PHASES
+                and self._team_captain_pos_votes < TEAM_CAPTAIN_MIN_POSITIVE_VOTES
+                and self._team_captain_neg_votes < TEAM_CAPTAIN_MIN_NEGATIVE_VOTES
+            )
 
     def set_double_mode(self, mode: str) -> None:
         with self._lock:
@@ -298,6 +428,12 @@ class AutoPlayEngine:
                 self._opening_hand = ()
                 self._opening_level = 0
                 self._exchange_status = "none"
+                self._partner_opening_hand = ()
+                self._opp_has_4x = False
+                self._both_opps_acted = False
+                self._double_first_seen_at = 0.0
+                self._double_target_wait_s = 0.0
+                self._double_both_opps_deadline = 0.0
                 self._arm_settled_key = None
                 self._games_completed = 0
                 self._completed_games.clear()
@@ -313,6 +449,9 @@ class AutoPlayEngine:
                 self._awaiting_rematch_from = None
                 self._awaiting_rematch_since = 0.0
                 self._awaiting_rematch_is_team = False
+                self._awaiting_rematch_label = ""
+                self._awaiting_rematch_was_captain_switch = False
+                self._reset_captain_votes_locked()
                 self._last_pause_detail = ""
                 self._reset_turn_state()
                 if self._enabled:
@@ -349,10 +488,14 @@ class AutoPlayEngine:
             self._arm_settled_key = (
                 self._game_key if self._game_phase in _TERMINAL_PHASES else None
             )
+            self._consecutive_ack_timeouts = 0
+            self._team_rematch_rewait_count = 0
             self._settlement_since = 0.0
             self._awaiting_rematch_from = None
             self._awaiting_rematch_since = 0.0
             self._awaiting_rematch_is_team = False
+            self._awaiting_rematch_label = ""
+            self._awaiting_rematch_was_captain_switch = False
             self._reset_turn_state()
             now = self._clock()
             self._frame_floor = now
@@ -548,6 +691,8 @@ class AutoPlayEngine:
         self._awaiting_rematch_from = None
         self._awaiting_rematch_since = 0.0
         self._awaiting_rematch_is_team = False
+        self._awaiting_rematch_label = ""
+        self._awaiting_rematch_was_captain_switch = False
         self._reset_turn_state()
         self._last_pause_reason = str(reason or "")
         clean_detail = str(detail or "").strip()[:160]
@@ -568,6 +713,7 @@ class AutoPlayEngine:
     def _reset_turn_state(self) -> None:
         self._stability.reset()
         self._last_pass_box = None
+        self._fallback_play_box = None
         self._last_no_double_box = None
         self._last_double_box = None
         self._double_wait_since = 0.0
@@ -595,6 +741,9 @@ class AutoPlayEngine:
         opening_hand: tuple[int, ...] | list[int] | None = None,
         opening_level: int | None = None,
         exchange_status: str | None = None,
+        partner_opening_hand: tuple[int, ...] | list[int] | None = None,
+        opp_has_4x: bool | None = None,
+        both_opps_acted: bool | None = None,
     ) -> None:
         """Update current game identity, opening context, and lifecycle phase."""
         with self._lock:
@@ -621,6 +770,12 @@ class AutoPlayEngine:
                 self._opening_hand = ()
                 self._opening_level = 0
                 self._exchange_status = "none"
+                self._partner_opening_hand = ()
+                self._opp_has_4x = False
+                self._both_opps_acted = False
+                self._double_first_seen_at = 0.0
+                self._double_target_wait_s = 0.0
+                self._double_both_opps_deadline = 0.0
                 self._current_double_decision = ""
                 self._current_opening_strength = None
                 self._last_rematch_box = None
@@ -628,10 +783,15 @@ class AutoPlayEngine:
                 self._last_popup_close_box = None
                 self._popup_dismiss_floor = 0.0
                 self._arm_settled_key = None
+                self._consecutive_ack_timeouts = 0
+                self._team_rematch_rewait_count = 0
+                self._reset_captain_votes_locked()
                 if self._awaiting_rematch_from is not None and new_key != self._awaiting_rematch_from:
                     self._awaiting_rematch_from = None
                     self._awaiting_rematch_since = 0.0
                     self._awaiting_rematch_is_team = False
+                    self._awaiting_rematch_label = ""
+                    self._awaiting_rematch_was_captain_switch = False
                     self._frame_floor = self._clock()
                     if self._enabled and self._turn is None:
                         self._phase = "armed"
@@ -643,6 +803,16 @@ class AutoPlayEngine:
                 self._opening_level = int(opening_level)
             if exchange_status is not None:
                 self._exchange_status = str(exchange_status or "none")
+            if partner_opening_hand is not None:
+                p_codes = tuple(int(c) for c in partner_opening_hand)
+                if len(p_codes) == 27:
+                    self._partner_opening_hand = p_codes
+                elif not p_codes and self._game_phase == "waiting_start":
+                    self._partner_opening_hand = ()
+            if opp_has_4x is not None:
+                self._opp_has_4x = bool(opp_has_4x)
+            if both_opps_acted is not None:
+                self._both_opps_acted = bool(both_opps_acted)
 
             if new_key is not None and self._game_phase in _TERMINAL_PHASES:
                 if new_key not in self._completed_games and new_key != self._arm_settled_key:
@@ -720,6 +890,7 @@ class AutoPlayEngine:
                     self._passes += 1
                 self._awaiting_turn = None
                 self._awaiting_kind = None
+                self._consecutive_ack_timeouts = 0
             if turn is not None and self._turn is not None and turn.request_key == self._turn.request_key:
                 return
             self._turn = turn
@@ -731,7 +902,7 @@ class AutoPlayEngine:
             if turn is None:
                 if self._awaiting_rematch_from is not None:
                     self._phase = "awaiting_new_game"
-                    self._message = "已点击「换桌」，等待下一局发牌"
+                    self._message = self._awaiting_new_game_message()
                 elif self._game_phase in _TERMINAL_PHASES and self._continue_mode != "single":
                     self._phase = "waiting_settlement"
                     self._message = self._settlement_wait_message()
@@ -884,6 +1055,20 @@ class AutoPlayEngine:
             now = self._clock()
             if self._awaiting_turn is not None:
                 if now - self._awaiting_since >= ACK_TIMEOUT_SECONDS:
+                    if (
+                        self._unattended_resilience
+                        and self._consecutive_ack_timeouts + 1 < UNATTENDED_MAX_CONSECUTIVE_ACK_TIMEOUTS
+                    ):
+                        self._consecutive_ack_timeouts += 1
+                        self._unattended_recoveries += 1
+                        self._awaiting_turn = None
+                        self._awaiting_kind = None
+                        self._awaiting_since = 0.0
+                        self._turn = None
+                        self._reset_turn_state()
+                        self._phase = "armed"
+                        self._message = "出牌回执超时已跳过本手，等待局面同步自动恢复"
+                        return
                     self._pause("ack_timeout")
                     return
             if self._awaiting_rematch_from is not None:
@@ -893,8 +1078,21 @@ class AutoPlayEngine:
                     else REMATCH_NEW_GAME_TIMEOUT_SECONDS
                 )
                 if now - self._awaiting_rematch_since >= timeout_s:
+                    if (
+                        self._unattended_resilience
+                        and self._awaiting_rematch_is_team
+                        and self._team_rematch_rewait_count < UNATTENDED_TEAM_REMATCH_REWAIT_LIMIT
+                    ):
+                        self._team_rematch_rewait_count += 1
+                        self._unattended_recoveries += 1
+                        self._awaiting_rematch_since = now
+                        self._message = (
+                            f"队友准备较慢，继续等待新局发牌"
+                            f"（第 {self._team_rematch_rewait_count}/{UNATTENDED_TEAM_REMATCH_REWAIT_LIMIT} 次续等）"
+                        )
+                        return
                     timeout_detail = (
-                        "已点击「再来一局」但超时未收到新局发牌（可能队友未准备），已暂停"
+                        f"已点击「{self._awaiting_rematch_label or '再来一局'}」但超时未收到新局发牌（可能队友未准备），已暂停"
                         if self._awaiting_rematch_is_team
                         else ""
                     )
@@ -924,6 +1122,8 @@ class AutoPlayEngine:
             now = self._clock()
             if obs.captured_at < self._frame_floor or now - obs.captured_at > FRAME_MAX_AGE_SECONDS:
                 return None
+            if obs.captain_signal:
+                self._record_captain_signal_locked(obs.captain_signal)
 
             need_play, need_no_double, need_settlement = self.frame_needs()
 
@@ -946,6 +1146,19 @@ class AutoPlayEngine:
 
             return None
 
+    def _draw_late_double_wait_seconds(self) -> float:
+        u1 = max(0.0, min(0.999999, float(self._double_delay_rng())))
+        u2 = max(0.0, min(1.0, float(self._double_delay_rng())))
+        if u1 < LATE_DOUBLE_MAIN_PROB:
+            raw = LATE_DOUBLE_MAIN_MIN_SECONDS + u2 * (
+                LATE_DOUBLE_MAIN_MAX_SECONDS - LATE_DOUBLE_MAIN_MIN_SECONDS
+            )
+        else:
+            raw = LATE_DOUBLE_EARLY_MIN_SECONDS + u2 * (
+                LATE_DOUBLE_EARLY_MAX_SECONDS - LATE_DOUBLE_EARLY_MIN_SECONDS
+            )
+        return min(LATE_DOUBLE_HARD_DEADLINE_SECONDS, max(0.0, raw))
+
     def _step_opening_double(self, obs: AutoPlayObservation) -> ClickPlan | None:
         buttons = obs.buttons
         if (
@@ -959,12 +1172,54 @@ class AutoPlayEngine:
             self._double_wait_since = 0.0
             return None
 
+        if self._double_mode == "manual":
+            self._last_no_double_box = None
+            self._last_double_box = None
+            self._double_wait_since = 0.0
+            return None
+
+        now = self._clock()
+        late_urgent = False
+        if self._late_random_double_delay:
+            if self._double_first_seen_at <= 0.0:
+                self._double_first_seen_at = now
+                self._double_target_wait_s = self._draw_late_double_wait_seconds()
+                self._double_both_opps_deadline = 0.0
+            hard_at = self._double_first_seen_at + LATE_DOUBLE_HARD_DEADLINE_SECONDS
+            target_at = min(hard_at, self._double_first_seen_at + self._double_target_wait_s)
+            if self._both_opps_acted and self._double_both_opps_deadline <= 0.0:
+                u3 = max(0.0, min(1.0, float(self._double_delay_rng())))
+                extra = LATE_DOUBLE_BOTH_OPPS_EXTRA_MIN_SECONDS + u3 * (
+                    LATE_DOUBLE_BOTH_OPPS_EXTRA_MAX_SECONDS
+                    - LATE_DOUBLE_BOTH_OPPS_EXTRA_MIN_SECONDS
+                )
+                self._double_both_opps_deadline = min(target_at, hard_at, now + extra)
+            if self._double_both_opps_deadline > 0.0:
+                target_at = min(target_at, self._double_both_opps_deadline)
+            if now < target_at:
+                # Keep button box stability warm so we click promptly once delay expires.
+                self._last_no_double_box = buttons.no_double_box
+                if buttons.double_enabled and buttons.double_box is not None:
+                    self._last_double_box = buttons.double_box
+                else:
+                    self._last_double_box = None
+                rem_s = max(0.0, target_at - now)
+                self._phase = "confirming_button"
+                self._message = f"观察加倍局面（剩 {rem_s:.1f}s）"
+                return None
+            late_urgent = now >= hard_at
+
         decision = evaluate_opening_double(
             self._opening_hand,
             self._opening_level,
             mode=self._double_mode,
             exchange_status=self._exchange_status,
             threshold=self._double_threshold,
+            partner_hand=self._partner_opening_hand or None,
+            opp_has_4x=self._opp_has_4x,
+            dual_team_enabled=self._dual_team_double,
+            team_threshold=self._dual_team_threshold,
+            opp_4x_brake_delta=self._dual_opp_4x_brake_delta,
         )
         if decision.action == "none":
             self._last_no_double_box = None
@@ -989,7 +1244,11 @@ class AutoPlayEngine:
             if buttons.double_enabled and buttons.double_box is not None:
                 prev_db = self._last_double_box
                 self._last_double_box = buttons.double_box
-                now = self._clock()
+                fallback_limit = (
+                    LATE_DOUBLE_URGENT_FALLBACK_SECONDS
+                    if late_urgent
+                    else DOUBLE_BUTTON_FALLBACK_SECONDS
+                )
                 if _boxes_close(prev_db, buttons.double_box, tol=6):
                     self._double_wait_since = 0.0
                     point = _center_in_screen(obs.window_rect, buttons.double_box)
@@ -1018,7 +1277,7 @@ class AutoPlayEngine:
                     return plan
                 if self._double_wait_since <= 0.0:
                     self._double_wait_since = now
-                if now - self._double_wait_since >= DOUBLE_BUTTON_FALLBACK_SECONDS and nd_stable:
+                if now - self._double_wait_since >= fallback_limit and nd_stable:
                     final_decision = "fallback_no_double"
                     final_reason = "double_unstable_fallback"
                 else:
@@ -1146,7 +1405,9 @@ class AutoPlayEngine:
         ):
             return self._maybe_dismiss_popup(obs)
         self._last_popup_close_box = None
-        target_box, btn_label, is_team = _settlement_target_and_label(scene)
+        target_box, btn_label, is_team = _settlement_target_and_label(
+            scene, team_role=self._effective_team_role_locked()
+        )
         if (
             scene.kind != "settlement"
             or scene.reason not in _VERIFIED_SETTLEMENT_REASONS
@@ -1200,7 +1461,19 @@ class AutoPlayEngine:
             return self._maybe_dismiss_popup(obs)
         self._last_popup_close_box = None
         now = self._clock()
-        target_box, btn_label, is_team = _settlement_target_and_label(scene)
+        retry_role = self._effective_team_role_locked()
+        # Belt-and-suspenders anti-deadlock fallback: if auto-detected captain clicked
+        # '换对手' and >=5s later the exact same settlement sheet still hasn't left
+        # (with no promo popup), degrade the single bounded retry to '再来一局'.
+        if (
+            self._team_settlement_role == "auto"
+            and self._awaiting_rematch_was_captain_switch
+            and scene.reason == "verified_team_settlement"
+        ):
+            retry_role = "teammate"
+        target_box, btn_label, is_team = _settlement_target_and_label(
+            scene, team_role=retry_role
+        )
         if (
             self._awaiting_rematch_from == self._game_key
             and self._game_phase in _TERMINAL_PHASES
@@ -1264,14 +1537,85 @@ class AutoPlayEngine:
         self._message = f"正在点击「{btn_name}」"
         return plan
 
+    def _unattended_fallback_pass_or_skip(
+        self,
+        turn: TurnContext,
+        obs: AutoPlayObservation,
+        *,
+        pass_label: str,
+        skip_message: str,
+    ) -> ClickPlan | None:
+        buttons = obs.buttons
+        if not turn.free_lead and buttons.pass_enabled and buttons.pass_box is not None:
+            prev = self._last_pass_box
+            self._last_pass_box = buttons.pass_box
+            if not _boxes_close(prev, buttons.pass_box):
+                self._phase = "confirming_button"
+                self._message = "视觉异常 · 正在确认「不出」按钮以防托管"
+                return None
+            point = _center_in_screen(obs.window_rect, buttons.pass_box)
+            plan = ClickPlan("pass", (point,), turn.turn_key, turn.request_key, pass_label)
+            self._in_flight = plan
+            self._submitted.append(turn.turn_key)
+            self._unattended_recoveries += 1
+            self._phase = "submitting"
+            self._message = f"正在点击「不出」（{pass_label}）"
+            return plan
+        self._submitted.append(turn.turn_key)
+        self._turn = None
+        self._reset_turn_state()
+        self._unattended_recoveries += 1
+        self._phase = "armed"
+        self._message = skip_message
+        return None
+
     def _step_play(self, turn: TurnContext, obs: AutoPlayObservation) -> ClickPlan | None:
         now = self._clock()
         stable = self._stability.observe(obs.reading)
         if not stable.readable:
             if self._waiting_hand_since <= 0.0:
                 self._waiting_hand_since = now
+            waited = now - self._waiting_hand_since
+            if self._unattended_resilience and stable.wait_reason != "hand_obscured":
+                buttons = obs.buttons
+                if (
+                    not turn.free_lead
+                    and waited >= STALLED_PLAY_PASS_FALLBACK_SECONDS
+                    and buttons.pass_enabled
+                    and buttons.pass_box is not None
+                ):
+                    return self._unattended_fallback_pass_or_skip(
+                        turn,
+                        obs,
+                        pass_label="核对超时·防托管不出",
+                        skip_message="手牌核对超时已跳过本手，等待下回合恢复",
+                    )
+                if (
+                    turn.free_lead
+                    and self._select_attempts >= 1
+                    and waited >= STALLED_FREE_LEAD_PLAY_FALLBACK_SECONDS
+                    and buttons.play_enabled
+                    and buttons.play_box is not None
+                ):
+                    prev_pb = self._fallback_play_box
+                    self._fallback_play_box = buttons.play_box
+                    if _boxes_close(prev_pb, buttons.play_box):
+                        point = _center_in_screen(obs.window_rect, buttons.play_box)
+                        plan = ClickPlan(
+                            "play",
+                            (point,),
+                            turn.turn_key,
+                            turn.request_key,
+                            turn.label or "核对超时·防托管出牌",
+                        )
+                        self._in_flight = plan
+                        self._submitted.append(turn.turn_key)
+                        self._unattended_recoveries += 1
+                        self._phase = "submitting"
+                        self._message = "核对超时且已选合法牌 · 防托管直接点击「出牌」"
+                        return plan
             self._phase = "waiting_hand"
-            if now - self._waiting_hand_since >= 6.0 and stable.wait_reason != "hand_obscured":
+            if waited >= 6.0 and stable.wait_reason != "hand_obscured":
                 self._message = "手牌核对持续异常，可手动出牌接管（F9 急停）"
             else:
                 self._message = (
@@ -1283,13 +1627,28 @@ class AutoPlayEngine:
         if selection is None or selection.status not in ("match", "mismatch"):
             if self._waiting_hand_since <= 0.0:
                 self._waiting_hand_since = now
+            waited = now - self._waiting_hand_since
+            if (
+                self._unattended_resilience
+                and not turn.free_lead
+                and waited >= STALLED_PLAY_PASS_FALLBACK_SECONDS
+                and obs.buttons.pass_enabled
+                and obs.buttons.pass_box is not None
+            ):
+                return self._unattended_fallback_pass_or_skip(
+                    turn,
+                    obs,
+                    pass_label="核对超时·防托管不出",
+                    skip_message="手牌同步超时已跳过本手，等待下回合恢复",
+                )
             self._phase = "waiting_hand"
-            if now - self._waiting_hand_since >= 6.0:
+            if waited >= 6.0:
                 self._message = "手牌核对持续异常，可手动出牌接管（F9 急停）"
             else:
                 self._message = "等待窗口手牌与牌局同步"
             return None
         self._waiting_hand_since = 0.0
+        self._fallback_play_box = None
 
         buttons = obs.buttons
         if buttons.play_box is None:
@@ -1299,6 +1658,13 @@ class AutoPlayEngine:
 
         if selection.status == "mismatch":
             if self._select_attempts >= MAX_SELECT_ATTEMPTS:
+                if self._unattended_resilience:
+                    return self._unattended_fallback_pass_or_skip(
+                        turn,
+                        obs,
+                        pass_label="选牌异常·防托管不出",
+                        skip_message="本手选牌异常已跳过，等待下回合自动恢复",
+                    )
                 self._pause("selection_failed")
                 return None
             raised = {idx for idx, card in enumerate(stable.cards) if card.raised}
@@ -1318,6 +1684,13 @@ class AutoPlayEngine:
 
         # selection.status == "match": verified raised cards match DanKS candidate.
         if not buttons.play_enabled:
+            if self._unattended_resilience:
+                return self._unattended_fallback_pass_or_skip(
+                    turn,
+                    obs,
+                    pass_label="出牌键灰·防托管不出",
+                    skip_message="出牌按钮不可用已跳过本手，等待下回合自动恢复",
+                )
             self._pause("play_disabled")
             return None
         point = _center_in_screen(obs.window_rect, buttons.play_box)
@@ -1377,6 +1750,8 @@ class AutoPlayEngine:
                     self._awaiting_rematch_from = None
                     self._awaiting_rematch_since = 0.0
                     self._awaiting_rematch_is_team = False
+                    self._awaiting_rematch_label = ""
+                    self._awaiting_rematch_was_captain_switch = False
                     self._settlement_since = now
                     if self._enabled:
                         self._phase = "waiting_settlement"
@@ -1437,6 +1812,13 @@ class AutoPlayEngine:
                 self._settlement_since = 0.0
                 self._awaiting_rematch_from = plan.turn_key[:2]
                 self._awaiting_rematch_is_team = bool(plan.is_team_rematch)
+                self._awaiting_rematch_label = str(plan.label or "")
+                if not is_retry:
+                    self._awaiting_rematch_was_captain_switch = bool(
+                        plan.is_team_rematch and plan.label == "换对手"
+                    )
+                elif plan.label != "换对手":
+                    self._awaiting_rematch_was_captain_switch = False
                 if not is_retry or self._awaiting_rematch_since <= 0.0:
                     self._awaiting_rematch_since = now
                 self._frame_floor = now + POST_SELECT_SETTLE_SECONDS
@@ -1444,7 +1826,10 @@ class AutoPlayEngine:
                     self._phase = "awaiting_new_game"
                     action_word = "已补点" if is_retry else "已点击"
                     if self._awaiting_rematch_is_team:
-                        self._message = f"{action_word}「{plan.label or '再来一局'}」，等待队友准备与新局发牌"
+                        if plan.label == "换对手":
+                            self._message = f"{action_word}「换对手」（队长），等待新局发牌"
+                        else:
+                            self._message = f"{action_word}「{plan.label or '再来一局'}」，等待队友准备与新局发牌"
                     else:
                         self._message = f"{action_word}「{plan.label or '换桌'}」，等待下一局发牌"
             else:
@@ -1493,6 +1878,8 @@ class AutoPlayEngine:
                 "current_opening_strength": self._current_opening_strength,
                 "rematches": self._rematches,
                 "pauses": self._pauses,
+                "unattended_resilience": self._unattended_resilience,
+                "unattended_recoveries": self._unattended_recoveries,
                 "last_pause_reason": self._last_pause_reason,
                 "last_pause_detail": self._last_pause_detail,
                 "games_completed": self._games_completed,
@@ -1501,4 +1888,6 @@ class AutoPlayEngine:
                 "double_threshold": self._double_threshold,
                 "continue_mode": self._continue_mode,
                 "game_limit": self._game_limit,
+                "team_settlement_role": self._team_settlement_role,
+                "detected_team_role": self._detected_team_role,
             }

@@ -11,9 +11,24 @@ Dialog {
     height: Math.min(570, Math.max(420, parent ? parent.height - 32 : 570))
     anchors.centerIn: parent
     padding: 26
-    onOpened: consent.checked = false
-    function accept() { close() }
-    function reject() { close() }
+    property bool consentAccepted: false
+    signal consentCancelled()
+    onOpened: {
+        consent.checked = false
+        dialog.consentAccepted = false
+    }
+    onClosed: {
+        if (!dialog.consentAccepted)
+            dialog.consentCancelled()
+    }
+    function accept() {
+        dialog.consentAccepted = true
+        close()
+    }
+    function reject() {
+        dialog.consentAccepted = false
+        close()
+    }
     background: Rectangle { color: Theme.panelElevated; radius: Theme.radiusLg; border.color: Theme.line }
     contentItem: ColumnLayout {
         spacing: 16

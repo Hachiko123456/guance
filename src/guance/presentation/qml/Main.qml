@@ -26,6 +26,63 @@ ApplicationWindow {
     property int mainLastProgH: -1
     property int mainLastProgX: -2147483648
     property int mainLastProgY: -2147483648
+    readonly property bool isAlwaysOnTop: !!(viewModel && viewModel.alwaysOnTop)
+    property string snapToastText: ""
+    property bool snapToastError: false
+
+    Timer {
+        id: snapToastTimer
+        interval: 3500
+        repeat: false
+        onTriggered: window.snapToastText = ""
+    }
+
+    function applyAlwaysOnTop() {
+        if (viewModel && typeof viewModel.apply_window_topmost === "function")
+            viewModel.apply_window_topmost(window, window.isAlwaysOnTop)
+    }
+
+    function showSnapToast(msg, isError) {
+        window.snapToastText = String(msg || "")
+        window.snapToastError = !!isError
+        if (window.snapToastText !== "")
+            snapToastTimer.restart()
+    }
+
+    function snapBesideGame() {
+        if (!viewModel || typeof viewModel.compute_snap_beside_game !== "function") {
+            showSnapToast("当前环境不支持自动贴靠大掼蛋", true)
+            return
+        }
+        const res = viewModel.compute_snap_beside_game(window)
+        if (!res || !res.ok) {
+            showSnapToast((res && res.message) ? res.message : "未能贴靠大掼蛋窗口", true)
+            return
+        }
+        const sideSnap = res.side === "right" || res.side === "left"
+        const area = mainWorkArea()
+        const frameAllowance = 36
+        const contentMaxHeight = area ? Math.max(window.minimumHeight, area.height - frameAllowance) : 760
+        mainApplyingGeometry = true
+        mainSizeMode = sideSnap ? "fit" : "manual"
+        mainFitTimer.stop()
+        window.width = Math.max(window.minimumWidth, Number(res.width || window.width))
+        window.height = sideSnap
+            ? desiredAutoHeight(contentMaxHeight)
+            : Math.max(window.minimumHeight, Number(res.height || window.height))
+        window.x = Number(res.x || window.x)
+        let nextY = Number(res.y || window.y)
+        if (sideSnap && area && nextY + window.height > area.y + contentMaxHeight)
+            nextY = Math.max(area.y, area.y + contentMaxHeight - window.height)
+        window.y = nextY
+        mainApplyingGeometry = false
+        recordMainProgGeometry()
+        if (sideSnap)
+            mainFitTimer.restart()
+        mainLayoutDirty = true
+        saveMainLayout()
+        showSnapToast(res.message || "已贴靠至大掼蛋旁（无遮挡）", false)
+    }
 
     Binding {
         target: Theme
@@ -107,6 +164,11 @@ ApplicationWindow {
     function fitMainContent() {
         if (mainSizeMode !== "fit" || mainRestoringLayout || mainCloseRequested)
             return
+        if (mainLastProgH > 0 && Math.abs(Math.round(window.height) - mainLastProgH) >= 2) {
+            mainSizeMode = "manual"
+            scheduleMainLayoutSave()
+            return
+        }
         const area = mainWorkArea()
         const frameAllowance = 36
         const contentMaxHeight = area ? Math.max(window.minimumHeight, area.height - frameAllowance) : 760
@@ -123,7 +185,8 @@ ApplicationWindow {
             }
         }
         mainApplyingGeometry = false
-        recordMainProgGeometry()
+        mainLastProgH = Math.round(window.height)
+        mainLastProgY = Math.round(window.y)
     }
 
     function requestMainFit() {
@@ -144,25 +207,23 @@ ApplicationWindow {
             const contentHeight = Math.max(1, area.height - frameAllowance)
             window.minimumWidth = Math.min(340, area.width)
             window.minimumHeight = Math.min(220, contentHeight)
-            if (saved && saved.saved && saved.sizeMode === "manual") {
-                mainSizeMode = "manual"
-                window.width = Math.min(area.width, Math.max(window.minimumWidth, Number(saved.width || 460)))
-                window.height = Math.min(contentHeight, Math.max(window.minimumHeight, Number(saved.height || 340)))
-                window.x = Math.max(area.x, Math.min(Number(saved.x || area.x), area.x + Math.max(0, area.width - window.width)))
-                window.y = Math.max(area.y, Math.min(Number(saved.y || area.y), area.y + Math.max(0, contentHeight - window.height)))
+            // Always default to auto-fitting content height on launch while preserving
+            // any saved horizontal width & screen position.
+            mainSizeMode = "fit"
+            if (saved && saved.saved && Number(saved.width || 0) > 0) {
+                window.width = Math.min(area.width, Math.max(window.minimumWidth, Number(saved.width)))
             } else {
-                mainSizeMode = "fit"
                 window.width = wide
                     ? Math.min(Math.max(1, area.width - 8), Math.max(760, Math.min(1120, Math.floor(area.width * 0.68))))
                     : Math.min(area.width, Math.max(520, Math.min(600, Math.floor(area.width * 0.30))))
-                window.height = desiredAutoHeight(contentHeight)
-                if (saved && saved.saved) {
-                    window.x = Math.max(area.x, Math.min(Number(saved.x || area.x), area.x + Math.max(0, area.width - window.width)))
-                    window.y = Math.max(area.y, Math.min(Number(saved.y || area.y), area.y + Math.max(0, contentHeight - window.height)))
-                } else {
-                    window.x = wide ? area.x + Math.max(4, Math.floor((area.width - window.width) / 2)) : area.x + area.width - window.width
-                    window.y = wide ? Math.max(area.y, area.y + area.height - window.height - frameAllowance) : area.y + 16
-                }
+            }
+            window.height = desiredAutoHeight(contentHeight)
+            if (saved && saved.saved) {
+                window.x = Math.max(area.x, Math.min(Number(saved.x || area.x), area.x + Math.max(0, area.width - window.width)))
+                window.y = Math.max(area.y, Math.min(Number(saved.y || area.y), area.y + Math.max(0, contentHeight - window.height)))
+            } else {
+                window.x = wide ? area.x + Math.max(4, Math.floor((area.width - window.width) / 2)) : area.x + area.width - window.width
+                window.y = wide ? Math.max(area.y, area.y + area.height - window.height - frameAllowance) : area.y + 16
             }
         }
         mainApplyingGeometry = false
@@ -174,6 +235,7 @@ ApplicationWindow {
 
     function enableAutoFit() {
         mainSizeMode = "fit"
+        recordMainProgGeometry()
         fitMainContent()
         mainFitTimer.restart()
         mainLayoutDirty = true
@@ -181,14 +243,21 @@ ApplicationWindow {
     }
 
     onWidthChanged: {
-        if (!mainApplyingGeometry && !mainRestoringLayout && Math.round(width) !== mainLastProgW) {
-            mainSizeMode = "manual"
-            mainFitTimer.stop()
+        if (!mainApplyingGeometry && !mainRestoringLayout && Math.abs(Math.round(width) - mainLastProgW) >= 2) {
+            mainLastProgW = Math.round(width)
+            if (mainSizeMode === "fit") {
+                if (mainLastProgH > 0 && Math.abs(Math.round(height) - mainLastProgH) >= 2) {
+                    mainSizeMode = "manual"
+                    mainFitTimer.stop()
+                } else {
+                    requestMainFit()
+                }
+            }
             scheduleMainLayoutSave()
         }
     }
     onHeightChanged: {
-        if (!mainApplyingGeometry && !mainRestoringLayout && Math.round(height) !== mainLastProgH) {
+        if (!mainApplyingGeometry && !mainRestoringLayout && Math.abs(Math.round(height) - mainLastProgH) >= 2) {
             mainSizeMode = "manual"
             mainFitTimer.stop()
             scheduleMainLayoutSave()
@@ -203,7 +272,15 @@ ApplicationWindow {
             scheduleMainLayoutSave()
     }
 
-    Component.onCompleted: placeSplitLayout(false)
+    Component.onCompleted: {
+        placeSplitLayout(false)
+        Qt.callLater(window.applyAlwaysOnTop)
+    }
+    onVisibleChanged: {
+        if (visible)
+            Qt.callLater(window.applyAlwaysOnTop)
+    }
+    onIsAlwaysOnTopChanged: window.applyAlwaysOnTop()
 
     function certificateIsTrusted() {
         var state = String(viewModel.certificateState || "").toLowerCase()
@@ -221,6 +298,7 @@ ApplicationWindow {
 
     function showFloatingWindow() {
         floatingCloseInProgress = false
+        floatingWindow.allowClose = false
         window.hide()
         viewModel.set_floating(true)
     }
@@ -247,12 +325,16 @@ ApplicationWindow {
 
     function exitApplication() {
         mainCloseRequested = true
+        floatingWindow.allowClose = true
         closeFloatingWindow()
+        floatingWindow.close()
+        window.close()
         Qt.quit()
     }
 
     onClosing: {
         mainCloseRequested = true
+        floatingWindow.allowClose = true
         mainFitTimer.stop()
         mainLayoutSaveTimer.stop()
         saveMainLayout()
@@ -261,6 +343,7 @@ ApplicationWindow {
             floatingWindow.hide()
         if (viewModel.floatingVisible)
             viewModel.set_floating(false)
+        floatingWindow.close()
     }
 
     function applySplitChoice(layout) {
@@ -441,6 +524,57 @@ ApplicationWindow {
                 }
             }
 
+            // Pin always-on-top button (keeps Guance visible above Daguandan without stealing focus via HWND rebuild)
+            Button {
+                id: alwaysOnTopButton
+                objectName: "alwaysOnTopButton"
+                implicitHeight: mainHeader.compactHeader ? 24 : 28
+                implicitWidth: pinRow.implicitWidth + (mainHeader.compactHeader ? 10 : 12)
+                focusPolicy: Qt.StrongFocus
+                hoverEnabled: true
+                checkable: true
+                checked: window.isAlwaysOnTop
+                Accessible.role: Accessible.Button
+                Accessible.name: window.isAlwaysOnTop ? "取消窗口置顶" : "窗口置顶"
+                onClicked: {
+                    if (viewModel && typeof viewModel.set_always_on_top === "function")
+                        viewModel.set_always_on_top(!window.isAlwaysOnTop)
+                }
+                contentItem: RowLayout {
+                    id: pinRow
+                    spacing: 4
+                    Rectangle {
+                        width: 6
+                        height: 6
+                        radius: 3
+                        color: window.isAlwaysOnTop ? Theme.accent : Theme.faint
+                        Behavior on color { ColorAnimation { duration: 120 } }
+                    }
+                    Text {
+                        text: window.isAlwaysOnTop ? "已置顶" : "置顶"
+                        font.family: Theme.family
+                        font.pixelSize: mainHeader.compactHeader ? 10 : 11
+                        font.weight: window.isAlwaysOnTop ? Font.DemiBold : Font.Normal
+                        color: window.isAlwaysOnTop ? Theme.accent : (alwaysOnTopButton.hovered ? Theme.ink : Theme.muted)
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                }
+                background: Rectangle {
+                    radius: Theme.radiusSm
+                    color: window.isAlwaysOnTop ? Theme.accentSoft
+                         : (alwaysOnTopButton.hovered ? Theme.surfaceHover : Theme.inset)
+                    border.width: 1
+                    border.color: window.isAlwaysOnTop
+                        ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.65)
+                        : (alwaysOnTopButton.hovered ? Theme.line : Theme.lineSubtle)
+                    Behavior on color { ColorAnimation { duration: 120 } }
+                }
+                ToolTip.visible: hovered
+                ToolTip.text: window.isAlwaysOnTop
+                    ? "已置顶：点击大掼蛋不会被遮盖（建议配合「⋯ → 贴靠大掼蛋旁」避免重叠）"
+                    : "点击开启窗口置顶，防止点击大掼蛋时遮盖掼策"
+            }
+
             // Consolidated overflow menu ("⋯") for low-frequency layout & theme utilities
             ToolButton {
                 id: moreToolsButton
@@ -473,6 +607,12 @@ ApplicationWindow {
                     id: moreToolsMenu
                     y: moreToolsButton.height + 2
                     MenuItem {
+                        objectName: "snapBesideGameMenuItem"
+                        text: "贴靠大掼蛋旁（不遮挡）"
+                        onTriggered: window.snapBesideGame()
+                    }
+                    MenuSeparator {}
+                    MenuItem {
                         objectName: "sideSplitMenuItem"
                         text: "左右分屏（贴靠右侧）"
                         checkable: true
@@ -489,7 +629,20 @@ ApplicationWindow {
                     MenuItem {
                         objectName: "autoFitMenuItem"
                         text: "自动伸缩适应内容高度"
-                        onTriggered: window.enableAutoFit()
+                        checkable: true
+                        checked: window.mainSizeMode === "fit"
+                        onTriggered: {
+                            if (window.mainSizeMode === "fit") {
+                                window.mainSizeMode = "manual"
+                                window.mainFitTimer.stop()
+                                window.recordMainProgGeometry()
+                                window.mainLayoutDirty = true
+                                window.saveMainLayout()
+                            } else {
+                                window.enableAutoFit()
+                            }
+                            checked = Qt.binding(function() { return window.mainSizeMode === "fit" })
+                        }
                     }
                     MenuSeparator {}
                     MenuItem {
@@ -530,7 +683,43 @@ ApplicationWindow {
         function onPageChanged() { window.requestMainFit() }
     }
 
-    ConsentDialog { id: consent }
+    ConsentDialog {
+        id: consent
+        onConsentCancelled: {
+            if (viewModel && viewModel.autoplay && typeof viewModel.autoplay.cancel_pending_arm === "function")
+                viewModel.autoplay.cancel_pending_arm()
+        }
+    }
+
+    // Non-blocking transient feedback toast for window snap actions
+    Rectangle {
+        id: snapToast
+        objectName: "windowSnapToast"
+        visible: window.snapToastText !== ""
+        z: 99
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: 12
+        width: Math.min(parent.width - 24, snapToastLabel.implicitWidth + 24)
+        height: snapToastLabel.implicitHeight + 14
+        radius: Theme.radiusMd
+        color: window.snapToastError ? Theme.amberSoft : Theme.panelElevated
+        border.width: 1
+        border.color: window.snapToastError ? Theme.amber : Theme.accent
+        Text {
+            id: snapToastLabel
+            anchors.centerIn: parent
+            width: parent.width - 20
+            text: window.snapToastText
+            color: window.snapToastError ? Theme.amber : Theme.ink
+            font.family: Theme.family
+            font.pixelSize: 11
+            font.weight: Font.Medium
+            wrapMode: Text.WordWrap
+            horizontalAlignment: Text.AlignHCenter
+            textFormat: Text.PlainText
+        }
+    }
 
     Connections {
         target: viewModel
@@ -538,6 +727,7 @@ ApplicationWindow {
             if (viewModel.floatingVisible) {
                 if (window.floatingCloseInProgress)
                     return
+                floatingWindow.allowClose = false
                 window.hide()
                 floatingWindow.show()
                 floatingWindow.applySavedLayout(viewModel.floatingLayout)

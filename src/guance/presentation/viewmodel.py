@@ -26,6 +26,7 @@ from .presenters import (
     format_advice_candidates,
     localize_certificate_summary,
     localize_error,
+    project_card_counter_excluding_partner,
     project_model_metadata,
 )
 
@@ -96,6 +97,8 @@ class GuanceViewModel(QObject):
     tableChanged = Signal()
     handChanged = Signal()
     counterChanged = Signal()
+    counterExcludePartnerChanged = Signal()
+    counterExcludePartnerSaveRequested = Signal(bool)
     adviceChanged = Signal()
     logsChanged = Signal()
     diagnosticsChanged = Signal()
@@ -105,6 +108,10 @@ class GuanceViewModel(QObject):
     mainLayoutSaveRequested = Signal(dict)
     splitLayoutChanged = Signal()
     splitLayoutSaveRequested = Signal(str)
+    alwaysOnTopChanged = Signal()
+    alwaysOnTopSaveRequested = Signal(bool)
+    windowSnapFeedbackChanged = Signal()
+    partnerHandChanged = Signal()
     screenWorkAreaChanged = Signal()
     confirmSeatRequested = Signal(str)
     visualTurnSeatConfirmRequested = Signal(str, int, bool)
@@ -123,12 +130,20 @@ class GuanceViewModel(QObject):
     dataTransferChanged = Signal()
     peerSyncChanged = Signal()
     peerSyncPingRequested = Signal()
+    peerSyncRoomRequested = Signal(str)
+    modelHubChanged = Signal()
+    modelHubSyncRequested = Signal()
+    bladeHealthChanged = Signal()
     _incoming = Signal(str, object)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._page = "assistant"
         self._split_layout = "side"
+        self._always_on_top = False
+        self._window_snap_feedback = ""
+        self._topmost_fn: Any | None = None
+        self._game_window_info_fn: Any | None = None
         self._theme = "dark"
         self._autoplay_incident_directory = ""
         self._floating = False
@@ -167,6 +182,8 @@ class GuanceViewModel(QObject):
         self._table_rows: list[dict[str, Any]] = []
         self._table_counter: list[dict[str, Any]] = []
         self._table_unseen_total = 0
+        self._counter_exclude_partner = False
+        self._table_counter_excluding_partner = False
         self._table_seat_confirmed = False
         self._table_multiplier_evidence: dict[str, Any] = {}
         self._hand_history_items: list[dict[str, Any]] = []
@@ -262,6 +279,9 @@ class GuanceViewModel(QObject):
             "self_device_id": "",
             "self_short_id": "",
             "self_device_name": "",
+            "room_choice": "1",
+            "room_label": "1房",
+            "room_error": "",
             "room_id": "",
             "peer_device_id": "",
             "peer_short_id": "",
@@ -272,6 +292,63 @@ class GuanceViewModel(QObject):
             "last_error": "",
             "status_text": "未配置双机通道",
             "tone": "neutral",
+        }
+        self._model_hub: dict[str, Any] = {
+            "configured": False,
+            "enabled": False,
+            "state": "unconfigured",
+            "provider": "",
+            "endpoint_display": "",
+            "latest_model_id": "",
+            "pending_switch_model_id": "",
+            "status_text": "未配置云端模型源",
+            "tone": "neutral",
+            "progress": 0.0,
+            "downloaded_bytes": 0,
+            "total_bytes": 0,
+            "reused_bytes": 0,
+            "last_error": "",
+            "last_checked_at": "",
+            "auto_apply": True,
+        }
+        self._blade_health: dict[str, Any] = {
+            "active": False,
+            "severity": "ok",
+            "slow_cpu_adapted": False,
+            "hardware_label": "标准",
+            "hardware_detail": "",
+            "blade_triggers": 0,
+            "blade_fuses": 0,
+            "blade_overrides": 0,
+            "urgent_fuses": 0,
+            "recent10_fuses": 0,
+            "recent10_total": 0,
+            "recent3g_urgent_fuses": 0,
+            "base_p50_ms": None,
+            "last_turn_blade": False,
+            "last_turn_blade_name": "",
+            "last_turn_fused": False,
+            "last_turn_blade_text": "",
+            "last_fuse_summary": "",
+            "badge_text": "标准 · — · 熔断0/0",
+            "tooltip": "",
+            "banner_visible": False,
+            "banner_text": "",
+            "auto_stop_requested": False,
+            "auto_stop_applied": False,
+            "alert_seq": 0,
+        }
+        # Ephemeral in-memory partner hand for opt-in E2EE dual evaluation ONLY.
+        # Never serialized to diagnostics, SQLite, hand_cases, or replays.
+        self._partner_hand: list[dict[str, Any]] = []
+        self._partner_raw_codes: tuple[int, ...] = ()
+        self._partner_hand_meta: dict[str, Any] = {
+            "visible": False,
+            "synced": False,
+            "count": 0,
+            "status": "idle",
+            "status_text": "",
+            "seat_label": "对家",
         }
         self._terminal_game_key: tuple[Any, Any, Any] | None = None
         self._floating_layout: dict[str, Any] = {
@@ -340,12 +417,18 @@ class GuanceViewModel(QObject):
     cardCounter = Property(list, lambda s: s._table_counter, notify=counterChanged)
     counterUnseenTotal = Property(int, lambda s: int(s._table_unseen_total), notify=counterChanged)
     counterPublicRemainingTotal = Property(int, lambda s: int(s._table_unseen_total), notify=counterChanged)
+    counterExcludePartner = Property(bool, lambda s: s._counter_exclude_partner, notify=counterExcludePartnerChanged)
+    counterExcludingPartnerActive = Property(bool, lambda s: s._table_counter_excluding_partner, notify=counterChanged)
     multiplierEvidence = Property(dict, lambda s: deepcopy(s._table_multiplier_evidence), notify=tableChanged)
     multiplierSummary = Property(str, lambda s: s._multiplier_summary(), notify=tableChanged)
     statusLabel = Property(str, lambda s: s._status_label(), notify=statusChanged)
     floatingLayout = Property(dict, lambda s: deepcopy(s._floating_layout), notify=floatingLayoutChanged)
     mainLayout = Property(dict, lambda s: deepcopy(s._main_layout), notify=mainLayoutChanged)
     splitLayout = Property(str, lambda s: s._split_layout, notify=splitLayoutChanged)
+    alwaysOnTop = Property(bool, lambda s: s._always_on_top, notify=alwaysOnTopChanged)
+    windowSnapFeedback = Property(str, lambda s: s._window_snap_feedback, notify=windowSnapFeedbackChanged)
+    partnerHandCards = Property(list, lambda s: list(s._partner_hand), notify=partnerHandChanged)
+    partnerHandMeta = Property("QVariantMap", lambda s: dict(s._partner_hand_meta), notify=partnerHandChanged)
     seatOrderLabel = Property(str, lambda s: s._seat_order_label(), notify=tableChanged)
     boardAvailable = Property(bool, lambda s: bool(s._table) or bool(s._observation), notify=tableChanged)
     displayLevel = Property(int, lambda s: int(s._table.get("level", s._observation.get("level", 0))), notify=tableChanged)
@@ -377,6 +460,8 @@ class GuanceViewModel(QObject):
     dataTransferBusy = Property(bool, lambda s: bool(s._data_transfer.get("busy", False)), notify=dataTransferChanged)
     dataTransferFeedback = Property(str, lambda s: str(s._data_transfer.get("feedback", "")), notify=dataTransferChanged)
     peerSync = Property("QVariantMap", lambda s: deepcopy(s._peer_sync), notify=peerSyncChanged)
+    modelHub = Property("QVariantMap", lambda s: deepcopy(s._model_hub), notify=modelHubChanged)
+    bladeHealth = Property("QVariantMap", lambda s: deepcopy(s._blade_health), notify=bladeHealthChanged)
     lastError = Property(str, lambda s: s._last_error, notify=diagnosticsChanged)
 
     def attach_live_hand(self, presenter: QObject | None) -> None:
@@ -390,6 +475,16 @@ class GuanceViewModel(QObject):
     def attach_autoplay(self, presenter: QObject | None) -> None:
         self._autoplay = presenter
         self.autoplayChanged.emit()
+
+    def attach_window_layering(
+        self,
+        *,
+        topmost_fn: Any | None = None,
+        game_window_info_fn: Any | None = None,
+    ) -> None:
+        """Inject platform-only window topmost & game-rect query callbacks."""
+        self._topmost_fn = topmost_fn
+        self._game_window_info_fn = game_window_info_fn
 
     def set_hand_cases(self, entries: list[dict], feedback: str | None = None,
                        preferred: str | None = None) -> None:
@@ -523,6 +618,96 @@ class GuanceViewModel(QObject):
         exchange_status = str(record.get("exchange_status", "none") or "none")
         return hand, level, exchange_status
 
+    def autoplay_dual_double_context(self) -> tuple[tuple[int, ...], bool, bool]:
+        """Return ephemeral (partner_hand_codes, opp_has_4x, both_opps_acted) for opening doubling.
+
+        Strictly in-memory: partner codes come only from an active synced E2EE peer
+        session and are never persisted or exported.
+        """
+        partner_hand: tuple[int, ...] = ()
+        if (
+            not self._demo
+            and bool(self._partner_hand_meta.get("synced", False))
+            and len(self._partner_raw_codes) == 27
+        ):
+            partner_hand = self._partner_raw_codes
+
+        opp_has_4x = False
+        both_opps_acted = False
+        record = self._table or self._observation
+        econ = record.get("table_economics") if isinstance(record, Mapping) else None
+        if isinstance(econ, Mapping):
+            raw_seat = record.get("my_seat", -1)
+            try:
+                my_seat = int(raw_seat)
+            except (TypeError, ValueError):
+                my_seat = -1
+
+            opp_4x_seats = econ.get("opp_4x_seats")
+            if isinstance(opp_4x_seats, (list, tuple)) and len(opp_4x_seats) > 0:
+                opp_has_4x = True
+
+            seat_mults = econ.get("seat_double_multipliers")
+            if not opp_has_4x and isinstance(seat_mults, (list, tuple)) and len(seat_mults) == 4:
+                if my_seat in range(4):
+                    opp_seats = ((my_seat + 1) % 4, (my_seat + 3) % 4)
+                    for s in opp_seats:
+                        try:
+                            if int(seat_mults[s]) >= 4:
+                                opp_has_4x = True
+                                break
+                        except (TypeError, ValueError):
+                            pass
+                else:
+                    # Before seat confirmation, our bots never click 4x, so any 4x on table is an opponent.
+                    for m in seat_mults:
+                        try:
+                            if int(m) >= 4:
+                                opp_has_4x = True
+                                break
+                        except (TypeError, ValueError):
+                            pass
+
+            timeline = econ.get("double_timeline")
+            if isinstance(timeline, (list, tuple)) and timeline:
+                acted_rel: set[str] = set()
+                acted_seats: set[int] = set()
+                for item in timeline:
+                    if not isinstance(item, Mapping):
+                        continue
+                    rel = str(item.get("rel_seat") or "").strip().lower()
+                    if rel:
+                        acted_rel.add(rel)
+                    raw_s = item.get("seat")
+                    if isinstance(raw_s, int) and not isinstance(raw_s, bool) and raw_s in range(4):
+                        acted_seats.add(raw_s)
+                    if not opp_has_4x:
+                        try:
+                            mv = int(item.get("mult", 0) or 0)
+                        except (TypeError, ValueError):
+                            mv = 0
+                        if mv >= 4:
+                            if my_seat in range(4):
+                                if rel in {"left", "right"} or (
+                                    isinstance(raw_s, int)
+                                    and raw_s in ((my_seat + 1) % 4, (my_seat + 3) % 4)
+                                ):
+                                    opp_has_4x = True
+                            else:
+                                opp_has_4x = True
+                if my_seat in range(4):
+                    opp_seat_set = {(my_seat + 1) % 4, (my_seat + 3) % 4}
+                    both_opps_acted = (
+                        {"left", "right"}.issubset(acted_rel)
+                        or opp_seat_set.issubset(acted_seats)
+                    )
+                else:
+                    # Fail-closed when my_seat is unconfirmed: we have not clicked yet, so >=3
+                    # distinct seats acting implies partner + both opponents have acted.
+                    both_opps_acted = len(acted_seats) >= 3
+
+        return partner_hand, opp_has_4x, both_opps_acted
+
     def trace_hand_event(self, event: dict) -> None:
         self._dispatch("hand_event", event)
 
@@ -533,6 +718,174 @@ class GuanceViewModel(QObject):
         self._split_layout = layout
         self.splitLayoutChanged.emit()
         self.splitLayoutSaveRequested.emit(layout)
+
+    @Slot(bool)
+    def restore_always_on_top(self, enabled: bool) -> None:
+        flag = bool(enabled)
+        if flag != self._always_on_top:
+            self._always_on_top = flag
+            self.alwaysOnTopChanged.emit()
+
+    @Slot(bool)
+    def set_always_on_top(self, enabled: bool) -> None:
+        flag = bool(enabled)
+        if flag == self._always_on_top:
+            return
+        self._always_on_top = flag
+        self.alwaysOnTopChanged.emit()
+        self.alwaysOnTopSaveRequested.emit(flag)
+
+    @Slot(bool)
+    def restore_counter_exclude_partner(self, enabled: bool) -> None:
+        """Restore persisted duo card-counter display preference without emitting save."""
+        flag = bool(enabled)
+        if flag != self._counter_exclude_partner:
+            self._counter_exclude_partner = flag
+            self.counterExcludePartnerChanged.emit()
+            self._recompute_card_counter()
+
+    @Slot(bool)
+    def set_counter_exclude_partner(self, enabled: bool) -> None:
+        """Toggle display-only duo card counter (excludes synced teammate unplayed cards)."""
+        flag = bool(enabled)
+        if flag == self._counter_exclude_partner:
+            return
+        self._counter_exclude_partner = flag
+        self.counterExcludePartnerChanged.emit()
+        self._recompute_card_counter()
+        self.counterExcludePartnerSaveRequested.emit(flag)
+
+    @Slot(QObject, bool, result=bool)
+    def apply_window_topmost(self, window: QObject | None, enabled: bool) -> bool:
+        """Apply native HWND_TOPMOST/NOTOPMOST without recreating the Qt window."""
+        if window is None or not hasattr(window, "winId"):
+            return False
+        try:
+            hwnd = int(window.winId())
+        except (TypeError, ValueError, RuntimeError):
+            return False
+        if hwnd <= 0:
+            return False
+        fn = self._topmost_fn
+        if not callable(fn):
+            return False
+        try:
+            return bool(fn(hwnd, bool(enabled)))
+        except Exception:
+            return False
+
+    @Slot(QObject, result=dict)
+    def compute_snap_beside_game(self, window: QObject | None = None) -> dict[str, Any]:
+        """Compute zero-overlap logical bounds to dock ``window`` right beside Daguandan."""
+        from guance.infrastructure.windows.window_layering import compute_non_overlapping_snap_rect
+
+        def _fail(reason: str, message: str) -> dict[str, Any]:
+            if message != self._window_snap_feedback:
+                self._window_snap_feedback = message
+                self.windowSnapFeedbackChanged.emit()
+            return {"ok": False, "reason": reason, "message": message}
+
+        query_fn = self._game_window_info_fn
+        if not callable(query_fn):
+            return _fail("unsupported", "当前平台不支持自动贴靠大掼蛋窗口")
+        try:
+            info = query_fn()
+        except Exception:
+            info = None
+        if not isinstance(info, Mapping) or not isinstance(info.get("rect"), (tuple, list)):
+            return _fail("game_window_not_found", "未检测到可见的大掼蛋窗口，请先打开大掼蛋（非最小化）")
+        raw_rect = info["rect"]
+        if len(raw_rect) != 4:
+            return _fail("game_window_not_found", "未检测到有效的大掼蛋窗口区域")
+
+        app = QGuiApplication.instance()
+        qwin = window if isinstance(window, QWindow) else None
+        gl_p, gt_p, gr_p, gb_p = (int(v) for v in raw_rect)
+        mon_rect = info.get("monitor_rect")
+
+        # Match the Qt screen hosting Daguandan so mixed-DPI multi-monitor mapping stays accurate.
+        target_screen = None
+        if app is not None and app.screens():
+            if isinstance(mon_rect, (tuple, list)) and len(mon_rect) == 4:
+                ml_p, mt_p, mr_p, mb_p = (int(v) for v in mon_rect)
+                mon_w = max(1, mr_p - ml_p)
+                mon_h = max(1, mb_p - mt_p)
+                for candidate in app.screens():
+                    dpr = max(0.5, float(candidate.devicePixelRatio() or 1.0))
+                    sg = candidate.geometry()
+                    if (
+                        abs(round(sg.width() * dpr) - mon_w) <= 8
+                        and abs(round(sg.height() * dpr) - mon_h) <= 8
+                    ):
+                        if len(app.screens()) == 1 or abs(sg.x() - ml_p) <= 8 or abs(round(sg.x() * dpr) - ml_p) <= 8:
+                            target_screen = candidate
+                            break
+            if target_screen is None:
+                target_screen = (qwin.screen() if qwin is not None else None) or app.primaryScreen()
+
+        dpr = max(0.5, float(target_screen.devicePixelRatio() or 1.0)) if target_screen is not None else 1.0
+        screen_geo = target_screen.geometry() if target_screen is not None else QRect(0, 0, 1920, 1080)
+        avail_geo = target_screen.availableGeometry() if target_screen is not None else screen_geo
+        if isinstance(mon_rect, (tuple, list)) and len(mon_rect) == 4:
+            phys_ox, phys_oy = int(mon_rect[0]), int(mon_rect[1])
+        else:
+            phys_ox, phys_oy = round(screen_geo.x() * dpr), round(screen_geo.y() * dpr)
+
+        game_logical = (
+            int(screen_geo.x() + round((gl_p - phys_ox) / dpr)),
+            int(screen_geo.y() + round((gt_p - phys_oy) / dpr)),
+            int(screen_geo.x() + round((gr_p - phys_ox) / dpr)),
+            int(screen_geo.y() + round((gb_p - phys_oy) / dpr)),
+        )
+
+        ml = mt = mr = mb = 0
+        if qwin is not None:
+            margins = qwin.frameMargins()
+            ml, mt, mr, mb = int(margins.left()), int(margins.top()), int(margins.right()), int(margins.bottom())
+        # Work in outer-frame coordinates so borders/titlebars also stay 100% non-overlapping.
+        work_area = (
+            int(avail_geo.x()),
+            int(avail_geo.y()),
+            max(1, int(avail_geo.width())),
+            max(1, int(avail_geo.height())),
+        )
+        cur_w = int(qwin.width()) if qwin is not None and int(qwin.width()) > 0 else 540
+        cur_h = int(qwin.height()) if qwin is not None and int(qwin.height()) > 0 else 720
+        min_w = int(qwin.minimumWidth()) if qwin is not None and int(qwin.minimumWidth()) > 0 else 340
+        min_h = int(qwin.minimumHeight()) if qwin is not None and int(qwin.minimumHeight()) > 0 else 220
+
+        snapped = compute_non_overlapping_snap_rect(
+            game_logical,
+            work_area,
+            desired_width=cur_w + ml + mr,
+            desired_height=cur_h + mt + mb,
+            min_width=min_w + ml + mr,
+            min_height=min_h + mt + mb,
+            gap=6,
+        )
+        if not snapped.get("ok"):
+            return _fail(
+                str(snapped.get("reason", "no_space")),
+                str(snapped.get("message", "无法无遮挡贴靠大掼蛋窗口")),
+            )
+
+        client_x = int(snapped["x"]) + ml
+        client_y = int(snapped["y"]) + mt
+        client_w = max(min_w, int(snapped["width"]) - ml - mr)
+        client_h = max(min_h, int(snapped["height"]) - mt - mb)
+        msg = str(snapped.get("message", "已贴靠至大掼蛋旁"))
+        if msg != self._window_snap_feedback:
+            self._window_snap_feedback = msg
+            self.windowSnapFeedbackChanged.emit()
+        return {
+            "ok": True,
+            "side": str(snapped.get("side", "right")),
+            "x": client_x,
+            "y": client_y,
+            "width": client_w,
+            "height": client_h,
+            "message": msg,
+        }
 
     @Slot(str)
     def navigate(self, page: str) -> None:
@@ -722,6 +1075,21 @@ class GuanceViewModel(QObject):
         if not self._demo and bool(self._peer_sync.get("configured", False)):
             self.peerSyncPingRequested.emit()
 
+    @Slot(str)
+    def request_peer_sync_room(self, room: str) -> None:
+        if self._demo or not bool(self._peer_sync.get("configured", False)):
+            return
+        self.peerSyncRoomRequested.emit(str(room or "").strip())
+
+    @Slot()
+    def request_model_hub_sync(self) -> None:
+        if (
+            not self._demo
+            and bool(self._model_hub.get("configured", False))
+            and bool(self._model_hub.get("enabled", False))
+        ):
+            self.modelHubSyncRequested.emit()
+
     def set_catalog(
         self,
         entries: Any,
@@ -906,9 +1274,9 @@ class GuanceViewModel(QObject):
     @staticmethod
     def _normalize_main_layout(value: Mapping[str, Any]) -> dict[str, Any]:
         saved = bool(value.get("saved", False))
-        size_mode = str(value.get("sizeMode", "manual" if saved else "fit"))
+        size_mode = str(value.get("sizeMode", "fit"))
         if size_mode not in {"fit", "manual"}:
-            size_mode = "manual" if saved else "fit"
+            size_mode = "fit"
 
         def number(key: str, default: int) -> int:
             try:
@@ -1005,6 +1373,28 @@ class GuanceViewModel(QObject):
     def apply_peer_sync(self, data: Mapping[str, Any]) -> None:
         self._dispatch("peer_sync", dict(data))
 
+    def apply_model_hub(self, data: Mapping[str, Any]) -> None:
+        self._dispatch("model_hub", dict(data))
+
+    def apply_blade_health(self, data: Mapping[str, Any]) -> None:
+        """Update live Blade & CPU health telemetry shown in the Assistant view."""
+        self._dispatch("blade_health", dict(data))
+
+    def mark_blade_auto_stop_applied(self, applied: bool = True) -> None:
+        updated = dict(self._blade_health)
+        updated["auto_stop_applied"] = bool(applied)
+        if applied and updated.get("severity") == "critical":
+            txt = str(updated.get("banner_text") or "")
+            old_hint = "电脑算力严重吃紧，建议打完本局暂停挂机并清理后台程序。"
+            new_hint = "已自动设定打完本局后暂停挂机，防止继续亏豆。"
+            if old_hint in txt:
+                updated["banner_text"] = txt.replace(old_hint, new_hint)
+        self._dispatch("blade_health", updated)
+
+    def apply_partner_hand(self, data: Mapping[str, Any]) -> None:
+        """Update ephemeral in-memory teammate hand display (never persisted/exported)."""
+        self._dispatch("partner_hand", dict(data))
+
     def clear_advice(self, reason: str = '', *, generation: int | None = None,
                      sequence: int | None = None) -> None:
         record = {'reason': reason}
@@ -1031,6 +1421,9 @@ class GuanceViewModel(QObject):
          "win_stats_feedback": self._apply_win_stats_feedback,
          "data_transfer": self._apply_data_transfer,
          "peer_sync": self._apply_peer_sync,
+         "model_hub": self._apply_model_hub,
+         "blade_health": self._apply_blade_health,
+         "partner_hand": self._apply_partner_hand,
          "hand_event": self.handReviewEvent.emit}[name](data)
 
     def _apply_win_stats(self, data: dict[str, Any]) -> None:
@@ -1065,13 +1458,111 @@ class GuanceViewModel(QObject):
             return
         merged = dict(self._peer_sync)
         for key, value in data.items():
-            if key in {"status_text", "last_error", "peer_device_name", "self_device_name"}:
+            if key in {
+                "status_text",
+                "last_error",
+                "peer_device_name",
+                "self_device_name",
+                "room_choice",
+                "room_label",
+                "room_error",
+            }:
                 merged[key] = safe_text(str(value or ""), 160)
             else:
                 merged[key] = deepcopy(value)
         if merged != self._peer_sync:
             self._peer_sync = merged
             self.peerSyncChanged.emit()
+
+    def _apply_model_hub(self, data: dict[str, Any]) -> None:
+        if not isinstance(data, Mapping):
+            return
+        merged = dict(self._model_hub)
+        for key, value in data.items():
+            if key in {
+                "status_text",
+                "last_error",
+                "endpoint_display",
+                "latest_model_id",
+                "pending_switch_model_id",
+                "provider",
+                "state",
+                "tone",
+                "last_checked_at",
+            }:
+                merged[key] = safe_text(str(value or ""), 200)
+            else:
+                merged[key] = deepcopy(value)
+        if merged != self._model_hub:
+            self._model_hub = merged
+            self.modelHubChanged.emit()
+
+    def _apply_blade_health(self, data: dict[str, Any]) -> None:
+        if not isinstance(data, Mapping):
+            return
+        updated = deepcopy(dict(data))
+        if updated != self._blade_health:
+            self._blade_health = updated
+            self.bladeHealthChanged.emit()
+
+    def _apply_partner_hand(self, data: dict[str, Any]) -> None:
+        if not isinstance(data, Mapping):
+            return
+        visible = bool(data.get("visible", False))
+        synced = bool(data.get("synced", False))
+        raw_cards = data.get("cards", ())
+        level = int(data.get("level", self.displayLevel) or 0)
+        cards: list[dict[str, Any]] = []
+        raw_codes: list[int] = []
+        if visible and synced and isinstance(raw_cards, (list, tuple)) and raw_cards:
+            if isinstance(raw_cards[0], Mapping):
+                cards = [display_card(dict(item), level) for item in raw_cards]
+                for item in raw_cards:
+                    c = item.get("code")
+                    if type(c) is int and c >= 0:
+                        raw_codes.append(c)
+            else:
+                cards = [
+                    display_card(code, level)
+                    for code in hand_display_order(list(raw_cards), level)
+                ]
+                for code in raw_cards:
+                    if type(code) is int and code >= 0:
+                        raw_codes.append(code)
+        raw_codes_tuple = tuple(sorted(set(raw_codes)))
+        count = int(data.get("count", len(cards)) or 0)
+        if synced and cards:
+            count = len(cards)
+        meta = {
+            "visible": visible,
+            "synced": synced,
+            "count": max(0, count),
+            "status": safe_text(str(data.get("status", "idle") or "idle"), 32),
+            "status_text": safe_text(str(data.get("status_text", "") or ""), 64),
+            "seat_label": safe_text(str(data.get("seat_label", "对家") or "对家"), 24),
+        }
+        changed_partner = (
+            cards != self._partner_hand
+            or meta != self._partner_hand_meta
+            or raw_codes_tuple != self._partner_raw_codes
+        )
+        if changed_partner:
+            self._partner_hand = cards
+            self._partner_raw_codes = raw_codes_tuple
+            self._partner_hand_meta = meta
+            self.partnerHandChanged.emit()
+            self._recompute_card_counter()
+
+    def _clear_partner_hand(self) -> None:
+        self._apply_partner_hand({
+            "visible": False,
+            "synced": False,
+            "cards": [],
+            "count": 0,
+            "status": "idle",
+            "status_text": "",
+            "seat_label": "对家",
+        })
 
     @staticmethod
     def _key(data: dict[str, Any]) -> tuple[Any, Any, Any]:
@@ -1090,7 +1581,11 @@ class GuanceViewModel(QObject):
         incoming_key = self._key(table)
         previous_key = self._key(self._table)
         previous_hand = list(self._current_display_hand())
-        previous_counter = (self._table_counter, self._table_unseen_total)
+        previous_counter = (
+            self._table_counter,
+            self._table_unseen_total,
+            self._table_counter_excluding_partner,
+        )
         previous_status_label = self._status_label()
         if self._table and incoming_key[:2] != previous_key[:2]:
             self._table = {}
@@ -1098,6 +1593,7 @@ class GuanceViewModel(QObject):
             self._table_rows = []
             self._table_counter = []
             self._table_unseen_total = 0
+            self._table_counter_excluding_partner = False
             self._table_seat_confirmed = False
             self._table_multiplier_evidence = {}
             self._clear({"reason": "已切换到新一局，等待新的推荐。"})
@@ -1117,12 +1613,14 @@ class GuanceViewModel(QObject):
         self._table_rows = self._build_table_rows(table, level, my_seat)
         self._hand_history_items = build_hand_history(table, level=level, my_seat=my_seat)
         self._lead_action_summary = build_lead_action_summary(table, level=level, my_seat=my_seat)
-        new_counter, new_total = self._build_counter(table)
-        self._table_counter, self._table_unseen_total = new_counter, new_total
+        new_counter, new_total, new_excluding = self._build_display_counter(table)
+        self._table_counter = new_counter
+        self._table_unseen_total = new_total
+        self._table_counter_excluding_partner = new_excluding
         self.tableChanged.emit()
         if self._current_display_hand() != previous_hand:
             self.handChanged.emit()
-        if (new_counter, new_total) != previous_counter:
+        if (new_counter, new_total, new_excluding) != previous_counter:
             self.counterChanged.emit()
         if self._status_label() != previous_status_label:
             self.statusChanged.emit()
@@ -1134,6 +1632,40 @@ class GuanceViewModel(QObject):
 
     def _build_counter(self, data: Mapping[str, Any]) -> tuple[list[dict[str, Any]], int]:
         return build_card_counter(data)
+
+    def _build_display_counter(
+        self, data: Mapping[str, Any]
+    ) -> tuple[list[dict[str, Any]], int, bool]:
+        if (
+            self._counter_exclude_partner
+            and not self._demo
+            and bool(self._partner_hand_meta.get("visible", False))
+            and bool(self._partner_hand_meta.get("synced", False))
+        ):
+            rows, total = project_card_counter_excluding_partner(
+                data, partner_cards=self._partner_raw_codes
+            )
+            return rows, total, True
+        rows, total = self._build_counter(data)
+        return rows, total, False
+
+    def _recompute_card_counter(self) -> None:
+        if not self._table:
+            if self._table_counter_excluding_partner:
+                self._table_counter_excluding_partner = False
+                self.counterChanged.emit()
+            return
+        prev = (
+            self._table_counter,
+            self._table_unseen_total,
+            self._table_counter_excluding_partner,
+        )
+        new_counter, new_total, new_excluding = self._build_display_counter(self._table)
+        if (new_counter, new_total, new_excluding) != prev:
+            self._table_counter = new_counter
+            self._table_unseen_total = new_total
+            self._table_counter_excluding_partner = new_excluding
+            self.counterChanged.emit()
 
     def _seat_confirmed(self) -> bool:
         if self._table:
@@ -1434,17 +1966,23 @@ class GuanceViewModel(QObject):
 
     def _clear_table(self) -> None:
         had_table = bool(self._table or self._table_hand or self._table_rows or self._table_counter)
-        had_counter = bool(self._table_counter or self._table_unseen_total)
+        had_counter = bool(
+            self._table_counter
+            or self._table_unseen_total
+            or self._table_counter_excluding_partner
+        )
         previous_hand = list(self._current_display_hand())
         self._table = {}
         self._table_hand = []
         self._table_rows = []
         self._table_counter = []
         self._table_unseen_total = 0
+        self._table_counter_excluding_partner = False
         self._table_seat_confirmed = False
         self._table_multiplier_evidence = {}
         self._hand_history_items = []
         self._lead_action_summary = ""
+        self._clear_partner_hand()
         if had_table:
             self.tableChanged.emit()
         if self._current_display_hand() != previous_hand:
@@ -1585,6 +2123,7 @@ class GuanceViewModel(QObject):
         if self._running and not self._demo:
             return
         self._demo = True
+        self._clear_partner_hand()
         self._status({"demo": True, "phase": "ready", "running": False, "connected": False,
                       "title": "离线界面演示", "detail": "示例数据，不连接微信、不加载模型、不修改网络。",
                       "tone": "info"})
@@ -1608,5 +2147,6 @@ class GuanceViewModel(QObject):
     @Slot()
     def exit_demo(self) -> None:
         if self._demo:
+            self._clear_partner_hand()
             self._observe({})
             self._status({"demo": False, "phase": "idle", "running": False, "connected": False})

@@ -258,3 +258,48 @@ def test_canonical_advice_uses_its_own_schema_version(view):
         score_kind="test_score", candidates=(AdviceCandidate((0x11,), "play", "single",
                                                                0.1, score_kind="test_score"),))
     assert result.to_dict()["schema_version"] == CANONICAL_ADVICE_RESULT_SCHEMA_VERSION
+
+
+def test_canonical_advice_whitelists_non_sensitive_blade_decision_metadata(view):
+    result = CanonicalAdviceResult(
+        *view.key,
+        "request",
+        provider="danks_v5",
+        model_version="v50",
+        score_kind="danks_v5_policy_logit",
+        candidates=(AdviceCandidate((0x11,), "single", "单张", 0.5, score_kind="danks_v5_policy_logit"),),
+        metadata={
+            "route": "shared_v1_blade",
+            "use_shared_model": True,
+            "partner_reason": "reconciled_ok",
+            "partner_reconciled": True,
+            "blade_triggered": True,
+            "blade_name": "opp_urgent_le5",
+            "blade_overridden": True,
+            "fuse_tripped": False,
+            "rollouts": 24,
+            "ort_calls": 13,
+            "m_worlds_4p": 4,
+            "decision_backend": "cpu",
+            "partner_hand": [0x11, 0x12],
+            "cookies": "SECRET_SENTINEL",
+            "bad_negative": -5,
+        },
+    )
+    wire = result.to_dict()
+    assert wire["metadata"] == {
+        "route": "shared_v1_blade",
+        "use_shared_model": True,
+        "partner_reason": "reconciled_ok",
+        "partner_reconciled": True,
+        "blade_triggered": True,
+        "blade_name": "opp_urgent_le5",
+        "blade_overridden": True,
+        "fuse_tripped": False,
+        "rollouts": 24,
+        "ort_calls": 13,
+        "m_worlds_4p": 4,
+        "decision_backend": "cpu",
+    }
+    assert "SECRET_SENTINEL" not in json.dumps(wire)
+    assert CanonicalAdviceResult.from_dict(wire) == CanonicalAdviceResult.from_dict(wire)

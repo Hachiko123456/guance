@@ -343,6 +343,6 @@ class HandSession(QObject):
             self.presenter.close()
         finally:
             if self._batch_thread is not None:
-                self._batch_thread.join()
+                self._batch_thread.join(timeout=1.5)
             if self._store is not None:
                 self._store.close()

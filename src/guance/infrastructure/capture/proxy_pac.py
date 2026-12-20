@@ -177,5 +177,5 @@ class LoopbackPacServer:
     def close(self) -> None:
         if self._thread.is_alive():
             self._server.shutdown()
-            self._thread.join()
+            self._thread.join(timeout=2.0)
         self._server.server_close()

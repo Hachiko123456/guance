@@ -110,6 +110,12 @@ def _validated_packaged_catalog_bundle(bundle: Path) -> list[Path]:
     except (OSError, UnicodeError, ValueError, TypeError, _json.JSONDecodeError):
         return []
     allowed = {manifest_path.resolve(), artifact_path}
+    is_dual_shared_blade = (
+        provider == "danks_v5"
+        and manifest.get("runtime_contract") == "danks.v5.dual_shared_blade.v1"
+    )
+    companion_rel = (relative.parent / "u0080_batched.onnx").as_posix() if is_dual_shared_blade else None
+    belief_rel = (relative.parent / "dual_belief_v2.onnx").as_posix() if is_dual_shared_blade else None
     sums = bundle / "SHA256SUMS"
     if sums.is_file():
         seen: set[str] = set()
@@ -133,11 +139,19 @@ def _validated_packaged_catalog_bundle(bundle: Path) -> list[Path]:
                 if (not target.is_relative_to(bundle.resolve()) or not target.is_file()
                         or _sha256(target.read_bytes()).hexdigest() != parts[0]):
                     return []
+                if companion_rel is not None and key == companion_rel:
+                    allowed.add(target)
+                if belief_rel is not None and key == belief_rel:
+                    allowed.add(target)
             if str(relative) not in seen:
+                return []
+            if companion_rel is not None and companion_rel not in seen:
                 return []
         except (OSError, UnicodeError):
             return []
         allowed.add(sums.resolve())
+    elif is_dual_shared_blade:
+        return []
     extras = [path for path in bundle.rglob("*")
               if path.is_file() and path.resolve() not in allowed]
     if extras:

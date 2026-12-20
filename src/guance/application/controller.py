@@ -23,7 +23,7 @@ from guance.config import (
 )
 from guance.contracts import (
     CanonicalAdviceResult, EngineUpdate, ModelLifecycleState, ModelStatusSnapshot,
-    PublicRecommendationRequestV2, SourceFrame,
+    PartnerEvalObservationWire, PublicRecommendationRequestV2, SourceFrame,
 )
 from guance.domain.cards import CardCodecError, card_label
 from guance.domain.session import AggregateParser, SessionEngine
@@ -230,7 +230,13 @@ class GuanceController:
         self._ready_generation = -1
         self._controller_closed = False
         self._stop_after_game = False
+        self._model_hub: Any | None = None
+        self._pending_hot_switch_model_id: str = ""
+        from .blade_health import BladeHealthMonitor
+
+        self._blade_health = BladeHealthMonitor()
         # Offline evaluation ONLY: opt-in peer observation sync coordinator & pre-deal buffer.
+        self._peer_sync: Any | None = None
         self._offline_eval_sync: Any | None = None
         self._offline_eval_peer_cache: dict[str, dict[str, OfflineEvalPeerObservation]] = {}
         self._offline_eval_peer_meta: dict[tuple[str, str], tuple[int, int | None, float]] = {}
@@ -257,6 +263,12 @@ class GuanceController:
             self.viewmodel.set_theme(str(self.preferences.get("theme", "dark") or "dark"))
         if hasattr(self.viewmodel, "set_split_layout"):
             self.viewmodel.set_split_layout(self.preferences.get("split_layout", "side"))
+        if hasattr(self.viewmodel, "restore_always_on_top"):
+            self.viewmodel.restore_always_on_top(bool(self.preferences.get("always_on_top", False)))
+        if hasattr(self.viewmodel, "restore_counter_exclude_partner"):
+            self.viewmodel.restore_counter_exclude_partner(
+                bool(self.preferences.get("card_counter_exclude_partner", False))
+            )
         if hasattr(self.viewmodel, "set_autoplay_incident_directory"):
             self.viewmodel.set_autoplay_incident_directory(
                 str(self.paths["data_dir"] / "diagnostics" / "autoplay_incidents")
@@ -814,6 +826,12 @@ class GuanceController:
             self.viewmodel.mainLayoutSaveRequested.connect(self.save_main_layout)
         if hasattr(self.viewmodel, "splitLayoutSaveRequested"):
             self.viewmodel.splitLayoutSaveRequested.connect(self.save_split_layout)
+        if hasattr(self.viewmodel, "alwaysOnTopSaveRequested"):
+            self.viewmodel.alwaysOnTopSaveRequested.connect(self.save_always_on_top)
+        if hasattr(self.viewmodel, "counterExcludePartnerSaveRequested"):
+            self.viewmodel.counterExcludePartnerSaveRequested.connect(
+                self.save_counter_exclude_partner
+            )
         self.viewmodel.confirmSeatRequested.connect(self.confirm_seat)
         if hasattr(self.viewmodel, "visualTurnSeatConfirmRequested"):
             self.viewmodel.visualTurnSeatConfirmRequested.connect(
@@ -927,6 +945,41 @@ class GuanceController:
             except OSError:
                 self.viewmodel.append_log({"level": "ERROR", "code": "SPLIT_LAYOUT_SAVE_FAILED",
                                            "message": "分屏布局保存失败。"})
+
+    def save_always_on_top(self, enabled: bool) -> None:
+        flag = bool(enabled)
+        with self._lock:
+            self.preferences["always_on_top"] = flag
+            try:
+                save_preferences(self.paths, self.preferences)
+            except OSError:
+                self.viewmodel.append_log({"level": "ERROR", "code": "ALWAYS_ON_TOP_SAVE_FAILED",
+                                           "message": "窗口置顶偏好保存失败。"})
+
+    def save_counter_exclude_partner(self, enabled: bool) -> None:
+        flag = bool(enabled)
+        with self._lock:
+            self.preferences["card_counter_exclude_partner"] = flag
+            try:
+                save_preferences(self.paths, self.preferences)
+            except OSError:
+                self.viewmodel.append_log({"level": "ERROR", "code": "CARD_COUNTER_PREF_SAVE_FAILED",
+                                           "message": "记牌器双排展示偏好保存失败。"})
+
+    def save_peer_sync_room(self, room_choice: str) -> None:
+        """Persist the selected peer-sync room choice ('1'..'4', custom tag, or 'off')."""
+        from guance.ports.peer_sync import normalize_peer_sync_room
+        clean = normalize_peer_sync_room(room_choice)
+        with self._lock:
+            self.preferences["peer_sync_room"] = clean
+            try:
+                save_preferences(self.paths, self.preferences)
+            except OSError:
+                self.viewmodel.append_log({
+                    "level": "ERROR",
+                    "code": "PEER_SYNC_ROOM_SAVE_FAILED",
+                    "message": "双机房间号偏好保存失败。",
+                })
 
     def save_floating_layout(self, layout: dict[str, Any]) -> None:
         """Persist a bounded sidecar layout without affecting runtime state."""
@@ -1427,12 +1480,32 @@ class GuanceController:
         self._offline_eval_closed_remotes.clear()
         self._current_game_deal_wall_ts = 0.0
 
+    def attach_peer_sync(self, service: Any | None) -> None:
+        """Attach the transport peer-sync service for redacted diagnostics visibility."""
+        with self._lock:
+            self._peer_sync = service
+
+    def clear_offline_eval_partner_cache(self) -> None:
+        """Clear stale peer observations on room switch without disrupting the local match."""
+        with self._lock:
+            self._offline_eval_peer_cache.clear()
+            self._offline_eval_peer_meta.clear()
+            self._offline_eval_remote_to_local.clear()
+            self._offline_eval_local_to_remotes.clear()
+            self._offline_eval_closed_remotes.clear()
+            state = self.session.state
+            if state is not None:
+                state.clear_offline_eval_peer_observations()
+            partner_payload = self._build_partner_hand_payload_locked()
+        self._emit_partner_hand(partner_payload)
+
     def attach_offline_eval_sync(self, coordinator: Any | None) -> None:
         """Attach or detach the explicit offline-evaluation peer observation coordinator."""
         with self._lock:
             prev = self._offline_eval_sync
             self._offline_eval_sync = coordinator
             self._clear_offline_eval_tracking_locked()
+            partner_payload = self._build_partner_hand_payload_locked()
         if prev is not None and prev is not coordinator:
             set_obs = getattr(prev, "set_observation_callback", None)
             if callable(set_obs):
@@ -1447,6 +1520,107 @@ class GuanceController:
             set_del = getattr(coordinator, "set_delivery_callback", None)
             if callable(set_del):
                 set_del(self._on_offline_eval_delivery)
+        self._emit_partner_hand(partner_payload)
+
+    def _emit_partner_hand(self, payload: dict[str, Any] | None) -> None:
+        if payload is None:
+            return
+        apply_fn = getattr(self.viewmodel, "apply_partner_hand", None)
+        if callable(apply_fn):
+            try:
+                apply_fn(payload)
+            except Exception:
+                pass
+
+    def _build_partner_hand_payload_locked(self) -> dict[str, Any]:
+        """Project ephemeral teammate hand for UI display ONLY (never persisted/exported)."""
+        empty = {
+            "visible": False,
+            "synced": False,
+            "cards": [],
+            "level": 0,
+            "count": 0,
+            "status": "idle",
+            "status_text": "",
+            "seat_label": "对家",
+        }
+        if self._offline_eval_sync is None or getattr(self.viewmodel, "demoMode", False):
+            return empty
+        if self._peer_sync is not None and not getattr(self._peer_sync, "configured", True):
+            return empty
+        state = self.session.state
+        if state is None or state.phase not in {"waiting_start", "active"}:
+            return empty
+
+        my_seat = int(state.my_seat) if isinstance(state.my_seat, int) else -1
+        partner_seat = (my_seat + 2) % 4 if my_seat in range(4) else -1
+        level = int(state.level or 0)
+        peer_map = state.offline_eval_peer_observations
+        chosen: OfflineEvalPeerObservation | None = None
+        if peer_map:
+            if partner_seat in range(4):
+                for candidate in peer_map.values():
+                    if candidate.seat == partner_seat:
+                        chosen = candidate
+                        break
+                if chosen is None and len(peer_map) == 1:
+                    sole = next(iter(peer_map.values()))
+                    if sole.seat == -1 and sole.seat != my_seat:
+                        chosen = sole
+            elif len(peer_map) == 1:
+                sole = next(iter(peer_map.values()))
+                if sole.seat == -1 or my_seat == -1 or sole.seat != my_seat:
+                    chosen = sole
+
+        if chosen is not None and str(chosen.phase).strip().lower() != "ended":
+            cards = list(chosen.cards)
+            finished = len(cards) == 0 and str(chosen.phase).strip().lower() == "playing"
+            return {
+                "visible": True,
+                "synced": True,
+                "cards": cards,
+                "level": level,
+                "count": len(cards),
+                "status": "finished" if finished else "synced",
+                "status_text": "已出完" if finished else "实时同步",
+                "seat_label": "对家",
+            }
+
+        if partner_seat in range(4):
+            rem = state.remaining
+            if isinstance(rem, (list, tuple)) and len(rem) == 4 and int(rem[partner_seat]) == 0:
+                return {
+                    "visible": True,
+                    "synced": True,
+                    "cards": [],
+                    "level": level,
+                    "count": 0,
+                    "status": "finished",
+                    "status_text": "已出完",
+                    "seat_label": "对家",
+                }
+            known_rem = int(rem[partner_seat]) if isinstance(rem, (list, tuple)) and len(rem) == 4 else 0
+            return {
+                "visible": True,
+                "synced": False,
+                "cards": [],
+                "level": level,
+                "count": max(0, known_rem),
+                "status": "waiting",
+                "status_text": "等待队友同步",
+                "seat_label": "对家",
+            }
+
+        return {
+            "visible": True,
+            "synced": False,
+            "cards": [],
+            "level": level,
+            "count": 0,
+            "status": "waiting",
+            "status_text": "等待队友同步",
+            "seat_label": "对家",
+        }
 
     def offline_eval_peer_observations(self) -> dict[str, OfflineEvalPeerObservation]:
         """Return current game's isolated offline-eval peer observations (empty in live mode)."""
@@ -1597,6 +1771,7 @@ class GuanceController:
             reset_fn = getattr(coord, "reset", None)
             if callable(reset_fn):
                 reset_fn()
+        self._emit_partner_hand(self._build_partner_hand_payload_locked())
 
     def _invalidate_offline_eval_current_game_locked(self) -> None:
         """Invalidate and notify peer when the current local game pauses on an engine error."""
@@ -1619,12 +1794,15 @@ class GuanceController:
             level=level_end,
             state_version=sv_end,
         )
+        self._emit_partner_hand(self._build_partner_hand_payload_locked())
 
     def _close_offline_eval_sync(self) -> None:
         with self._lock:
             coord = self._offline_eval_sync
             self._offline_eval_sync = None
             self._clear_offline_eval_tracking_locked()
+            partner_payload = self._build_partner_hand_payload_locked()
+        self._emit_partner_hand(partner_payload)
         if coord is not None:
             close_fn = getattr(coord, "close", None)
             if callable(close_fn):
@@ -1868,6 +2046,9 @@ class GuanceController:
                             applied_to_state = False
                     elif not alias_conflict_revoked:
                         buffered = True
+            partner_payload = self._build_partner_hand_payload_locked()
+
+        self._emit_partner_hand(partner_payload)
 
         # Card-free structured metadata in DiagnosticLog; detailed cards stay in
         # the isolated guance.offline_eval_sync Python debug logger.
@@ -1951,9 +2132,13 @@ class GuanceController:
                     level=level_end,
                     state_version=sv_end,
                 )
+                partner_payload = self._build_partner_hand_payload_locked()
+                self._emit_partner_hand(partner_payload)
                 return
 
             if state_phase not in {"waiting_start", "active"}:
+                partner_payload = self._build_partner_hand_payload_locked()
+                self._emit_partner_hand(partner_payload)
                 return
 
             if prev_game_id != game_id or self._current_game_deal_wall_ts <= 0.0:
@@ -2012,6 +2197,9 @@ class GuanceController:
                 first_seat=first_seat,
                 deal_ts=self._current_game_deal_wall_ts,
             )
+            partner_payload = self._build_partner_hand_payload_locked()
+
+        self._emit_partner_hand(partner_payload)
 
         for short_sender, remote_mid, local_gid, lvl in aligned_events:
             self.log.write(
@@ -2032,6 +2220,39 @@ class GuanceController:
                 self._rematch_generation += 1
                 self._rematch_interrupted = False
                 self._rematch.set_running(True)
+
+    def preload_model(self) -> bool:
+        """Warm up the currently selected model worker in the background without starting capture.
+
+        Intentionally NOT invoked inside ``__init__`` so headless/construction callers
+        preserve the lazy ``uninitialized`` contract until explicitly started or preloaded
+        by the desktop GUI after window presentation.
+        """
+        with self._lock:
+            if (
+                self._controller_closed
+                or self._selection_failed
+                or self._selection_in_progress
+                or getattr(self, "_no_selection", False)
+                or getattr(self.viewmodel, "demoMode", False)
+            ):
+                return False
+            model = self._model
+        if isinstance(model, ModelService):
+            state = model.status.get("model_status")
+            if state == "closed":
+                model = self._create_model_service()
+                state = model.status.get("model_status")
+            if state in {"ready", "loading"}:
+                return True
+            if state != "uninitialized":
+                return False
+        try:
+            model.start()
+        except Exception:
+            return False
+        self.log.write("model_preload_started")
+        return True
 
     def start(self) -> None:
         self._run_async("start", self._start_impl)
@@ -2080,6 +2301,7 @@ class GuanceController:
                         and not getattr(self, '_no_selection', False):
                     self._model.start()
                 self._status({"phase":"waiting","running":True,"connected":True,"busy":False,"stop_after_game":False,"network_mode":result.get("mode","direct"),"detail":"采集已启动。请关闭当前大掼蛋小程序，重新打开大掼蛋并进入“经典玩法”实际对局；只停留在首页或大厅不会产生局面。"})
+                self._publish_blade_health(self._blade_health.reset_session())
             else:
                 self._close_debug_recorder()
                 self._close_training_recorder()
@@ -2171,6 +2393,8 @@ class GuanceController:
             status.update(phase="error", error_code=result.get("error_code", "CAPTURE_STOP_FAILED"),
                           error_message=result.get("message", "停止采集或恢复网络失败"))
         self._status(status)
+        if not self._controller_closed and self._pending_hot_switch_model_id:
+            self._apply_pending_hot_switch(async_run=True)
 
     def _run_async(self, operation: str, callback, *args) -> None:
         if not self._operation_lock.acquire(blocking=False):
@@ -2408,6 +2632,80 @@ class GuanceController:
             return
         self._begin_selection("", catalog_model_id=model_id.strip())
 
+    def attach_model_hub(self, hub: Any | None) -> None:
+        """Attach the optional remote model hub sync service for post-game hot-switch notifications."""
+        with self._lock:
+            self._model_hub = hub
+
+    def active_catalog_model_id(self) -> str:
+        with self._lock:
+            return str(self._active_catalog_id or "")
+
+    def handle_remote_model_ready(self, model_id: str, *, auto_apply: bool = True) -> str:
+        """Refresh catalog after a verified remote sync and safely apply or defer hot-switch."""
+        clean_id = str(model_id or "").strip()
+        if not clean_id or self._catalog is None:
+            return "ignored"
+        self.refresh_catalog()
+        with self._lock:
+            if self._controller_closed:
+                return "closed"
+            if (
+                self._active_catalog_id == clean_id
+                and not self._selection_failed
+                and not self._no_selection
+            ):
+                self._pending_hot_switch_model_id = ""
+                return "already_active"
+            if not auto_apply:
+                return "ready"
+            runtime_running = bool(self._runtime is not None and getattr(self._runtime, "running", False))
+            vm_running = bool(getattr(self.viewmodel, "running", False))
+            if runtime_running or vm_running or self._selection_in_progress:
+                self._pending_hot_switch_model_id = clean_id
+                self.log.write(
+                    "model_hub_hot_switch_deferred",
+                    model_id=clean_id,
+                    reason="capture_running",
+                )
+                return "deferred_after_game"
+            self._pending_hot_switch_model_id = ""
+        self.select_catalog_model(clean_id)
+        self.log.write("model_hub_hot_switch_applied", model_id=clean_id, trigger="idle")
+        return "switched"
+
+    def _apply_pending_hot_switch(self, *, async_run: bool = True) -> bool:
+        with self._lock:
+            if self._controller_closed or not self._pending_hot_switch_model_id:
+                return False
+            target_id = self._pending_hot_switch_model_id
+            self._pending_hot_switch_model_id = ""
+            hub = self._model_hub
+
+        def _do_switch() -> None:
+            with self._lock:
+                if self._controller_closed:
+                    return
+            self.refresh_catalog()
+            self.select_catalog_model(target_id)
+            self.log.write("model_hub_hot_switch_applied", model_id=target_id, trigger="post_game")
+            notify_fn = getattr(hub, "notify_pending_switch_applied", None)
+            if callable(notify_fn):
+                try:
+                    notify_fn(target_id)
+                except Exception:
+                    pass
+
+        if async_run:
+            threading.Thread(
+                target=_do_switch,
+                name="guance-model-hub-hotswitch",
+                daemon=True,
+            ).start()
+        else:
+            _do_switch()
+        return True
+
     def _resolve_catalog_selection(self, model_id: str) -> tuple[Path, ActiveSelectionDTO] | None:
         if self._catalog is None:
             return None
@@ -2592,6 +2890,43 @@ class GuanceController:
             if self._debug_recorder is not None
             else dict(self._last_debug_capture_stats)
         )
+        peer_sync_snap: dict[str, Any] | None = None
+        if self._peer_sync is not None:
+            snap_fn = getattr(self._peer_sync, "snapshot", None)
+            if callable(snap_fn):
+                try:
+                    raw_snap = snap_fn()
+                    peer_sync_snap = (
+                        raw_snap.to_dict()
+                        if hasattr(raw_snap, "to_dict")
+                        else (dict(raw_snap) if isinstance(raw_snap, Mapping) else None)
+                    )
+                except Exception:
+                    peer_sync_snap = None
+        if isinstance(peer_sync_snap, dict):
+            from guance.ports.peer_sync import (
+                format_peer_sync_room_label,
+                normalize_peer_sync_room,
+                PeerSyncError,
+            )
+            try:
+                room_choice = normalize_peer_sync_room(
+                    peer_sync_snap.get("room_choice") or self.preferences.get("peer_sync_room", "1")
+                )
+            except PeerSyncError:
+                room_choice = "1"
+            peer_sync_snap.setdefault("room_choice", room_choice)
+            peer_sync_snap.setdefault("room_label", format_peer_sync_room_label(room_choice))
+        offline_stats: dict[str, Any] | None = None
+        if self._offline_eval_sync is not None:
+            stats_fn = getattr(self._offline_eval_sync, "stats", None)
+            if callable(stats_fn):
+                try:
+                    raw_stats = stats_fn()
+                    if isinstance(raw_stats, Mapping):
+                        offline_stats = {"enabled": True, **dict(raw_stats)}
+                except Exception:
+                    offline_stats = {"enabled": True}
         return build_diagnostic_snapshot(
             runtime=self._runtime,
             viewmodel=self.viewmodel,
@@ -2601,6 +2936,8 @@ class GuanceController:
             rematch=self._rematch,
             debug_capture_stats=capture_stats,
             training_stats=self._training_stats(),
+            peer_sync_snapshot=peer_sync_snap,
+            offline_eval_stats=offline_stats,
         )
 
     def export_diagnostics(self) -> None:
@@ -2922,12 +3259,17 @@ class GuanceController:
             self._status(status_data)
             if state_phase == "settled":
                 should_stop = False
+                has_pending_switch = False
                 with self._lock:
                     if self._stop_after_game:
                         self._stop_after_game = False
                         should_stop = True
+                    elif self._pending_hot_switch_model_id:
+                        has_pending_switch = True
                 if should_stop:
                     self.stop()
+                elif has_pending_switch:
+                    self._apply_pending_hot_switch(async_run=True)
         if update.kind == "observation" and update.observation:
             observation = update.observation
             self._latest_model_observation = observation
@@ -2967,6 +3309,109 @@ class GuanceController:
         metadata = dict(model.status.metadata)
         return metadata.get("provider") in DANKS_PROVIDERS
 
+    def _advice_budget_seconds(self, observation) -> float:
+        """Per-turn model timeout budget; extends follow/lead budget for Blade models."""
+        is_free_lead = bool(getattr(observation, "free_lead", False))
+        model = self._model
+        if isinstance(model, ModelService) and model.status.get("model_status") == "ready":
+            meta = model.status.metadata
+            caps = meta.capabilities if isinstance(meta.capabilities, Mapping) else {}
+            is_blade = meta.runtime_contract == "danks.v5.dual_shared_blade.v1"
+            if is_blade and caps.get("slow_cpu_adapted") is True:
+                return 7.3 if is_free_lead else 6.8
+            if is_free_lead:
+                return 6.0
+            if caps.get("search") is True or is_blade:
+                return 4.5
+            return 2.0
+        return 6.0 if is_free_lead else 2.0
+
+    def _extract_partner_eval_obs_wire(self, view) -> PartnerEvalObservationWire | None:
+        """Extract ephemeral teammate hand snapshot under ``self._lock`` (offline eval ONLY).
+
+        Never writes to ``DeclaredFacts``, ``DiagnosticLog``, SQLite, ``hand_cases``,
+        ``training_data``, or diagnostic exports.
+        """
+        if self._offline_eval_sync is None or getattr(self.viewmodel, "demoMode", False):
+            return None
+        with self._lock:
+            state = self.session.state
+            if state is None or state.game_id != view.game_id:
+                return None
+            peer_map = state.offline_eval_peer_observations
+            if not peer_map:
+                return None
+            partner_seat = int(view.partner_seat)
+            my_seat = int(view.my_seat)
+            chosen: OfflineEvalPeerObservation | None = None
+            for candidate in peer_map.values():
+                if candidate.seat == partner_seat:
+                    chosen = candidate
+                    break
+            if chosen is None and len(peer_map) == 1:
+                sole = next(iter(peer_map.values()))
+                if sole.seat == -1 and sole.seat != my_seat:
+                    chosen = sole
+            if chosen is None:
+                return None
+            if chosen.seat in range(4) and chosen.seat != partner_seat:
+                return None
+            if chosen.seat == my_seat:
+                return None
+
+            phase = str(chosen.phase).strip().lower()
+            if phase == "ended":
+                return None
+            if phase == "deal":
+                if int(view.remaining[partner_seat]) == 27 and len(chosen.cards) == 27:
+                    phase = "playing"
+            elif phase != "playing":
+                return None
+
+            meta = self._offline_eval_peer_meta.get((view.game_id, chosen.sender_id))
+            if meta is None:
+                for s_id, b_id, r_match in self._offline_eval_local_to_remotes.get(view.game_id, ()):
+                    if s_id != chosen.sender_id:
+                        continue
+                    if b_id and chosen.sender_boot_id and b_id != chosen.sender_boot_id:
+                        continue
+                    meta = self._offline_eval_peer_meta.get((r_match, chosen.sender_id))
+                    if meta is not None:
+                        break
+
+            meta_level: int | None = None
+            meta_first_seat: int | None = None
+            meta_deal_ts: float | None = None
+            if meta is not None:
+                raw_lvl, raw_first, raw_ts = meta
+                if isinstance(raw_lvl, int) and 1 <= raw_lvl <= 13:
+                    meta_level = raw_lvl
+                if isinstance(raw_first, int) and 0 <= raw_first <= 3:
+                    meta_first_seat = raw_first
+                if isinstance(raw_ts, (int, float)) and float(raw_ts) > 0.0:
+                    meta_deal_ts = float(raw_ts)
+            local_ts = (
+                float(self._current_game_deal_wall_ts)
+                if float(self._current_game_deal_wall_ts) > 0.0
+                else None
+            )
+            try:
+                wire = PartnerEvalObservationWire(
+                    cards=tuple(chosen.cards),
+                    seat=partner_seat,
+                    phase=phase,
+                    match_id=view.game_id,
+                    level=meta_level,
+                    rev=int(chosen.rev),
+                    first_seat=meta_first_seat,
+                    deal_ts=meta_deal_ts,
+                    local_deal_ts=local_ts,
+                )
+                wire.validate()
+                return wire
+            except Exception:
+                return None
+
     def _submit_public_advice(self, observation) -> None:
         """Public-view submission with verified facts when trusted replay confirms.
 
@@ -2988,7 +3433,7 @@ class GuanceController:
         key = observation.key
         if key in self._advice_submitted:
             return  # already answered once; duplicates never re-submit
-        budget = 6.0 if observation.free_lead else 2.0
+        budget = self._advice_budget_seconds(observation)
         if self._declared_facts_consumer_active():
             verified = project_trusted_replay_facts(observation, self._live_subset)
             if verified is not None:
@@ -3014,11 +3459,26 @@ class GuanceController:
         self._advice_submitted.add(observation.key)
         self._advice_pending.pop(observation.key, None)
         self._status({"phase": "thinking", "connected": True, "running": True})
-        self.log.write("advice_submitted", game_id=observation.game_id,
-                       state_version=observation.state_version)
         view, facts = verified
         _trace_hand_model(self.viewmodel, observation, "submitted", verified=verified)
-        self._model.submit(view, declared_facts=facts, budget_seconds=budget)
+        partner_eval_obs = self._extract_partner_eval_obs_wire(view)
+        self.log.write(
+            "advice_submitted",
+            game_id=observation.game_id,
+            state_version=observation.state_version,
+            has_partner_obs=bool(partner_eval_obs is not None),
+            partner_card_count=(len(partner_eval_obs.cards) if partner_eval_obs is not None else 0),
+            partner_rev=(int(partner_eval_obs.rev) if (partner_eval_obs is not None and partner_eval_obs.rev is not None) else 0),
+        )
+        if partner_eval_obs is not None:
+            self._model.submit(
+                view,
+                declared_facts=facts,
+                partner_eval_obs=partner_eval_obs,
+                budget_seconds=budget,
+            )
+        else:
+            self._model.submit(view, declared_facts=facts, budget_seconds=budget)
 
     def _record_advice_deferred(self, observation) -> None:
         """Clear the displayed advice and record why it was withheld."""
@@ -3100,7 +3560,7 @@ class GuanceController:
                     self._advice_pending[key] = latest.state_version
                     self._record_advice_deferred(latest)
                 continue  # confirmation not arrived yet; keep waiting
-            budget = 6.0 if latest.free_lead else 2.0
+            budget = self._advice_budget_seconds(latest)
             self._submit_danks_advice(latest, verified, budget)
         # Housekeeping: submitted identities of finished games are never
         # revisited; drop them so the set stays bounded.
@@ -3326,11 +3786,30 @@ class GuanceController:
             candidates_json=candidates_json,
             elapsed_ms=elapsed_ms,
         )
+        raw_meta_top = wire.get("metadata")
+        decision_meta_top = raw_meta_top if isinstance(raw_meta_top, Mapping) else None
+        if not getattr(self.viewmodel, "demoMode", False) and status_t == "ready":
+            try:
+                bh_snap = self._blade_health.observe_turn(
+                    game_id=gid_t,
+                    trick=trick_t,
+                    elapsed_ms=elapsed_ms,
+                    decision_meta=decision_meta_top,
+                )
+                self._publish_blade_health(bh_snap)
+            except Exception:
+                pass
         rec = getattr(self, "_replay_recorder", None)
         if rec is not None and not getattr(self.viewmodel, "demoMode", False):
             obs_adv_fn = getattr(rec, "observe_advice", None)
             if callable(obs_adv_fn):
                 try:
+                    raw_hist = getattr(turn_view, "public_history", None) if turn_view is not None else None
+                    if raw_hist is None and turn_view is not None:
+                        raw_hist = getattr(turn_view, "history", None)
+                    pre_history_len = len(raw_hist) if isinstance(raw_hist, (list, tuple)) else None
+                    raw_meta = wire.get("metadata")
+                    decision_meta = raw_meta if isinstance(raw_meta, Mapping) else None
                     m_id, m_ver, m_sha = self._current_model_identity_for_stats()
                     obs_adv_fn(
                         session_id=sid_t,
@@ -3339,6 +3818,7 @@ class GuanceController:
                         trick=trick_t,
                         is_free_lead=free_lead_t,
                         hand_size=hand_size_t,
+                        pre_history_len=pre_history_len,
                         model_id=m_id,
                         model_version=m_ver,
                         model_sha256=m_sha,
@@ -3349,10 +3829,20 @@ class GuanceController:
                         top1_kind=top1_kind_t,
                         top1_score=top1_score,
                         top1_top2_gap=top1_top2_gap,
+                        decision_meta=decision_meta,
                     )
                 except Exception:
                     pass
         self._publish_win_stats()
+
+    def _publish_blade_health(self, snapshot: Mapping[str, Any] | None = None) -> None:
+        fn = getattr(self.viewmodel, "apply_blade_health", None)
+        if not callable(fn):
+            return
+        try:
+            fn(dict(snapshot) if isinstance(snapshot, Mapping) else self._blade_health.snapshot())
+        except Exception:
+            pass
 
     @staticmethod
     def _model_summary(metadata: dict[str, Any], state: str) -> str:
@@ -3429,6 +3919,11 @@ class GuanceController:
             if generation is not None and getattr(self.viewmodel, "_phase", "") == "error":
                 ready.update({"phase": "waiting", "detail": "模型已就绪，等待当前局面。"})
             publish(ready)
+            if isinstance(metadata, Mapping):
+                try:
+                    self._publish_blade_health(self._blade_health.update_model_metadata(metadata))
+                except Exception:
+                    pass
             if isinstance(metadata, Mapping) and metadata and not getattr(self.viewmodel, "demoMode", False):
                 coord = getattr(self, "_stats_coordinator", None)
                 upsert_fn = getattr(coord, "upsert_model_metadata", None)
@@ -3494,6 +3989,13 @@ class GuanceController:
         try:
             self._stop_impl()
         finally:
+            if self._runtime is not None:
+                close_runtime = getattr(self._runtime, "close", None)
+                if callable(close_runtime):
+                    try:
+                        close_runtime()
+                    except Exception:
+                        pass
             self._close_offline_eval_sync()
             self._close_training_recorder()
             finish_fn = getattr(self._win_stats, "finish_session", None)
