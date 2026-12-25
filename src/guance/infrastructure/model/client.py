@@ -123,6 +123,13 @@ class InferenceClient:
     def _notify_status(self, payload: dict[str, Any]) -> None:
         self.on_status(ModelStatusSnapshot.from_wire(payload))
 
+    @property
+    def worker_pid(self) -> int | None:
+        """Return active worker child PID when running, else None."""
+        with self._process_lock:
+            proc = self._process
+            return int(proc.pid) if (proc is not None and proc.poll() is None) else None
+
     def start(self) -> None:
         with self._lock:
             if self._closed:
@@ -547,3 +554,6 @@ def default_client_factory(source: ModelSource, *, on_result: ResultCallback,
     return InferenceClient(source, on_result=on_result, on_status=on_status,
                            timeout_seconds=timeout_seconds, threads=threads,
                            requested_device=requested_device)
+
+
+ModelWorkerClient = InferenceClient

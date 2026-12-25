@@ -824,3 +824,100 @@ def test_no_bundled_models_thin_mode_and_resolve_model_hub_preset(
     assert plan["no_bundled_models"] is True
     assert plan["bundle_dir"] is None
     assert "--no-bundled-models" in plan["build_command"]
+
+
+def test_find_7z_cli_winreg_fallback_and_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+
+    custom_dir = tmp_path / "Custom7Zip"
+    custom_dir.mkdir()
+    custom_exe = custom_dir / "7z.exe"
+    custom_exe.write_bytes(b"MZ")
+
+    monkeypatch.setattr(pack.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(pack.os, "name", "nt")
+    orig_is_file = Path.is_file
+    monkeypatch.setattr(
+        Path,
+        "is_file",
+        lambda self: False if "Program Files" in str(self) else orig_is_file(self),
+    )
+
+    class _FakeKey:
+        def __init__(self, values: dict[str, str]):
+            self._values = values
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    def _install(entries: dict[tuple[int, str], dict[str, str]], *, always_fail: bool = False) -> None:
+        fake = types.SimpleNamespace(HKEY_LOCAL_MACHINE=1, HKEY_CURRENT_USER=2, KEY_READ=131097)
+
+        def _open_key(hive, subkey, _reserved=0, _access=0):
+            if always_fail or (hive, subkey) not in entries:
+                raise OSError("missing")
+            return _FakeKey(entries[(hive, subkey)])
+
+        def _query_value_ex(key, value_name):
+            if value_name not in key._values:
+                raise OSError("missing")
+            return key._values[value_name], 1
+
+        fake.OpenKey = _open_key
+        fake.QueryValueEx = _query_value_ex
+        monkeypatch.setitem(sys.modules, "winreg", fake)
+
+    _install({(1, r"SOFTWARE\WOW6432Node\7-Zip"): {"Path": str(custom_dir)}})
+    assert pack._find_7z_cli() == str(custom_exe)
+
+    _install({}, always_fail=True)
+    assert pack._find_7z_cli() is None
+
+
+def test_archive_level_forwarding_and_validation(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cmd, _dist, _arc = pack.build_release_command(
+        bundle_dir=None,
+        model_id="thin-remote",
+        no_bundled_models=True,
+        exclude_capture_runtime=True,
+        archive_level="fast",
+        dist_dir=tmp_path / "dist",
+    )
+    idx = cmd.index("--archive-level")
+    assert cmd[idx + 1] == "fast"
+
+    with pytest.raises(pack.PackError, match="不支持的压缩级别"):
+        pack.build_release_command(
+            bundle_dir=None,
+            model_id="thin-remote",
+            no_bundled_models=True,
+            exclude_capture_runtime=True,
+            archive_level="bogus",
+            dist_dir=tmp_path / "dist",
+        )
+
+    rc = pack.main([
+        "--no-bundled-models",
+        "--archive-level",
+        "balanced",
+        "--no-model-hub-preset",
+        "--no-emqx-preset",
+        "--exclude-capture-runtime",
+        "--dry-run",
+    ])
+    assert rc == 0
+    plan = pack._parse_trailing_json(capsys.readouterr().out)
+    assert plan is not None
+    assert plan["archive_level"] == "balanced"
+    bcmd = plan["build_command"]
+    assert bcmd[bcmd.index("--archive-level") + 1] == "balanced"
+
+    with pytest.raises(SystemExit) as exc_info:
+        pack.main(["--no-bundled-models", "--archive-level", "bogus", "--dry-run"])
+    assert exc_info.value.code == 2

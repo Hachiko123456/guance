@@ -22,7 +22,7 @@ from guance.infrastructure.model.danks_v3.native_loader import (
     expected_native_specs,
 )
 from guance.infrastructure.model.danks_v5.native_loader import (
-    EXTENSION_NAME as DANKS_V5_NATIVE_EXTENSION,
+    OPTIONAL_V5_EXTENSIONS as DANKS_V5_NATIVE_EXTENSIONS,
     expected_native_specs as expected_v5_native_specs,
 )
 from guance.infrastructure.model.danks_v3.source_identity import CHECKPOINT_BYTES, CHECKPOINT_SHA256
@@ -424,14 +424,18 @@ def is_skipped_catalog_bundle(bundle: Path, *, profile: str) -> bool:
 
 
 def _validate_bundle_directory(bundle: Path, *, legacy: bool,
-                               profile: str = PROFILE_DEFAULT) -> list[Path]:
+                               profile: str = PROFILE_DEFAULT,
+                               digests: dict[Path, str] | None = None) -> list[Path]:
     """Strictly validate one bundle directory; return its allowed file set.
 
     ``legacy=True`` keeps the historical top-level FableDan/numpy-only
     contract; the catalog layout enforces profile-specific DanKS V3 runtimes
     (``torch`` under ``danks-cpu``/``default`` and ``onnx`` under ``danks-onnx``).
+    When ``digests`` is provided, computed SHA-256 digests are recorded in that
+    caller-local mapping for reuse within the same validation call.
     """
     allowed_runtimes = bundle_provider_runtimes(profile)
+    resolved_bundle = bundle.resolve()
     manifest_path = bundle / "manifest.json"
     if not manifest_path.is_file():
         raise RuntimeError(f"model bundle manifest is missing: {manifest_path}")
@@ -453,9 +457,11 @@ def _validate_bundle_directory(bundle: Path, *, legacy: bool,
         if relative.is_absolute() or any(part in {"", ".", ".."} for part in relative.parts):
             raise ValueError("invalid artifact path")
         artifact_path = (bundle / relative).resolve()
-        if not artifact_path.is_relative_to(bundle.resolve()) or not artifact_path.is_file():
+        if not artifact_path.is_relative_to(resolved_bundle) or not artifact_path.is_file():
             raise ValueError("artifact is missing or escapes bundle")
         digest = _sha256(artifact_path)
+        if digests is not None:
+            digests[artifact_path] = digest
         if manifest.get("artifact_sha256") != digest:
             raise ValueError("artifact hash does not match manifest")
     except (OSError, UnicodeError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
@@ -464,6 +470,10 @@ def _validate_bundle_directory(bundle: Path, *, legacy: bool,
     is_dual_shared_blade = (
         provider == "danks_v5"
         and manifest.get("runtime_contract") == "danks.v5.dual_shared_blade.v1"
+    )
+    is_dual_native_s1 = (
+        provider == "danks_v5"
+        and manifest.get("runtime_contract") == "danks.v5.dual_native_s1.v1"
     )
     companion_rel = (
         (PurePosixPath(artifact).parent / "u0080_batched.onnx").as_posix()
@@ -494,8 +504,15 @@ def _validate_bundle_directory(bundle: Path, *, legacy: bool,
                 raise RuntimeError(f"duplicate model checksum entry: {sums}")
             seen.add(key)
             target = (bundle / Path(*checksum_path.parts)).resolve()
-            if (not target.is_relative_to(bundle.resolve()) or not target.is_file()
-                    or _sha256(target) != parts[0]):
+            if not target.is_relative_to(resolved_bundle) or not target.is_file():
+                raise RuntimeError(f"model checksum mismatch: {sums}")
+            if target == artifact_path:
+                target_digest = digest
+            else:
+                target_digest = _sha256(target)
+                if digests is not None:
+                    digests[target] = target_digest
+            if target_digest != parts[0]:
                 raise RuntimeError(f"model checksum mismatch: {sums}")
             if companion_rel is not None and key == companion_rel:
                 allowed.add(target)
@@ -506,8 +523,8 @@ def _validate_bundle_directory(bundle: Path, *, legacy: bool,
         if companion_rel is not None and companion_rel not in seen:
             raise RuntimeError(f"model checksum does not cover companion artifact {companion_rel}: {sums}")
         allowed.add(sums.resolve())
-    elif is_dual_shared_blade:
-        raise RuntimeError(f"dual_shared_blade bundle requires SHA256SUMS: {bundle}")
+    elif is_dual_shared_blade or is_dual_native_s1:
+        raise RuntimeError(f"{manifest.get('runtime_contract')} bundle requires SHA256SUMS: {bundle}")
     extras = [path for path in bundle.rglob("*") if path.is_file() and path.resolve() not in allowed]
     if extras:
         raise RuntimeError(f"unexpected files in model bundle: {[str(path) for path in extras[:4]]}")
@@ -517,7 +534,8 @@ def _validate_bundle_directory(bundle: Path, *, legacy: bool,
 def _model_bundle_files(root: Path, *,
                         catalog_bundles: tuple[Path, ...] = (),
                         no_bundled_models: bool = False,
-                        profile: str = PROFILE_DEFAULT) -> list[tuple[Path, Path]]:
+                        profile: str = PROFILE_DEFAULT,
+                        digests: dict[Path, str] | None = None) -> list[tuple[Path, Path]]:
     """Return explicit source/package file pairs for approved default bundles."""
     if no_bundled_models:
         return []
@@ -531,7 +549,7 @@ def _model_bundle_files(root: Path, *,
             if resolved.name in seen_names:
                 raise RuntimeError(f"duplicate catalog bundle name: {resolved.name}")
             seen_names.add(resolved.name)
-            for path in _validate_bundle_directory(resolved, legacy=False, profile=profile):
+            for path in _validate_bundle_directory(resolved, legacy=False, profile=profile, digests=digests):
                 destination = Path("data/models/catalog") / resolved.name
                 pairs.append((path, destination.joinpath(*path.relative_to(resolved).parts)))
         return pairs
@@ -542,7 +560,7 @@ def _model_bundle_files(root: Path, *,
     for bundle in sorted(path for path in source_root.iterdir() if path.is_dir()):
         if bundle.name == "catalog":
             continue  # strict catalog layout, scanned below
-        for path in _validate_bundle_directory(bundle, legacy=True, profile=profile):
+        for path in _validate_bundle_directory(bundle, legacy=True, profile=profile, digests=digests):
             destination = Path("data/models") / bundle.name
             pairs.append((path, destination.joinpath(*path.relative_to(bundle).parts)))
     catalog_root = source_root / "catalog"
@@ -550,7 +568,7 @@ def _model_bundle_files(root: Path, *,
         for bundle in sorted(path for path in catalog_root.iterdir() if path.is_dir()):
             if is_skipped_catalog_bundle(bundle, profile=profile):
                 continue
-            for path in _validate_bundle_directory(bundle, legacy=False, profile=profile):
+            for path in _validate_bundle_directory(bundle, legacy=False, profile=profile, digests=digests):
                 destination = Path("data/models/catalog") / bundle.name
                 pairs.append((path, destination.joinpath(*path.relative_to(bundle).parts)))
     return pairs
@@ -743,21 +761,25 @@ def _verified_danks_native_files(native_dir: Path) -> list[tuple[str, Path]]:
 
 
 def _optional_verified_danks_v5_native_files(native_dir: Path) -> list[tuple[str, Path]]:
-    """Verify optional manifest-pinned DanKS v5 C++ ``_danks_v5_cpp`` native ``.pyd`` when present."""
-    spec = expected_v5_native_specs().get(DANKS_V5_NATIVE_EXTENSION)
-    if not spec:
-        return []
-    filename = str(spec.get("filename") or "")
-    expected_sha = str(spec.get("sha256") or "")
-    expected_bytes = int(spec.get("bytes") or 0)
-    if not filename or len(expected_sha) != 64 or expected_bytes <= 0:
-        raise RuntimeError(f"danks_v5 vendor_manifest.json has invalid native spec for {DANKS_V5_NATIVE_EXTENSION}")
-    candidate = (native_dir / filename).resolve()
-    if not candidate.is_file():
-        return []
-    if candidate.stat().st_size != expected_bytes or _sha256(candidate) != expected_sha:
-        raise RuntimeError(f"DanKS v5 native binary identity mismatch: {candidate}")
-    return [(filename, candidate)]
+    """Verify optional manifest-pinned DanKS v5 C++20 native ``.pyd`` binaries when present."""
+    specs = expected_v5_native_specs()
+    verified: list[tuple[str, Path]] = []
+    for ext_name in DANKS_V5_NATIVE_EXTENSIONS:
+        spec = specs.get(ext_name)
+        if not spec:
+            continue
+        filename = str(spec.get("filename") or "")
+        expected_sha = str(spec.get("sha256") or "")
+        expected_bytes = int(spec.get("bytes") or 0)
+        if not filename or "/" in filename or "\\" in filename or len(expected_sha) != 64 or expected_bytes <= 0:
+            raise RuntimeError(f"danks_v5 vendor_manifest.json has invalid native spec for {ext_name}")
+        candidate = (native_dir / filename).resolve()
+        if not candidate.is_file():
+            continue
+        if candidate.stat().st_size != expected_bytes or _sha256(candidate) != expected_sha:
+            raise RuntimeError(f"DanKS v5 native binary identity mismatch: {candidate}")
+        verified.append((filename, candidate))
+    return verified
 
 
 def _danks_inputs(rules_source: Path | None, *,
@@ -972,9 +994,10 @@ def _forbidden_ort_provider_files(root: Path) -> list[str]:
     return sorted(found)
 
 
-def _validate_danks_onnx_bundle(bundle: Path) -> None:
+def _validate_danks_onnx_bundle(bundle: Path, *, prevalidated: bool = False) -> None:
     """Strictly verify one DanKS V3/V4/V5 ONNX bundle directory."""
-    _validate_bundle_directory(bundle, legacy=False, profile=PROFILE_DANKS_ONNX)
+    if not prevalidated:
+        _validate_bundle_directory(bundle, legacy=False, profile=PROFILE_DANKS_ONNX)
     if not (bundle / "SHA256SUMS").is_file():
         raise RuntimeError(f"danks-onnx package validation failed; SHA256SUMS is missing: {bundle}")
     manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
@@ -1125,7 +1148,8 @@ def _install_danks_onnx_runtime(package: Path, inputs: dict[str, Path]) -> dict[
 def _validate_danks_onnx_package(package: Path, inputs: dict[str, Path], *,
                                  catalog_bundles: tuple[Path, ...] = (),
                                  no_bundled_models: bool = False,
-                                 root: Path | None = None) -> None:
+                                 root: Path | None = None,
+                                 bundles_prevalidated: bool = False) -> None:
     internal = package / "_internal"
     runtime_root = internal / DANKS_RUNTIME_DIR_NAME
     site_root = runtime_root / "site-packages"
@@ -1204,16 +1228,27 @@ def _validate_danks_onnx_package(package: Path, inputs: dict[str, Path], *,
     else:
         if not catalog_root.is_dir():
             raise RuntimeError("danks-onnx package validation failed; catalog directory is missing")
+        validated_dirs: set[Path] = set()
         if catalog_bundles:
             for bundle in catalog_bundles:
-                packaged_bundle = catalog_root / bundle.name
-                _validate_bundle_directory(packaged_bundle, legacy=False, profile=PROFILE_DANKS_ONNX)
+                packaged_bundle = (catalog_root / bundle.name).resolve()
+                if bundles_prevalidated:
+                    if not packaged_bundle.is_dir():
+                        raise RuntimeError(
+                            f"danks-onnx package validation failed; catalog bundle is missing: {packaged_bundle}"
+                        )
+                elif packaged_bundle not in validated_dirs:
+                    _validate_bundle_directory(packaged_bundle, legacy=False, profile=PROFILE_DANKS_ONNX)
+                    validated_dirs.add(packaged_bundle)
         danks_bundle_count = 0
         for bundle_dir in sorted(path for path in catalog_root.iterdir() if path.is_dir()):
-            _validate_bundle_directory(bundle_dir, legacy=False, profile=PROFILE_DANKS_ONNX)
+            resolved_dir = bundle_dir.resolve()
+            if not bundles_prevalidated and resolved_dir not in validated_dirs:
+                _validate_bundle_directory(bundle_dir, legacy=False, profile=PROFILE_DANKS_ONNX)
+                validated_dirs.add(resolved_dir)
             manifest = json.loads((bundle_dir / "manifest.json").read_text(encoding="utf-8"))
             if manifest.get("provider") in _DANKS_ONNX_PROVIDERS:
-                _validate_danks_onnx_bundle(bundle_dir)
+                _validate_danks_onnx_bundle(bundle_dir, prevalidated=True)
                 danks_bundle_count += 1
         if danks_bundle_count == 0:
             raise RuntimeError(
@@ -1367,8 +1402,10 @@ def _validate_package(root: Path, package: Path | None = None, *, capture_runtim
     elif model.is_file() and (not packaged_model.is_file() or _sha256(model) != _sha256(packaged_model)):
         raise RuntimeError("package validation failed; packaged legacy model differs from the source model")
 
+    source_digests: dict[Path, str] = {}
     expected_bundles = _model_bundle_files(
-        root, catalog_bundles=catalog_bundles, no_bundled_models=no_bundled_models, profile=resolved_profile,
+        root, catalog_bundles=catalog_bundles, no_bundled_models=no_bundled_models,
+        profile=resolved_profile, digests=source_digests,
     )
     actual_bundle_root = internal / "data" / "models"
     # Expected destinations are relative to _internal (they carry the
@@ -1381,7 +1418,10 @@ def _validate_package(root: Path, package: Path | None = None, *, capture_runtim
         raise RuntimeError("package validation failed; model bundle contains undeclared or missing files")
     for relative, source in expected_bundle_names.items():
         packaged = actual_bundle_files[relative]
-        if _sha256(source) != _sha256(packaged):
+        source_digest = source_digests.get(source.resolve())
+        if source_digest is None:
+            source_digest = _sha256(source)
+        if source_digest != _sha256(packaged):
             raise RuntimeError(f"package validation failed; model bundle file differs: {relative}")
 
     # These are deliberate guardrails against accidentally reintroducing the
@@ -1420,6 +1460,7 @@ def _validate_package(root: Path, package: Path | None = None, *, capture_runtim
         _validate_danks_onnx_package(
             package, danks_onnx_inputs, catalog_bundles=catalog_bundles,
             no_bundled_models=no_bundled_models, root=root,
+            bundles_prevalidated=True,
         )
     elif (internal / DANKS_RUNTIME_DIR_NAME).exists():
         raise RuntimeError("package validation failed; DanKS runtime is present in a non-danks profile")
@@ -1437,6 +1478,47 @@ def _project_version(root: Path) -> str:
         return "0.1.0"
 
 
+ARCHIVE_LEVELS = ("fast", "balanced", "ultra")
+SELF_TEST_BAT_NAME = "自检模型与环境.bat"
+_SELF_TEST_BAT_CONTENT = (
+    "@echo off\r\n"
+    "setlocal EnableExtensions\r\n"
+    "chcp 65001 >nul\r\n"
+    "title 掼策 Guance - 模型与环境真机自检\r\n"
+    "set \"PYTHONUTF8=1\"\r\n"
+    "set \"PYTHONIOENCODING=utf-8\"\r\n"
+    "echo ================================================================\r\n"
+    "echo   掼策 Guance - 新王 S1 模型与运行环境真机自检（免开局）\r\n"
+    "echo ================================================================\r\n"
+    "echo.\r\n"
+    "\"%~dp0Guance.exe\" --self-test-model %*\r\n"
+    "set \"RC=%ERRORLEVEL%\"\r\n"
+    "echo.\r\n"
+    "if %RC% EQU 0 (\r\n"
+    "    echo [自检结果] PASS ^(退出码 0^) - 本机环境与双原生加速正常，可直接实战！\r\n"
+    ") else (\r\n"
+    "    echo [自检结果] FAIL ^(退出码 %RC%^) - 请查看上方报错信息，勿直接上桌。\r\n"
+    ")\r\n"
+    "echo.\r\n"
+    "pause\r\n"
+    "exit /b %RC%\r\n"
+)
+
+
+def _write_self_test_launcher(package_dir: Path) -> Path:
+    """Write double-click Windows self-test launcher into the release package root."""
+    launcher = package_dir / SELF_TEST_BAT_NAME
+    launcher.write_bytes(_SELF_TEST_BAT_CONTENT.encode("utf-8"))
+    return launcher
+
+
+_ARCHIVE_LEVEL_MX = {
+    "fast": 1,
+    "balanced": 3,
+    "ultra": 9,
+}
+
+
 def _find_7z_executable() -> str | None:
     found = shutil.which("7z") or shutil.which("7za")
     if found:
@@ -1447,6 +1529,29 @@ def _find_7z_executable() -> str | None:
     ):
         if candidate.is_file():
             return str(candidate)
+    if os.name == "nt":
+        try:
+            import winreg
+        except ImportError:
+            return None
+        for hive, subkey in (
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\7-Zip"),
+            (winreg.HKEY_CURRENT_USER, r"SOFTWARE\7-Zip"),
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\7-Zip"),
+        ):
+            try:
+                with winreg.OpenKey(hive, subkey, 0, winreg.KEY_READ) as key:
+                    for value_name in ("Path64", "Path"):
+                        try:
+                            raw_dir, _ = winreg.QueryValueEx(key, value_name)
+                        except OSError:
+                            continue
+                        if isinstance(raw_dir, str) and raw_dir.strip():
+                            candidate = Path(raw_dir.strip()) / "7z.exe"
+                            if candidate.is_file():
+                                return str(candidate)
+            except OSError:
+                continue
     return None
 
 
@@ -1455,10 +1560,13 @@ def create_distribution_archive(
     archive_path: Path,
     *,
     fmt: str,
+    archive_level: str = "fast",
 ) -> dict[str, object]:
-    """Create a verified portable distribution archive (.7z LZMA2 solid or .zip) plus .sha256."""
+    """Create a verified portable distribution archive (.7z LZMA2 or .zip) plus .sha256."""
     if fmt not in {"7z", "zip"}:
         raise ValueError(f"unsupported distribution archive format: {fmt}")
+    if archive_level not in _ARCHIVE_LEVEL_MX:
+        raise ValueError(f"unsupported distribution archive level: {archive_level}")
     package_dir = package_dir.resolve()
     if not package_dir.is_dir():
         raise RuntimeError(f"distribution archive source directory is missing: {package_dir}")
@@ -1475,17 +1583,45 @@ def create_distribution_archive(
         if fmt == "7z":
             sevenz = _find_7z_executable()
             if sevenz:
-                cmd = [
-                    sevenz, "a", "-t7z", "-m0=lzma2", "-mx=9", "-ms=on", "-y",
-                    str(tmp_archive), package_dir.name,
-                ]
-                proc = subprocess.run(
-                    cmd, cwd=package_dir.parent, capture_output=True, text=True, check=False,
-                )
-                if proc.returncode != 0 or not tmp_archive.is_file():
-                    raise RuntimeError(
-                        f"7z archive creation failed (exit={proc.returncode}): {proc.stderr[-500:]}"
+                mx = _ARCHIVE_LEVEL_MX[archive_level]
+                has_onnx = any(path.suffix.lower() == ".onnx" for path in files)
+                has_non_onnx = any(path.suffix.lower() != ".onnx" for path in files)
+                if archive_level in {"fast", "balanced"} and has_onnx and has_non_onnx:
+                    step1 = [
+                        sevenz, "a", "-t7z", "-m0=lzma2", f"-mx={mx}", "-mmt=on", "-ms=16m",
+                        "-xr!*.onnx", "-y", str(tmp_archive), package_dir.name,
+                    ]
+                    proc1 = subprocess.run(
+                        step1, cwd=package_dir.parent, capture_output=True, text=True, check=False,
                     )
+                    if proc1.returncode != 0 or not tmp_archive.is_file():
+                        raise RuntimeError(
+                            f"7z archive creation step 1 failed (exit={proc1.returncode}): {proc1.stderr[-500:]}"
+                        )
+                    step2 = [
+                        sevenz, "a", "-t7z", "-mx=0", "-y", str(tmp_archive),
+                        f"-ir!{package_dir.name}\\*.onnx",
+                    ]
+                    proc2 = subprocess.run(
+                        step2, cwd=package_dir.parent, capture_output=True, text=True, check=False,
+                    )
+                    if proc2.returncode != 0 or not tmp_archive.is_file():
+                        raise RuntimeError(
+                            f"7z archive creation step 2 (store .onnx) failed (exit={proc2.returncode}): {proc2.stderr[-500:]}"
+                        )
+                else:
+                    solid_flag = "-ms=on" if archive_level == "ultra" else "-ms=16m"
+                    cmd = [
+                        sevenz, "a", "-t7z", "-m0=lzma2", f"-mx={mx}", "-mmt=on", solid_flag,
+                        "-y", str(tmp_archive), package_dir.name,
+                    ]
+                    proc = subprocess.run(
+                        cmd, cwd=package_dir.parent, capture_output=True, text=True, check=False,
+                    )
+                    if proc.returncode != 0 or not tmp_archive.is_file():
+                        raise RuntimeError(
+                            f"7z archive creation failed (exit={proc.returncode}): {proc.stderr[-500:]}"
+                        )
                 verify = subprocess.run(
                     [sevenz, "t", str(tmp_archive)],
                     cwd=package_dir.parent, capture_output=True, text=True, check=False,
@@ -1537,6 +1673,7 @@ def create_distribution_archive(
         "archive": str(archive_path),
         "sha256_file": str(sha256_path),
         "format": fmt,
+        "archive_level": archive_level,
         "backend": backend,
         "bytes": archive_bytes,
         "source_bytes": source_bytes,
@@ -1608,7 +1745,13 @@ def main() -> int:
         "--dist-archive",
         choices=("none", "7z", "zip"),
         default="none",
-        help="optional portable distribution archive to build after validation (7z uses solid LZMA2)",
+        help="optional portable distribution archive to build after validation (7z uses parallel LZMA2)",
+    )
+    parser.add_argument(
+        "--archive-level",
+        choices=ARCHIVE_LEVELS,
+        default="balanced",
+        help="compression preset for --dist-archive 7z when using 7z-cli (default: balanced)",
     )
     parser.add_argument(
         "--dist-output",
@@ -1672,7 +1815,7 @@ def main() -> int:
                     _validate_bundle_directory(bundle, legacy=False, profile=PROFILE_DANKS_ONNX)
                     manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
                     if manifest.get("provider") in _DANKS_ONNX_PROVIDERS:
-                        _validate_danks_onnx_bundle(bundle)
+                        _validate_danks_onnx_bundle(bundle, prevalidated=True)
                         danks_count += 1
                 if danks_count == 0:
                     raise RuntimeError(
@@ -1688,7 +1831,7 @@ def main() -> int:
                         _validate_bundle_directory(bundle, legacy=False, profile=PROFILE_DANKS_ONNX)
                         manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
                         if manifest.get("provider") in _DANKS_ONNX_PROVIDERS:
-                            _validate_danks_onnx_bundle(bundle)
+                            _validate_danks_onnx_bundle(bundle, prevalidated=True)
                             danks_count += 1
                 if danks_count == 0:
                     raise RuntimeError(
@@ -1727,6 +1870,7 @@ def main() -> int:
         "catalog_bundles": [path.name for path in catalog_bundles],
         "no_bundled_models": bool(args.no_bundled_models),
         "exclude_legacy_model": bool(args.exclude_legacy_model),
+        "archive_level": args.archive_level,
         "danks_native": str(active_danks_inputs["native_dir"]) if active_danks_inputs and "native_dir" in active_danks_inputs else None,
         "dist": str(dist),
         "work": str(work),
@@ -1848,12 +1992,15 @@ def main() -> int:
                     sort_keys=True,
                 )
             )
+        self_test_bat = _write_self_test_launcher(dist / "Guance")
+        print(json.dumps({"self_test_launcher_installed": str(self_test_bat)}, sort_keys=True))
         if args.dist_archive != "none":
             version = _project_version(root)
             default_name = f"Guance-{version}-{args.profile}-win64.{args.dist_archive}"
             archive_path = (args.dist_output if args.dist_output is not None else dist / default_name).resolve()
             archive_info = create_distribution_archive(
                 dist / "Guance", archive_path, fmt=args.dist_archive,
+                archive_level=args.archive_level,
             )
             print(json.dumps({"dist_archive": archive_info}, sort_keys=True))
     except (OSError, RuntimeError) as exc:

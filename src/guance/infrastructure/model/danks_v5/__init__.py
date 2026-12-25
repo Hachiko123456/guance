@@ -11,6 +11,8 @@ from .provider import (
     DANKS_V5_ARTIFACT_FORMAT,
     DANKS_V5_BACKEND,
     DANKS_V5_DUAL_ARCHITECTURE,
+    DANKS_V5_DUAL_NATIVE_S1_ARCHITECTURE,
+    DANKS_V5_DUAL_NATIVE_S1_CONTRACT,
     DANKS_V5_DUAL_SHARED_BLADE_CONTRACT,
     DANKS_V5_DUAL_SHARED_COMPANION_REL,
     DANKS_V5_ENCODING_VERSION,
@@ -26,6 +28,7 @@ from .provider import (
     DanksV5Provider,
     DanksV5ProviderError,
     build_bundle,
+    build_dual_native_s1_bundle,
     build_dual_shared_blade_bundle,
     validate_danks_v5_claims,
 )
@@ -37,6 +40,8 @@ __all__ = [
     "DANKS_V5_ARTIFACT_FORMAT",
     "DANKS_V5_BACKEND",
     "DANKS_V5_DUAL_ARCHITECTURE",
+    "DANKS_V5_DUAL_NATIVE_S1_ARCHITECTURE",
+    "DANKS_V5_DUAL_NATIVE_S1_CONTRACT",
     "DANKS_V5_DUAL_SHARED_BLADE_CONTRACT",
     "DANKS_V5_DUAL_SHARED_COMPANION_REL",
     "DANKS_V5_ENCODING_VERSION",
@@ -52,6 +57,7 @@ __all__ = [
     "DanksV5Provider",
     "DanksV5ProviderError",
     "build_bundle",
+    "build_dual_native_s1_bundle",
     "build_dual_shared_blade_bundle",
     "validate_danks_v5_claims",
 ]

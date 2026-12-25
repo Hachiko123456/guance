@@ -39,6 +39,8 @@ SCHEMA_VERSION = "danks_v5_schema_v3"
 SCHEMA_SHA256 = "8a1edd3c6aa144435dceee3e28a4414e0c1fb32c2aa0f40e8ccdb7210d2df133"
 SHARED_SCHEMA_VERSION = "danks_v5_dual_shared_v1"
 SHARED_SCHEMA_SHA256 = "ec55c9d669e254cbfa77f50a95a41925f7c5d4c4041aa12a0f4c3c22ef76ac48"
+DUAL_NATIVE_SCHEMA_VERSION = "danks_v5_dual_native_v2"
+DUAL_NATIVE_SCHEMA_SHA256 = "91cd08929d04ae03e39cf81e0e1d239b3652909d1e755dea30bfbdfd997a7914"
 STATE_DIM = 606
 ACTION_DIM = 144
 HISTORY_LEN = 128
@@ -48,6 +50,23 @@ BELIEF_BOMB_DIM = 15
 PARTNER_STATE_DIM = 132
 PARTNER_BELIEF_GT_DIM = 21
 PARTNER_SYNERGY_DIM = 16
+DUAL_NATIVE_STATE_DIM = 184
+DUAL_NATIVE_ACTION_DIM = 52
+PHYS_V3_STATE_DIM = 48
+PHYS_V3_ACTION_DIM = 28
+DEFAULT_S1_INTRA_OP_THREADS = 4
+DEFAULT_S1_FREE_LEAD_SOFT_FUSE_MS = 2450.0
+DEFAULT_S1_FREE_LEAD_HARD_FUSE_MS = 2800.0
+DEFAULT_S1_FOLLOW_SOFT_FUSE_MS = 2150.0
+DEFAULT_S1_FOLLOW_HARD_FUSE_MS = 2450.0
+SLOW_CPU_S1_FREE_LEAD_SOFT_FUSE_MS = 4600.0
+SLOW_CPU_S1_FREE_LEAD_HARD_FUSE_MS = 5100.0
+SLOW_CPU_S1_FOLLOW_SOFT_FUSE_MS = 4150.0
+SLOW_CPU_S1_FOLLOW_HARD_FUSE_MS = 4650.0
+LOCKED_HQ1_SHA256 = "f3733d7027bce2b2e995e3fc1322d93d9e6fa898e88e8dcd67085ff2343da64c"
+LOCKED_B05_SHA256 = "fdcb382b8354173a5595130a3c2f32a4425dc20e4073d62b6d6bd3a5ff780431"
+LOCKED_M1_M2_DIGEST = "2808fe5a5ed2ba9ee0a3fb0bf7c322e1e7f3aa978f91b1fff21060fff3310988"
+LOCKED_B05_LAMBDA_PRIOR = "0.25"
 STATE_OFFSET_LEVEL_OH = 490
 ACTION_OFFSET_KIND_OH = 54
 DEFAULT_DEAL_TS_TOLERANCE_SEC = 60.0
@@ -136,6 +155,25 @@ EXPECTED_BELIEF_METADATA: dict[str, str] = {
     "history_dim": str(HISTORY_DIM),
     "card_dim": str(CARD_DIM),
     "threat_dim": str(BELIEF_THREAT_DIM),
+}
+
+EXPECTED_DUAL_NATIVE_S1_METADATA: dict[str, str] = {
+    "model_family": "danks_v5_hq1_b05_s1_merged",
+    "hq1_sha256": LOCKED_HQ1_SHA256,
+    "b05_sha256": LOCKED_B05_SHA256,
+    "m1_m2_digest": LOCKED_M1_M2_DIGEST,
+    "lambda_prior": LOCKED_B05_LAMBDA_PRIOR,
+    "schema_version": SCHEMA_VERSION,
+    "schema_sha256": SCHEMA_SHA256,
+    "shared_schema_version": SHARED_SCHEMA_VERSION,
+    "shared_schema_sha256": SHARED_SCHEMA_SHA256,
+    "dual_native_schema_version": DUAL_NATIVE_SCHEMA_VERSION,
+    "dual_native_schema_sha256": DUAL_NATIVE_SCHEMA_SHA256,
+    "phys_v3_state_dim": str(PHYS_V3_STATE_DIM),
+    "phys_v3_action_dim": str(PHYS_V3_ACTION_DIM),
+    "batched_padded_onnx": "true",
+    "dynamic_history_trim": "true",
+    "fp32_only": "true",
 }
 
 
@@ -266,7 +304,20 @@ def verify_v5_vendor_manifest() -> dict[str, Any]:
     if not entries:
         raise DanksV5LoaderError("MODEL_LOAD_FAILED", "danks_v5 vendor_manifest.json has no file entries")
     blade_entries = data.get("blade_files") or []
-    for item in (*entries, *blade_entries):
+    s1_entries = data.get("dual_native_s1_files") or []
+    if s1_entries:
+        from .vendor import dual_native_schema
+
+        if (
+            dual_native_schema.DUAL_NATIVE_SCHEMA_VERSION != DUAL_NATIVE_SCHEMA_VERSION
+            or data.get("dual_native_schema_version") != dual_native_schema.DUAL_NATIVE_SCHEMA_VERSION
+            or dual_native_schema.DUAL_NATIVE_SCHEMA_SHA256 != DUAL_NATIVE_SCHEMA_SHA256
+            or data.get("dual_native_schema_sha256") != dual_native_schema.DUAL_NATIVE_SCHEMA_SHA256
+            or dual_native_schema.DUAL_NATIVE_STATE_DIM != DUAL_NATIVE_STATE_DIM
+            or dual_native_schema.DUAL_NATIVE_ACTION_DIM != DUAL_NATIVE_ACTION_DIM
+        ):
+            raise DanksV5LoaderError("MODEL_VERSION_UNSUPPORTED", "danks_v5 vendor dual_native_schema mismatch")
+    for item in (*entries, *blade_entries, *s1_entries):
         fname = Path(str(item["vendored_path"])).name
         target = vendor_dir / fname
         if not target.is_file():
@@ -277,11 +328,14 @@ def verify_v5_vendor_manifest() -> dict[str, Any]:
     return {
         "files": len(entries),
         "blade_files": len(blade_entries),
+        "dual_native_s1_files": len(s1_entries),
         "total_files": len(entries) + len(blade_entries),
         "schema_version": schema.SCHEMA_VERSION,
         "schema_sha256": schema.SCHEMA_SHA256,
         "shared_schema_version": schema.SHARED_SCHEMA_VERSION,
         "shared_schema_sha256": schema.SHARED_SCHEMA_SHA256,
+        "dual_native_schema_version": DUAL_NATIVE_SCHEMA_VERSION,
+        "dual_native_schema_sha256": DUAL_NATIVE_SCHEMA_SHA256,
     }
 
 
@@ -1802,6 +1856,476 @@ def load_onnx_v5_dual_shared_blade_model(
     )
 
 
+# ---------------------------------------------------------------------------
+# Dual-Native S1 Merged Single-Graph Runtime (`danks.v5.dual_native_s1.v1`)
+# ---------------------------------------------------------------------------
+
+
+def _resolve_s1_intra_op_threads(threads: int | None) -> int:
+    if threads is not None:
+        return max(1, min(int(threads), 16))
+    raw = os.environ.get(THREADS_ENV, "").strip()
+    if raw:
+        try:
+            return max(1, min(int(raw), 16))
+        except ValueError:
+            pass
+    return DEFAULT_S1_INTRA_OP_THREADS
+
+
+def _validate_ort_dual_native_s1_io_signature(session: Any) -> None:
+    inputs = list(session.get_inputs())
+    outputs = list(session.get_outputs())
+    if len(inputs) != 10 or len(outputs) != 4:
+        raise DanksV5LoaderError(
+            "MODEL_CHECKPOINT_INVALID",
+            f"ONNX dual_native_s1 I/O count mismatch: inputs={len(inputs)} outputs={len(outputs)}",
+        )
+
+    def _check_tensor(item: Any, name: str, shape_spec: tuple[Any, ...]) -> bool:
+        if item.name != name or item.type != "tensor(float)" or len(item.shape) != len(shape_spec):
+            return False
+        for dim, spec in zip(item.shape, shape_spec):
+            if spec is None:
+                if not _is_dynamic_dim(dim):
+                    return False
+            elif dim != spec:
+                return False
+        return True
+
+    in_specs: tuple[tuple[str, tuple[Any, ...]], ...] = (
+        ("state_vec", (None, STATE_DIM)),
+        ("history_seq", (None, None, HISTORY_DIM)),
+        ("flat_actions", (None, None, ACTION_DIM)),
+        ("action_mask", (None, None)),
+        ("partner_state", (None, PARTNER_STATE_DIM)),
+        ("action_synergy", (None, None, PARTNER_SYNERGY_DIM)),
+        ("dual_phys_state", (None, DUAL_NATIVE_STATE_DIM)),
+        ("dual_phys_action", (None, None, DUAL_NATIVE_ACTION_DIM)),
+        ("phys_v3_state", (None, PHYS_V3_STATE_DIM)),
+        ("phys_v3_action", (None, None, PHYS_V3_ACTION_DIM)),
+    )
+    out_specs: tuple[tuple[str, tuple[Any, ...]], ...] = (
+        ("b05_total_scores", (None, None)),
+        ("q_ev", (None, None)),
+        ("m2_owner_probs_54", (None, CARD_DIM)),
+        ("m2_threat_probs_14", (None, BELIEF_THREAT_DIM)),
+    )
+    if not all(_check_tensor(inp, nm, shp) for inp, (nm, shp) in zip(inputs, in_specs)):
+        raise DanksV5LoaderError(
+            "MODEL_CHECKPOINT_INVALID",
+            "ONNX dual_native_s1 input signature mismatch: "
+            f"{[(x.name, x.type, tuple(x.shape)) for x in inputs]!r}",
+        )
+    if not all(_check_tensor(out, nm, shp) for out, (nm, shp) in zip(outputs, out_specs)):
+        raise DanksV5LoaderError(
+            "MODEL_CHECKPOINT_INVALID",
+            "ONNX dual_native_s1 output signature mismatch: "
+            f"{[(x.name, x.type, tuple(x.shape)) for x in outputs]!r}",
+        )
+
+
+def _probe_onnx_dual_native_s1_session(session: Any) -> None:
+    """Probe both singleton (B=1, N=1) and batched (B=2, N=2) dynamic shapes on load."""
+    import numpy as np
+
+    for bsz, n_probe, l_hist in ((1, 1, 1), (2, 2, 4)):
+        state = np.zeros((bsz, STATE_DIM), dtype=np.float32)
+        state[:, STATE_OFFSET_LEVEL_OH] = 1.0
+        history = np.zeros((bsz, l_hist, HISTORY_DIM), dtype=np.float32)
+        actions = np.zeros((bsz, n_probe, ACTION_DIM), dtype=np.float32)
+        for row in range(n_probe):
+            actions[:, row, ACTION_OFFSET_KIND_OH + row] = 1.0
+        mask = np.ones((bsz, n_probe), dtype=np.float32)
+        feed = {
+            "state_vec": state,
+            "history_seq": history,
+            "flat_actions": actions,
+            "action_mask": mask,
+            "partner_state": np.zeros((bsz, PARTNER_STATE_DIM), dtype=np.float32),
+            "action_synergy": np.zeros((bsz, n_probe, PARTNER_SYNERGY_DIM), dtype=np.float32),
+            "dual_phys_state": np.zeros((bsz, DUAL_NATIVE_STATE_DIM), dtype=np.float32),
+            "dual_phys_action": np.zeros((bsz, n_probe, DUAL_NATIVE_ACTION_DIM), dtype=np.float32),
+            "phys_v3_state": np.zeros((bsz, PHYS_V3_STATE_DIM), dtype=np.float32),
+            "phys_v3_action": np.zeros((bsz, n_probe, PHYS_V3_ACTION_DIM), dtype=np.float32),
+        }
+        try:
+            o_sc, o_q, o_own, o_th = session.run(
+                ["b05_total_scores", "q_ev", "m2_owner_probs_54", "m2_threat_probs_14"],
+                feed,
+            )
+        except Exception as exc:
+            raise DanksV5LoaderError(
+                "MODEL_CHECKPOINT_INVALID",
+                "ONNX dual_native_s1 probe forward failed",
+            ) from exc
+        sc_a = np.asarray(o_sc, dtype=np.float32)
+        q_a = np.asarray(o_q, dtype=np.float32)
+        own_a = np.asarray(o_own, dtype=np.float32)
+        th_a = np.asarray(o_th, dtype=np.float32)
+        if (
+            sc_a.shape != (bsz, n_probe)
+            or q_a.shape != (bsz, n_probe)
+            or own_a.shape != (bsz, CARD_DIM)
+            or th_a.shape != (bsz, BELIEF_THREAT_DIM)
+            or not bool(np.isfinite(sc_a).all())
+            or not bool(np.isfinite(q_a).all())
+            or not bool(np.isfinite(own_a).all())
+            or not bool(np.isfinite(th_a).all())
+        ):
+            raise DanksV5LoaderError(
+                "MODEL_WEIGHTS_INVALID",
+                "ONNX dual_native_s1 probe produced invalid outputs",
+            )
+
+
+@dataclass(frozen=True)
+class S1HardwareProfile:
+    """Resolved CPU execution & stopwatch fuse profile for ``danks.v5.dual_native_s1.v1``."""
+
+    backend: str = "cpu_ort"
+    actual_device: str = "cpu"
+    m_worlds_4p: int = 6
+    device_reason: str = "cpu_ort_s1_m6"
+    device_evidence: str = "danks.v5.dual_native_s1.cpu.m6"
+    startup_cpu_ms: float | None = None
+    total_ram_gb: float | None = None
+    free_lead_soft_fuse_ms: float = DEFAULT_S1_FREE_LEAD_SOFT_FUSE_MS
+    free_lead_hard_fuse_ms: float = DEFAULT_S1_FREE_LEAD_HARD_FUSE_MS
+    follow_soft_fuse_ms: float = DEFAULT_S1_FOLLOW_SOFT_FUSE_MS
+    follow_hard_fuse_ms: float = DEFAULT_S1_FOLLOW_HARD_FUSE_MS
+    slow_cpu_adapted: bool = False
+    slow_cpu_reason: str = ""
+
+
+def detect_s1_hardware_profile(
+    *,
+    session: Any,
+    bench_budget_s: float = 0.20,
+    run_bench: bool = True,
+) -> S1HardwareProfile:
+    """Classify normal vs slow CPU for S1 stopwatch fuses (keeps UI click margin on desktop)."""
+    import numpy as np
+
+    slow_cpu_threshold = _resolve_slow_cpu_bench_threshold()
+    slow_ram_threshold = _resolve_slow_cpu_ram_threshold()
+    ram_gb = _detect_total_ram_gb()
+    cpu_ms: float | None = None
+
+    if run_bench and session is not None and callable(getattr(session, "run", None)):
+        bsz, n_act, l_hist = 8, 24, 48
+        state = np.zeros((bsz, STATE_DIM), dtype=np.float32)
+        state[:, STATE_OFFSET_LEVEL_OH] = 1.0
+        history = np.zeros((bsz, l_hist, HISTORY_DIM), dtype=np.float32)
+        actions = np.zeros((bsz, n_act, ACTION_DIM), dtype=np.float32)
+        actions[:, :, ACTION_OFFSET_KIND_OH + 1] = 1.0
+        feed = {
+            "state_vec": state,
+            "history_seq": history,
+            "flat_actions": actions,
+            "action_mask": np.ones((bsz, n_act), dtype=np.float32),
+            "partner_state": np.zeros((bsz, PARTNER_STATE_DIM), dtype=np.float32),
+            "action_synergy": np.zeros((bsz, n_act, PARTNER_SYNERGY_DIM), dtype=np.float32),
+            "dual_phys_state": np.zeros((bsz, DUAL_NATIVE_STATE_DIM), dtype=np.float32),
+            "dual_phys_action": np.zeros((bsz, n_act, DUAL_NATIVE_ACTION_DIM), dtype=np.float32),
+            "phys_v3_state": np.zeros((bsz, PHYS_V3_STATE_DIM), dtype=np.float32),
+            "phys_v3_action": np.zeros((bsz, n_act, PHYS_V3_ACTION_DIM), dtype=np.float32),
+        }
+        try:
+            session.run(["b05_total_scores", "q_ev", "m2_owner_probs_54", "m2_threat_probs_14"], feed)
+            times: list[float] = []
+            t_b0 = time.perf_counter()
+            while len(times) < 2 or (len(times) < 4 and (time.perf_counter() - t_b0) < bench_budget_s):
+                tc = time.perf_counter()
+                session.run(["b05_total_scores", "q_ev", "m2_owner_probs_54", "m2_threat_probs_14"], feed)
+                times.append((time.perf_counter() - tc) * 1000.0)
+            med = float(np.median(times))
+            if math.isfinite(med) and med > 0.0:
+                cpu_ms = med
+        except Exception:
+            cpu_ms = None
+
+    slow_by_bench = bool(cpu_ms is not None and float(cpu_ms) >= slow_cpu_threshold)
+    slow_by_ram = bool(ram_gb is not None and slow_ram_threshold > 0.0 and float(ram_gb) <= slow_ram_threshold)
+    is_slow = bool(slow_by_bench or slow_by_ram)
+    if slow_by_ram and slow_by_bench:
+        slow_reason = "low_ram_and_slow_bench"
+    elif slow_by_ram:
+        slow_reason = "low_ram_le_10gb"
+    elif slow_by_bench:
+        slow_reason = "slow_bench_b8"
+    else:
+        slow_reason = ""
+    if is_slow:
+        return S1HardwareProfile(
+            startup_cpu_ms=(round(float(cpu_ms), 2) if cpu_ms is not None else None),
+            total_ram_gb=(round(float(ram_gb), 2) if ram_gb is not None else None),
+            free_lead_soft_fuse_ms=SLOW_CPU_S1_FREE_LEAD_SOFT_FUSE_MS,
+            free_lead_hard_fuse_ms=SLOW_CPU_S1_FREE_LEAD_HARD_FUSE_MS,
+            follow_soft_fuse_ms=SLOW_CPU_S1_FOLLOW_SOFT_FUSE_MS,
+            follow_hard_fuse_ms=SLOW_CPU_S1_FOLLOW_HARD_FUSE_MS,
+            slow_cpu_adapted=True,
+            slow_cpu_reason=slow_reason,
+            device_evidence="danks.v5.dual_native_s1.cpu.m6.slow_cpu",
+        )
+    return S1HardwareProfile(
+        startup_cpu_ms=(round(float(cpu_ms), 2) if cpu_ms is not None else None),
+        total_ram_gb=(round(float(ram_gb), 2) if ram_gb is not None else None),
+    )
+
+
+class OnnxDanKSv5DualNativeS1Model:
+    """Pure-ONNX runtime wrapper for single-graph merged ``HQ1 + B05 + S1`` (zero PyTorch)."""
+
+    def __init__(
+        self,
+        *,
+        session: Any,
+        checkpoint_sha256: str,
+        metadata: dict[str, str],
+        hardware_profile: S1HardwareProfile,
+        native_mod: Any | None,
+        q15m_mod: Any | None,
+        runtime_version: str = "",
+        intra_op_num_threads: int = DEFAULT_S1_INTRA_OP_THREADS,
+        deal_ts_tolerance_sec: float = DEFAULT_DEAL_TS_TOLERANCE_SEC,
+        allow_suffix_reconcile: bool = True,
+    ) -> None:
+        from .vendor.s1_engine import OrtDualNativeS1Engine
+
+        self._session = session
+        self._native_mod = native_mod
+        self._q15m_mod = q15m_mod
+        self.checkpoint_sha256 = checkpoint_sha256
+        self.metadata = dict(metadata)
+        self.hardware_profile = hardware_profile
+        self.runtime_version = runtime_version
+        self.intra_op_num_threads = int(intra_op_num_threads)
+        self.engine = OrtDualNativeS1Engine(
+            session,
+            cpp_mod=native_mod,
+            q15m_mod=q15m_mod,
+            deal_ts_tolerance_sec=float(deal_ts_tolerance_sec),
+            allow_suffix_reconcile=bool(allow_suffix_reconcile),
+        )
+        self.last_decision_meta: dict[str, Any] = {}
+
+    @property
+    def native_available(self) -> bool:
+        return self._native_mod is not None and self._q15m_mod is not None
+
+    def decide_turn(
+        self,
+        *,
+        my_seat_cw: int,
+        level_label: str,
+        hand_labels: Sequence[str],
+        public_counts_rel: Sequence[int],
+        played_rel_4x54: Any,
+        current_kind: str | None,
+        current_rank: str | None,
+        current_size: int,
+        current_cards: Sequence[str] | None,
+        last_player_rel: int | None,
+        history_events: Sequence[dict[str, Any]],
+        canonical_actions: Sequence[Any],
+        first_finisher_rel: int = -1,
+        partner_obs: Any | None = None,
+        local_match_id: str | None = None,
+        local_first_seat_cw: int | None = None,
+        local_deal_ts: float | None = None,
+        soft_fuse_ms: float | None = None,
+        hard_fuse_ms: float | None = None,
+        enable_search: bool = True,
+        seed_base: int | None = None,
+    ) -> Any:
+        is_free = current_kind is None
+        eff_hard = (
+            float(self.hardware_profile.free_lead_hard_fuse_ms if is_free else self.hardware_profile.follow_hard_fuse_ms)
+            if hard_fuse_ms is None
+            else float(hard_fuse_ms)
+        )
+        eff_soft = (
+            float(self.hardware_profile.free_lead_soft_fuse_ms if is_free else self.hardware_profile.follow_soft_fuse_ms)
+            if soft_fuse_ms is None
+            else float(soft_fuse_ms)
+        )
+        decision = self.engine.decide_turn(
+            my_seat_cw=my_seat_cw,
+            level_label=level_label,
+            hand_labels=hand_labels,
+            public_counts_rel=public_counts_rel,
+            played_rel_4x54=played_rel_4x54,
+            current_kind=current_kind,
+            current_rank=current_rank,
+            current_size=current_size,
+            current_cards=current_cards,
+            last_player_rel=last_player_rel,
+            history_events=history_events,
+            canonical_actions=canonical_actions,
+            first_finisher_rel=first_finisher_rel,
+            partner_obs=partner_obs,
+            local_match_id=local_match_id,
+            local_first_seat_cw=local_first_seat_cw,
+            local_deal_ts=local_deal_ts,
+            soft_fuse_ms=eff_soft,
+            hard_fuse_ms=eff_hard,
+            enable_search=enable_search,
+            seed_base=seed_base,
+        )
+        meta: dict[str, Any] = {
+            "route": str(decision.route),
+            "gate_kind": str(decision.gate_kind),
+            "use_shared_model": bool(decision.use_shared_model),
+            "partner_reason": str(decision.partner_reason),
+            "partner_reconciled": bool(decision.partner_reconciled),
+            "search_triggered": bool(decision.search_triggered),
+            "search_overridden": bool(decision.search_overridden),
+            "soft_fuse_tripped": bool(decision.soft_fuse_tripped),
+            "hard_fuse_tripped": bool(decision.hard_fuse_tripped),
+            "wave_cap_tripped": bool(decision.wave_cap_tripped),
+            "fuse_tripped": bool(decision.soft_fuse_tripped or decision.hard_fuse_tripped),
+            "rollouts": max(0, int(decision.rollout_branches)),
+            "ort_calls": max(0, int(decision.ort_calls)),
+            "m_worlds_4p": max(0, int(self.hardware_profile.m_worlds_4p)),
+            "decision_backend": str(decision.backend or "cpu"),
+        }
+        if decision.fast_table_ok is not None:
+            meta["fast_table_ok"] = bool(decision.fast_table_ok)
+        if decision.fast_table_fail_code:
+            meta["fast_table_fail_code"] = str(decision.fast_table_fail_code)
+        self.last_decision_meta = meta
+        return decision
+
+
+def load_onnx_v5_dual_native_s1_model(
+    model_path: str | Path,
+    *,
+    expected_sha256: str,
+    requested_device: str = "cpu",
+    threads: int | None = None,
+    load_native: bool = True,
+    run_hw_bench: bool = True,
+) -> OnnxDanKSv5DualNativeS1Model:
+    """Strictly verify and load single-graph merged ``HQ1 + B05 + S1`` FP32 ONNX in memory."""
+    if requested_device not in ("auto", "cpu"):
+        raise DanksV5LoaderError(
+            "MODEL_UNAVAILABLE",
+            f"requested device {requested_device!r} is unsupported on CPU-only dual_native_s1 runtime",
+        )
+
+    raw, actual_sha = _read_verified_onnx_bytes(model_path, expected_sha256=expected_sha256)
+
+    try:
+        import onnxruntime as ort
+    except (ImportError, OSError) as exc:
+        raise DanksV5LoaderError(
+            "MODEL_UNAVAILABLE",
+            "onnxruntime CPU runtime is unavailable",
+        ) from exc
+
+    from .vendor import dual_native_schema, schema
+
+    if (
+        schema.SCHEMA_VERSION != SCHEMA_VERSION
+        or schema.SCHEMA_SHA256 != SCHEMA_SHA256
+        or schema.SHARED_SCHEMA_VERSION != SHARED_SCHEMA_VERSION
+        or schema.SHARED_SCHEMA_SHA256 != SHARED_SCHEMA_SHA256
+        or dual_native_schema.DUAL_NATIVE_SCHEMA_VERSION != DUAL_NATIVE_SCHEMA_VERSION
+        or dual_native_schema.DUAL_NATIVE_SCHEMA_SHA256 != DUAL_NATIVE_SCHEMA_SHA256
+        or dual_native_schema.DUAL_NATIVE_STATE_DIM != DUAL_NATIVE_STATE_DIM
+        or dual_native_schema.DUAL_NATIVE_ACTION_DIM != DUAL_NATIVE_ACTION_DIM
+    ):
+        raise DanksV5LoaderError(
+            "MODEL_VERSION_UNSUPPORTED",
+            "vendored danks_v5 dual_native_s1 schema constants diverged from runtime contract",
+        )
+
+    intra_threads = _resolve_s1_intra_op_threads(threads)
+    try:
+        opts = ort.SessionOptions()
+        opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        opts.inter_op_num_threads = 1
+        opts.intra_op_num_threads = intra_threads
+        opts.log_severity_level = 3
+        session = ort.InferenceSession(
+            raw,
+            sess_options=opts,
+            providers=["CPUExecutionProvider"],
+        )
+    except (ImportError, OSError) as exc:
+        raise DanksV5LoaderError(
+            "MODEL_UNAVAILABLE",
+            "onnxruntime CPU provider failed to initialize",
+        ) from exc
+    except Exception as exc:
+        raise DanksV5LoaderError(
+            "MODEL_CHECKPOINT_INVALID",
+            "invalid ONNX dual_native_s1 model payload",
+        ) from exc
+
+    if list(session.get_providers()) != ["CPUExecutionProvider"]:
+        raise DanksV5LoaderError(
+            "MODEL_UNAVAILABLE",
+            f"unexpected ONNX execution providers: {session.get_providers()!r}",
+        )
+
+    try:
+        meta_map = dict(session.get_modelmeta().custom_metadata_map)
+    except Exception as exc:
+        raise DanksV5LoaderError(
+            "MODEL_CHECKPOINT_INVALID",
+            "failed to read ONNX dual_native_s1 custom metadata",
+        ) from exc
+
+    for key, expected_value in EXPECTED_DUAL_NATIVE_S1_METADATA.items():
+        if meta_map.get(key) != expected_value:
+            raise DanksV5LoaderError(
+                "MODEL_VERSION_UNSUPPORTED",
+                f"dual_native_s1 onnx metadata {key}={meta_map.get(key)!r} != expected {expected_value!r}",
+            )
+
+    _validate_ort_dual_native_s1_io_signature(session)
+    _probe_onnx_dual_native_s1_session(session)
+
+    native_mod: Any | None = None
+    q15m_mod: Any | None = None
+    if load_native:
+        from .native_loader import (
+            DanksV5NativeError,
+            load_native_extension,
+            load_q15m_native_extension,
+            native_mode,
+            verify_dual_native_extension,
+        )
+
+        mode = native_mode()
+        try:
+            native_mod = load_native_extension()
+            if native_mod is not None:
+                verify_dual_native_extension(native_mod)
+            q15m_mod = load_q15m_native_extension()
+        except DanksV5NativeError as exc:
+            if mode == "1":
+                raise DanksV5LoaderError("MODEL_UNAVAILABLE", str(exc)) from exc
+            native_mod = None
+            q15m_mod = None
+
+    profile = detect_s1_hardware_profile(session=session, run_bench=run_hw_bench)
+    runtime_version = str(getattr(ort, "__version__", "") or "")
+    return OnnxDanKSv5DualNativeS1Model(
+        session=session,
+        checkpoint_sha256=actual_sha,
+        metadata=meta_map,
+        hardware_profile=profile,
+        native_mod=native_mod,
+        q15m_mod=q15m_mod,
+        runtime_version=runtime_version,
+        intra_op_num_threads=intra_threads,
+    )
+
+
 __all__ = [
     "ACTION_DIM",
     "ACTION_KIND_DIM",
@@ -1811,6 +2335,15 @@ __all__ = [
     "DEFAULT_FOLLOW_HARD_FUSE_MS",
     "DEFAULT_FREE_LEAD_HARD_FUSE_MS",
     "DEFAULT_INTRA_OP_THREADS",
+    "DEFAULT_S1_FOLLOW_HARD_FUSE_MS",
+    "DEFAULT_S1_FOLLOW_SOFT_FUSE_MS",
+    "DEFAULT_S1_FREE_LEAD_HARD_FUSE_MS",
+    "DEFAULT_S1_FREE_LEAD_SOFT_FUSE_MS",
+    "DEFAULT_S1_INTRA_OP_THREADS",
+    "DUAL_NATIVE_ACTION_DIM",
+    "DUAL_NATIVE_SCHEMA_SHA256",
+    "DUAL_NATIVE_SCHEMA_VERSION",
+    "DUAL_NATIVE_STATE_DIM",
     "SLOW_CPU_BENCH_B8_MS_THRESHOLD",
     "SLOW_CPU_BENCH_ENV",
     "SLOW_CPU_BLADE_ARM",
@@ -1818,8 +2351,13 @@ __all__ = [
     "SLOW_CPU_FREE_LEAD_HARD_FUSE_MS",
     "SLOW_CPU_RAM_ENV",
     "SLOW_CPU_RAM_GB_THRESHOLD",
+    "SLOW_CPU_S1_FOLLOW_HARD_FUSE_MS",
+    "SLOW_CPU_S1_FOLLOW_SOFT_FUSE_MS",
+    "SLOW_CPU_S1_FREE_LEAD_HARD_FUSE_MS",
+    "SLOW_CPU_S1_FREE_LEAD_SOFT_FUSE_MS",
     "DanksV5LoaderError",
     "DualBladeDecision",
+    "EXPECTED_DUAL_NATIVE_S1_METADATA",
     "EXPECTED_DUAL_SHARED_BATCHED_METADATA",
     "EXPECTED_ENEMY_BATCHED_METADATA",
     "EXPECTED_SEMANTIC_METADATA",
@@ -1827,10 +2365,14 @@ __all__ = [
     "HISTORY_LEN",
     "MAX_ONNX_V5_MODEL_BYTES",
     "OnnxDanKSv5DualBladeModel",
+    "OnnxDanKSv5DualNativeS1Model",
     "OnnxDanKSv5Model",
     "PARTNER_BELIEF_GT_DIM",
     "PARTNER_STATE_DIM",
     "PARTNER_SYNERGY_DIM",
+    "PHYS_V3_ACTION_DIM",
+    "PHYS_V3_STATE_DIM",
+    "S1HardwareProfile",
     "SCHEMA_SHA256",
     "SCHEMA_VERSION",
     "SHARED_SCHEMA_SHA256",
@@ -1838,6 +2380,8 @@ __all__ = [
     "STATE_DIM",
     "THREADS_ENV",
     "detect_blade_hardware_profile",
+    "detect_s1_hardware_profile",
+    "load_onnx_v5_dual_native_s1_model",
     "load_onnx_v5_dual_shared_blade_model",
     "load_onnx_v5_model",
     "verify_v5_vendor_manifest",

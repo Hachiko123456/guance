@@ -21,6 +21,11 @@ def main() -> int:
         help="run a bounded no-network Qt/QML startup smoke for package acceptance",
     )
     parser.add_argument("--smoke-report", default="")
+    parser.add_argument(
+        "--self-test-model", action="store_true",
+        help="run headless end-to-end model & runtime self-test via real --model-worker",
+    )
+    parser.add_argument("--self-test-report", default="")
     parser.add_argument("--hand-review-replay", metavar="MANIFEST")
     parser.add_argument("--hand-review-report", metavar="JSON")
     parser.add_argument("--rematch-audit", metavar="MANIFEST")
@@ -45,6 +50,14 @@ def main() -> int:
         from guance.infrastructure.model.worker import run
         return run(args.model_bundle or args.weights, args.threads,
                    requested_device=args.device)
+    if args.self_test_model:
+        from guance.model_self_test import run_model_self_test
+        return run_model_self_test(
+            bundle_override=(args.model_bundle or args.weights or None),
+            threads=max(args.threads, 4),
+            requested_device=args.device,
+            report_path=(args.self_test_report or None),
+        )
     if args.case_batch or args.case_batch_report:
         if not args.case_batch or not args.case_batch_report or len(args.case_batch) > 8:
             parser.error("provide one to eight --case-batch ZIP files and a --case-batch-report")

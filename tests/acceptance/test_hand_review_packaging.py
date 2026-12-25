@@ -970,3 +970,378 @@ def test_validate_hand_review_pyz_modules_checks_required_hidden_modules(tmp_pat
 
     present_toc["win32timezone"] = (0, 0, 0)
     build.validate_hand_review_pyz_modules(fake_exe)
+
+
+def _install_fake_winreg(monkeypatch, entries: dict[tuple[int, str], dict[str, str]], *, always_fail: bool = False):
+    import types
+
+    class _FakeKey:
+        def __init__(self, values: dict[str, str]):
+            self._values = values
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    fake_winreg = types.SimpleNamespace(
+        HKEY_LOCAL_MACHINE=1,
+        HKEY_CURRENT_USER=2,
+        KEY_READ=131097,
+    )
+
+    def _open_key(hive, subkey, _reserved=0, _access=0):
+        if always_fail or (hive, subkey) not in entries:
+            raise OSError("missing registry key")
+        return _FakeKey(entries[(hive, subkey)])
+
+    def _query_value_ex(key, value_name):
+        if value_name not in key._values:
+            raise OSError("missing registry value")
+        return key._values[value_name], 1
+
+    fake_winreg.OpenKey = _open_key
+    fake_winreg.QueryValueEx = _query_value_ex
+    monkeypatch.setitem(sys.modules, "winreg", fake_winreg)
+    return fake_winreg
+
+
+def test_find_7z_executable_winreg_fallback_and_errors(tmp_path, monkeypatch):
+    custom_dir = tmp_path / "Custom7Zip"
+    custom_dir.mkdir()
+    custom_exe = custom_dir / "7z.exe"
+    custom_exe.write_bytes(b"MZ")
+
+    monkeypatch.setattr(build.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(build.os, "name", "nt")
+    orig_is_file = Path.is_file
+    monkeypatch.setattr(
+        Path,
+        "is_file",
+        lambda self: False if "Program Files" in str(self) else orig_is_file(self),
+    )
+
+    _install_fake_winreg(
+        monkeypatch,
+        {(2, r"SOFTWARE\7-Zip"): {"Path64": str(custom_dir)}},
+    )
+    assert build._find_7z_executable() == str(custom_exe)
+
+    _install_fake_winreg(monkeypatch, {}, always_fail=True)
+    assert build._find_7z_executable() is None
+
+
+def test_create_distribution_archive_mixed_onnx_fast_and_invalid_level(tmp_path, monkeypatch):
+    pkg = tmp_path / "Guance"
+    nested = pkg / "_internal" / "data" / "models" / "catalog" / "demo" / "weights"
+    nested.mkdir(parents=True)
+    files = {
+        "Guance.exe": b"guance-exe-payload-" * 512,
+        "top.onnx": b"top-onnx-" + bytes(range(256)) * 12,
+        "_internal/data.bin": b"misc-data-" * 256,
+        "_internal/data/models/catalog/demo/weights/model.onnx": b"nested-onnx-" + bytes(range(256)) * 20,
+        "_internal/data/models/catalog/demo/weights/UPPER.ONNX": b"upper-onnx-" + bytes(range(256)) * 6,
+    }
+    for rel, content in files.items():
+        (pkg / rel).write_bytes(content)
+
+    with pytest.raises(ValueError, match="unsupported distribution archive level"):
+        build.create_distribution_archive(
+            pkg, tmp_path / "out" / "bad.7z", fmt="7z", archive_level="bogus",
+        )
+
+    archive_fast = tmp_path / "out" / "Guance-mixed-fast.7z"
+    info_fast = build.create_distribution_archive(
+        pkg, archive_fast, fmt="7z", archive_level="fast",
+    )
+    assert archive_fast.is_file()
+    assert info_fast["archive_level"] == "fast"
+    assert Path(info_fast["sha256_file"]).read_text(encoding="utf-8") == (
+        f"{info_fast['sha256']}  {archive_fast.name}\n"
+    )
+    if info_fast["backend"] == "7z-cli":
+        sevenz = build._find_7z_executable()
+        assert sevenz is not None
+        listing = subprocess.run(
+            [sevenz, "l", "-slt", str(archive_fast)],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        current_path = None
+        methods: dict[str, str] = {}
+        for line in listing.splitlines():
+            if line.startswith("Path = "):
+                current_path = line.removeprefix("Path = ").replace("\\", "/")
+            elif line.startswith("Method = ") and current_path:
+                methods[current_path] = line.removeprefix("Method = ")
+        for rel in files:
+            key = f"Guance/{rel}"
+            assert key in methods
+            if rel.lower().endswith(".onnx"):
+                assert methods[key] == "Copy", (key, methods[key])
+            else:
+                assert "LZMA2" in methods[key], (key, methods[key])
+
+    py7zr = pytest.importorskip("py7zr")
+    extract_dir = tmp_path / "extracted_mixed"
+    with py7zr.SevenZipFile(archive_fast, "r") as sz:
+        sz.extractall(path=extract_dir)
+    for rel, content in files.items():
+        assert (extract_dir / "Guance" / rel).read_bytes() == content
+
+    # Verify CLI invocation strategy for balanced (two-step), ultra (single-step), and non-mixed (single-step)
+    recorded_cmds: list[list[str]] = []
+
+    def _fake_run(cmd, **_kwargs):
+        recorded_cmds.append(list(cmd))
+        if cmd[1] == "a":
+            Path(cmd[cmd.index("-y") + 1]).write_bytes(b"fake-7z")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(build, "_find_7z_executable", lambda: "fake-7z.exe")
+    monkeypatch.setattr(build.subprocess, "run", _fake_run)
+
+    recorded_cmds.clear()
+    info_bal = build.create_distribution_archive(pkg, tmp_path / "out" / "bal.7z", fmt="7z", archive_level="balanced")
+    assert info_bal["archive_level"] == "balanced"
+    assert len(recorded_cmds) == 3
+    assert "-mx=3" in recorded_cmds[0] and "-mmt=on" in recorded_cmds[0] and "-ms=16m" in recorded_cmds[0]
+    assert "-xr!*.onnx" in recorded_cmds[0]
+    assert "-mx=0" in recorded_cmds[1] and r"-ir!Guance\*.onnx" in recorded_cmds[1]
+    assert recorded_cmds[2][1] == "t"
+
+    recorded_cmds.clear()
+    info_ultra = build.create_distribution_archive(pkg, tmp_path / "out" / "ultra.7z", fmt="7z", archive_level="ultra")
+    assert info_ultra["archive_level"] == "ultra"
+    assert len(recorded_cmds) == 2
+    assert "-mx=9" in recorded_cmds[0] and "-mmt=on" in recorded_cmds[0] and "-ms=on" in recorded_cmds[0]
+    assert recorded_cmds[1][1] == "t"
+
+    only_txt = tmp_path / "OnlyTxt"
+    only_txt.mkdir()
+    (only_txt / "readme.txt").write_text("hi", encoding="utf-8")
+    recorded_cmds.clear()
+    build.create_distribution_archive(only_txt, tmp_path / "out" / "txt.7z", fmt="7z", archive_level="fast")
+    assert len(recorded_cmds) == 2
+    assert "-mx=1" in recorded_cmds[0] and "-xr!*.onnx" not in recorded_cmds[0]
+
+    only_onnx = tmp_path / "OnlyOnnx"
+    only_onnx.mkdir()
+    (only_onnx / "m.onnx").write_bytes(b"onnx")
+    recorded_cmds.clear()
+    build.create_distribution_archive(only_onnx, tmp_path / "out" / "onnx.7z", fmt="7z", archive_level="fast")
+    assert len(recorded_cmds) == 2
+    assert "-mx=1" in recorded_cmds[0] and "-xr!*.onnx" not in recorded_cmds[0]
+
+
+def test_danks_onnx_sha256_dedup_and_tamper_fail_closed(tmp_path, monkeypatch):
+    import ast
+    from hashlib import sha256
+
+    root = tmp_path / "repo"
+    qml_src = root / "src" / "guance" / "presentation" / "qml"
+    qml_src.mkdir(parents=True)
+    (qml_src / "Main.qml").write_text("// main\n", encoding="utf-8")
+    (qml_src / "SettingsPage.qml").write_text("// settings\n", encoding="utf-8")
+
+    onnx_bundle = _make_danks_catalog_bundle(root / "data/models/catalog/danks-v3-onnx", runtime="onnx")
+    source_onnx = (onnx_bundle / "weights" / "actor.onnx").resolve()
+
+    site, dist_info = _fake_ort_site(tmp_path / "site")
+
+    class _FakeDist:
+        _path = dist_info
+
+        def locate_file(self, path):
+            return site / path
+
+    monkeypatch.setattr(
+        build.metadata,
+        "distribution",
+        lambda name: _FakeDist() if name == "onnxruntime" else (_ for _ in ()).throw(build.metadata.PackageNotFoundError(name)),
+    )
+    inputs = build._danks_onnx_inputs(None)
+
+    package = tmp_path / "Guance"
+    internal = package / "_internal"
+    shutil.copytree(onnx_bundle, internal / "data/models/catalog/danks-v3-onnx")
+    packaged_onnx = (internal / "data/models/catalog/danks-v3-onnx/weights/actor.onnx").resolve()
+    build._install_danks_onnx_runtime(package, inputs)
+
+    (package / "Guance.exe").write_bytes(b"MZ")
+    (internal / "app.ico").write_bytes(b"ICO")
+    shutil.copytree(qml_src, internal / "guance/presentation/qml")
+    for rel in (
+        "PySide6/plugins/platforms/qwindows.dll",
+        "PySide6/plugins/platforms/qoffscreen.dll",
+        *(f"PySide6/{name}" for name in sorted(build.QT_ROOT_DLLS)),
+        "PySide6/qml/QtQuick/qmldir",
+        "PySide6/qml/QtQuick/Controls/qmldir",
+        "PySide6/qml/QtQuick/Controls/qtquickcontrols2plugin.dll",
+        "PySide6/qml/QtQuick/Controls/Basic/qmldir",
+        "PySide6/qml/QtQuick/Controls/Basic/impl/qtquickcontrols2basicstyleimplplugin.dll",
+        "PySide6/qml/QtQuick/Controls/impl/qtquickcontrols2implplugin.dll",
+        "PySide6/qml/QtQuick/Templates/qtquicktemplates2plugin.dll",
+        "PySide6/qml/QtQuick/Layouts/qmldir",
+        "PySide6/qml/QtQuick/Window/qmldir",
+        "PySide6/qml/QtQuick/Dialogs/qmldir",
+        "PySide6/qml/QtQuick/Dialogs/qtquickdialogsplugin.dll",
+        "PySide6/qml/QtQuick/Dialogs/quickimpl/qmldir",
+        "PySide6/qml/QtQuick/Dialogs/quickimpl/qtquickdialogs2quickimplplugin.dll",
+        "PySide6/qml/QtQuick/Controls/Basic/qtquickcontrols2basicstyleplugin.dll",
+        "PySide6/qml/QtQuick/Layouts/qquicklayoutsplugin.dll",
+        "PySide6/qml/QtQuick/Window/quickwindowplugin.dll",
+    ):
+        target = internal / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"stub")
+
+    monkeypatch.setattr(build, "validate_hand_review_package", lambda *_a, **_kw: None)
+    monkeypatch.setattr(build, "validate_hand_review_pyz_modules", lambda *_a, **_kw: None)
+
+    orig_sha256 = build._sha256
+    counts: dict[Path, int] = {}
+
+    def _counting_sha256(path: Path) -> str:
+        resolved = Path(path).resolve()
+        counts[resolved] = counts.get(resolved, 0) + 1
+        return orig_sha256(path)
+
+    monkeypatch.setattr(build, "_sha256", _counting_sha256)
+
+    # Explicit catalog_bundles path: source and packaged .onnx each hashed <= 1 time (exactly 1)
+    counts.clear()
+    build._validate_package(
+        root, package, capture_runtime=False, danks_onnx_inputs=inputs,
+        catalog_bundles=(onnx_bundle,), exclude_legacy_model=True, profile="danks-onnx",
+    )
+    assert counts[source_onnx] == 1
+    assert counts[packaged_onnx] == 1
+
+    # Auto-scan catalog path: source and packaged .onnx each hashed <= 1 time (exactly 1)
+    counts.clear()
+    build._validate_package(
+        root, package, capture_runtime=False, danks_onnx_inputs=inputs,
+        catalog_bundles=(), exclude_legacy_model=True, profile="danks-onnx",
+    )
+    assert counts[source_onnx] == 1
+    assert counts[packaged_onnx] == 1
+
+    # Direct _validate_danks_onnx_bundle (default prevalidated=False) hashes .onnx once
+    counts.clear()
+    build._validate_danks_onnx_bundle(onnx_bundle)
+    assert counts[source_onnx] == 1
+
+    # All 6 tamper scenarios fail closed (source & packaged: .onnx, SHA256SUMS, manifest.json)
+    orig_onnx_bytes = source_onnx.read_bytes()
+    orig_sums_text = (onnx_bundle / "SHA256SUMS").read_text(encoding="utf-8")
+    orig_manifest_text = (onnx_bundle / "manifest.json").read_text(encoding="utf-8")
+    bad_manifest = json.loads(orig_manifest_text)
+    bad_manifest["artifact_sha256"] = "0" * 64
+    bad_manifest_text = json.dumps(bad_manifest)
+    bad_sums_text = f"{'f' * 64}  weights/actor.onnx\n"
+
+    for label, target, original, mutated in (
+        ("src_onnx", source_onnx, orig_onnx_bytes, orig_onnx_bytes + b"!"),
+        ("src_sums", onnx_bundle / "SHA256SUMS", orig_sums_text, bad_sums_text),
+        ("src_manifest", onnx_bundle / "manifest.json", orig_manifest_text, bad_manifest_text),
+        ("pkg_onnx", packaged_onnx, orig_onnx_bytes, orig_onnx_bytes + b"!"),
+        ("pkg_sums", internal / "data/models/catalog/danks-v3-onnx/SHA256SUMS", orig_sums_text, bad_sums_text),
+        ("pkg_manifest", internal / "data/models/catalog/danks-v3-onnx/manifest.json", orig_manifest_text, bad_manifest_text),
+    ):
+        if isinstance(mutated, bytes):
+            target.write_bytes(mutated)
+        else:
+            target.write_text(mutated, encoding="utf-8")
+        try:
+            with pytest.raises(RuntimeError):
+                build._validate_package(
+                    root, package, capture_runtime=False, danks_onnx_inputs=inputs,
+                    catalog_bundles=(onnx_bundle,), exclude_legacy_model=True, profile="danks-onnx",
+                )
+        finally:
+            if isinstance(original, bytes):
+                target.write_bytes(original)
+            else:
+                target.write_text(original, encoding="utf-8")
+
+    # Direct _validate_danks_onnx_bundle also fails closed on all 3 bundle mutations
+    for target, original, mutated in (
+        (source_onnx, orig_onnx_bytes, orig_onnx_bytes + b"!"),
+        (onnx_bundle / "SHA256SUMS", orig_sums_text, bad_sums_text),
+        (onnx_bundle / "manifest.json", orig_manifest_text, bad_manifest_text),
+    ):
+        if isinstance(mutated, bytes):
+            target.write_bytes(mutated)
+        else:
+            target.write_text(mutated, encoding="utf-8")
+        try:
+            with pytest.raises(RuntimeError):
+                build._validate_danks_onnx_bundle(onnx_bundle)
+        finally:
+            if isinstance(original, bytes):
+                target.write_bytes(original)
+            else:
+                target.write_text(original, encoding="utf-8")
+
+    # Guance.spec _validated_bundle_entries hashes main artifact only once and fails closed on mismatch
+    spec_src = (ROOT / "Guance.spec").read_text(encoding="utf-8")
+    spec_ast = ast.parse(spec_src)
+    func_node = next(
+        node for node in spec_ast.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_validated_bundle_entries"
+    )
+    spec_calls = 0
+
+    def _spec_sha256(data: bytes):
+        nonlocal spec_calls
+        spec_calls += 1
+        return sha256(data)
+
+    ns = {
+        "Path": Path,
+        "PurePosixPath": build.PurePosixPath,
+        "json": json,
+        "sha256": _spec_sha256,
+        "_BUNDLE_PROVIDER_RUNTIMES": build.bundle_provider_runtimes("danks-onnx"),
+    }
+    exec(compile(ast.Module(body=[func_node], type_ignores=[]), "Guance.spec", "exec"), ns)
+    ns["_validated_bundle_entries"](onnx_bundle)
+    assert spec_calls == 1
+
+    (onnx_bundle / "SHA256SUMS").write_text(bad_sums_text, encoding="utf-8")
+    try:
+        with pytest.raises(SystemExit, match="model checksum mismatch"):
+            ns["_validated_bundle_entries"](onnx_bundle)
+    finally:
+        (onnx_bundle / "SHA256SUMS").write_text(orig_sums_text, encoding="utf-8")
+
+
+def test_self_test_launcher_bat_and_spec_hidden_import(tmp_path):
+    import ast
+
+    bat = build._write_self_test_launcher(tmp_path)
+    assert bat.name == build.SELF_TEST_BAT_NAME
+    raw = bat.read_bytes()
+    assert not raw.startswith(b"\xef\xbb\xbf"), "Windows .bat must not start with UTF-8 BOM"
+    assert b"\r\n" in raw
+    text = raw.decode("utf-8")
+    assert "chcp 65001" in text
+    assert '"%~dp0Guance.exe" --self-test-model' in text
+    assert "pause" in text
+
+    tree = ast.parse((ROOT / "Guance.spec").read_text(encoding="utf-8"))
+    values = None
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+                getattr(target, "id", None) == "TARGET_HIDDEN_IMPORTS" for target in node.targets):
+            values = ast.literal_eval(node.value)
+    assert values is not None
+    assert "guance.model_self_test" in set(values)
+    assert {
+        "guance.infrastructure.model.danks_v5.vendor.dual_native_schema",
+        "guance.infrastructure.model.danks_v5.vendor.dual_native_features",
+        "guance.infrastructure.model.danks_v5.vendor.s1_guard",
+        "guance.infrastructure.model.danks_v5.vendor.s1_engine",
+        "guance.infrastructure.model.danks_v5.vendor.belief_sir",
+    } <= set(values)

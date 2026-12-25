@@ -3316,7 +3316,10 @@ class GuanceController:
         if isinstance(model, ModelService) and model.status.get("model_status") == "ready":
             meta = model.status.metadata
             caps = meta.capabilities if isinstance(meta.capabilities, Mapping) else {}
-            is_blade = meta.runtime_contract == "danks.v5.dual_shared_blade.v1"
+            is_blade = meta.runtime_contract in (
+                "danks.v5.dual_shared_blade.v1",
+                "danks.v5.dual_native_s1.v1",
+            )
             if is_blade and caps.get("slow_cpu_adapted") is True:
                 return 7.3 if is_free_lead else 6.8
             if is_free_lead:

@@ -34,9 +34,27 @@ from ..selection import is_reparse_point
 NATIVE_MODE_ENV = "GUANCE_DANKS_NATIVE"
 NATIVE_DIR_ENV = "GUANCE_DANKS_NATIVE_DIR"
 EXTENSION_NAME = "_danks_v5_cpp"
+Q15M_EXTENSION_NAME = "_danks_cline_q15m_cpp"
+OPTIONAL_V5_EXTENSIONS: tuple[str, ...] = (EXTENSION_NAME, Q15M_EXTENSION_NAME)
 EXPECTED_ABI = "cp312-win_amd64"
 EXPECTED_SCHEMA_VERSION = "danks_v5_schema_v3"
 EXPECTED_SCHEMA_SHA256 = "8a1edd3c6aa144435dceee3e28a4414e0c1fb32c2aa0f40e8ccdb7210d2df133"
+EXPECTED_DUAL_NATIVE_SCHEMA_VERSION = "danks_v5_dual_native_v2"
+EXPECTED_DUAL_NATIVE_SCHEMA_SHA256 = (
+    "91cd08929d04ae03e39cf81e0e1d239b3652909d1e755dea30bfbdfd997a7914"
+)
+EXPECTED_DUAL_NATIVE_STATE_DIM = 184
+EXPECTED_DUAL_NATIVE_ACTION_DIM = 52
+EXPECTED_PHYS_V3_STATE_DIM = 48
+EXPECTED_PHYS_V3_ACTION_DIM = 28
+
+_REQUIRED_DUAL_NATIVE_EXPORTS: tuple[str, ...] = (
+    "batch_encode_tables",
+    "batch_step_tables",
+    "batch_advance_forced",
+    "encode_dual_native_into",
+    "encode_dual_native_raw_into",
+)
 
 PACKAGE_ROOT = Path(__file__).resolve().parent
 VENDOR_MANIFEST_PATH = PACKAGE_ROOT / "vendor" / "vendor_manifest.json"
@@ -46,9 +64,9 @@ _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 _AUTO_VALUES = frozenset({"", "auto"})
 
 _LOCK = threading.RLock()
-_LOADED_MODULES: dict[tuple[str, str], ModuleType] = {}
+_LOADED_MODULES: dict[tuple[str, str, str], ModuleType] = {}
 _VERIFIED_STATS: dict[str, tuple[int, int, str]] = {}
-_READY_CACHE: dict[tuple[str, str], ModuleType] = {}
+_READY_CACHE: dict[tuple[str, str, str], ModuleType] = {}
 _MANIFEST_CACHE: dict[str, dict[str, Any]] | None = None
 
 
@@ -140,25 +158,30 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _verify_binary(native_dir: Path) -> tuple[Path, str, str, str]:
-    """Verify ABI, reparse safety, presence, size, and SHA-256 of ``_danks_v5_cpp``."""
+def _verify_binary(
+    native_dir: Path,
+    *,
+    ext_name: str = EXTENSION_NAME,
+    expected_schema_sha: str | None = EXPECTED_SCHEMA_SHA256,
+) -> tuple[Path, str, str, str]:
+    """Verify ABI, reparse safety, presence, size, and SHA-256 of one optional DanKS v5 ``.pyd``."""
     if not abi_supported():
         raise DanksV5NativeError(
             "NATIVE_ABI_UNSUPPORTED",
             f"DanKS v5 native extension requires {EXPECTED_ABI} (win32 x64 Python 3.12)",
         )
-    spec = expected_native_specs().get(EXTENSION_NAME)
+    spec = expected_native_specs().get(ext_name)
     if not spec:
         raise DanksV5NativeError(
             "NATIVE_MANIFEST_INCOMPLETE",
-            f"missing manifest spec for native extension {EXTENSION_NAME}",
+            f"missing manifest spec for native extension {ext_name}",
         )
     filename = str(spec.get("filename") or "")
     expected_sha = str(spec.get("sha256") or "")
     expected_bytes = int(spec.get("bytes") or 0)
     expected_abi = str(spec.get("abi") or EXPECTED_ABI)
-    expected_schema_ver = str(spec.get("schema_version") or EXPECTED_SCHEMA_VERSION)
-    expected_schema_sha = str(spec.get("schema_sha256") or EXPECTED_SCHEMA_SHA256)
+    expected_schema_ver = str(spec.get("schema_version") or "")
+    spec_schema_sha = str(spec.get("schema_sha256") or "")
 
     if (
         not filename
@@ -167,11 +190,11 @@ def _verify_binary(native_dir: Path) -> tuple[Path, str, str, str]:
         or len(expected_sha) != 64
         or expected_bytes <= 0
         or expected_abi != EXPECTED_ABI
-        or expected_schema_sha != EXPECTED_SCHEMA_SHA256
+        or (expected_schema_sha is not None and spec_schema_sha != expected_schema_sha)
     ):
         raise DanksV5NativeError(
             "NATIVE_MANIFEST_INVALID",
-            f"invalid manifest spec for native extension {EXTENSION_NAME}",
+            f"invalid manifest spec for native extension {ext_name}",
         )
 
     if native_dir.is_symlink() or is_reparse_point(native_dir):
@@ -219,28 +242,29 @@ def _verify_binary(native_dir: Path) -> tuple[Path, str, str, str]:
             )
         _VERIFIED_STATS[cand_key] = (actual_bytes, stat.st_mtime_ns, actual_sha)
 
-    return candidate, expected_sha, expected_schema_ver, expected_schema_sha
+    return candidate, expected_sha, expected_schema_ver or EXPECTED_SCHEMA_VERSION, spec_schema_sha
 
 
 def _load_pyd_isolated(
+    ext_name: str,
     path: Path,
     expected_sha: str,
     expected_schema_ver: str,
     expected_schema_sha: str,
 ) -> ModuleType:
-    """Load verified ``_danks_v5_cpp`` without polluting ``sys.modules`` and verify exported schema."""
-    cache_key = (str(path), expected_sha)
+    """Load a verified native ``.pyd`` without polluting ``sys.modules`` and verify its contract."""
+    cache_key = (ext_name, str(path), expected_sha)
     with _LOCK:
         cached = _LOADED_MODULES.get(cache_key)
         if cached is not None:
             return cached
-        spec = importlib.util.spec_from_file_location(EXTENSION_NAME, str(path))
+        spec = importlib.util.spec_from_file_location(ext_name, str(path))
         if spec is None or spec.loader is None:
             raise DanksV5NativeError(
                 "NATIVE_LOAD_FAILED",
                 f"cannot create import spec for {path.name}",
             )
-        previous = sys.modules.get(EXTENSION_NAME)
+        previous = sys.modules.get(ext_name)
         try:
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
@@ -251,34 +275,76 @@ def _load_pyd_isolated(
             ) from exc
         finally:
             if previous is None:
-                sys.modules.pop(EXTENSION_NAME, None)
+                sys.modules.pop(ext_name, None)
             else:
-                sys.modules[EXTENSION_NAME] = previous
+                sys.modules[ext_name] = previous
 
-        cpp_ver = getattr(module, "SCHEMA_VERSION", None)
-        cpp_sha = getattr(module, "SCHEMA_SHA256", None)
-        if cpp_ver != expected_schema_ver or cpp_sha != expected_schema_sha:
-            raise DanksV5NativeError(
-                "NATIVE_SCHEMA_MISMATCH",
-                f"native extension schema mismatch: ({cpp_ver!r}, {cpp_sha!r}) != "
-                f"({expected_schema_ver!r}, {expected_schema_sha!r})",
-            )
-        if not hasattr(module, "FastTable"):
-            raise DanksV5NativeError(
-                "NATIVE_SCHEMA_MISMATCH",
-                f"native extension {path.name} missing FastTable export",
-            )
+        if ext_name == EXTENSION_NAME:
+            cpp_ver = getattr(module, "SCHEMA_VERSION", None)
+            cpp_sha = getattr(module, "SCHEMA_SHA256", None)
+            if cpp_ver != expected_schema_ver or cpp_sha != expected_schema_sha:
+                raise DanksV5NativeError(
+                    "NATIVE_SCHEMA_MISMATCH",
+                    f"native extension schema mismatch: ({cpp_ver!r}, {cpp_sha!r}) != "
+                    f"({expected_schema_ver!r}, {expected_schema_sha!r})",
+                )
+            if not hasattr(module, "FastTable"):
+                raise DanksV5NativeError(
+                    "NATIVE_SCHEMA_MISMATCH",
+                    f"native extension {path.name} missing FastTable export",
+                )
+        elif ext_name == Q15M_EXTENSION_NAME:
+            s_dim = getattr(module, "PHYS_V3_STATE_DIM", None)
+            a_dim = getattr(module, "PHYS_V3_ACTION_DIM", None)
+            if s_dim != EXPECTED_PHYS_V3_STATE_DIM or a_dim != EXPECTED_PHYS_V3_ACTION_DIM:
+                raise DanksV5NativeError(
+                    "NATIVE_SCHEMA_MISMATCH",
+                    f"q15m native dims mismatch: ({s_dim!r}, {a_dim!r}) != "
+                    f"({EXPECTED_PHYS_V3_STATE_DIM}, {EXPECTED_PHYS_V3_ACTION_DIM})",
+                )
+            if not callable(getattr(module, "encode_phys_v3_raw_into", None)):
+                raise DanksV5NativeError(
+                    "NATIVE_SCHEMA_MISMATCH",
+                    f"native extension {path.name} missing encode_phys_v3_raw_into export",
+                )
         _LOADED_MODULES[cache_key] = module
         return module
 
 
-def load_native_extension() -> ModuleType | None:
-    """Return the verified ``_danks_v5_cpp`` module or ``None`` according to ``GUANCE_DANKS_NATIVE``."""
+def verify_dual_native_extension(module: ModuleType) -> None:
+    """Verify ``_danks_v5_cpp`` exposes the DualNative v2 schema & S1 batch/raw exports."""
+    dn_ver = getattr(module, "DUAL_NATIVE_SCHEMA_VERSION", None)
+    dn_sha = getattr(module, "DUAL_NATIVE_SCHEMA_SHA256", None)
+    dn_sd = getattr(module, "DUAL_NATIVE_STATE_DIM", None)
+    dn_ad = getattr(module, "DUAL_NATIVE_ACTION_DIM", None)
+    if (
+        dn_ver != EXPECTED_DUAL_NATIVE_SCHEMA_VERSION
+        or dn_sha != EXPECTED_DUAL_NATIVE_SCHEMA_SHA256
+        or dn_sd != EXPECTED_DUAL_NATIVE_STATE_DIM
+        or dn_ad != EXPECTED_DUAL_NATIVE_ACTION_DIM
+    ):
+        raise DanksV5NativeError(
+            "NATIVE_SCHEMA_MISMATCH",
+            f"DualNative C++20 schema mismatch: ({dn_ver!r}, {dn_sha!r}, {dn_sd!r}, {dn_ad!r})",
+        )
+    missing = [name for name in _REQUIRED_DUAL_NATIVE_EXPORTS if not callable(getattr(module, name, None))]
+    if missing:
+        raise DanksV5NativeError(
+            "NATIVE_SCHEMA_MISMATCH",
+            f"_danks_v5_cpp missing DualNative/S1 exports: {missing}",
+        )
+
+
+def _load_optional_extension(
+    ext_name: str,
+    *,
+    expected_schema_sha: str | None,
+) -> ModuleType | None:
     mode = native_mode()
     if mode == "0":
         return None
     raw_dir = os.environ.get(NATIVE_DIR_ENV, "").strip()
-    ready_key = (mode, raw_dir)
+    ready_key = (ext_name, mode, raw_dir)
     cached_ready = _READY_CACHE.get(ready_key)
     if cached_ready is not None:
         return cached_ready
@@ -288,8 +354,12 @@ def load_native_extension() -> ModuleType | None:
             return cached_ready
         native_dir = resolve_native_dir()
         try:
-            path, digest, exp_ver, exp_sha = _verify_binary(native_dir)
-            loaded = _load_pyd_isolated(path, digest, exp_ver, exp_sha)
+            path, digest, exp_ver, exp_sha = _verify_binary(
+                native_dir,
+                ext_name=ext_name,
+                expected_schema_sha=expected_schema_sha,
+            )
+            loaded = _load_pyd_isolated(ext_name, path, digest, exp_ver, exp_sha)
             _READY_CACHE[ready_key] = loaded
             return loaded
         except DanksV5NativeError:
@@ -298,8 +368,17 @@ def load_native_extension() -> ModuleType | None:
             return None
 
 
-def native_status() -> dict[str, Any]:
-    """Return bounded, secret-free diagnostic status of the optional v5 native backend."""
+def load_native_extension() -> ModuleType | None:
+    """Return the verified ``_danks_v5_cpp`` module or ``None`` according to ``GUANCE_DANKS_NATIVE``."""
+    return _load_optional_extension(EXTENSION_NAME, expected_schema_sha=EXPECTED_SCHEMA_SHA256)
+
+
+def load_q15m_native_extension() -> ModuleType | None:
+    """Return the verified ``_danks_cline_q15m_cpp`` module or ``None`` per ``GUANCE_DANKS_NATIVE``."""
+    return _load_optional_extension(Q15M_EXTENSION_NAME, expected_schema_sha=None)
+
+
+def _single_native_status(ext_name: str, *, expected_schema_sha: str | None) -> dict[str, Any]:
     try:
         mode = native_mode()
     except DanksV5NativeError as exc:
@@ -308,25 +387,46 @@ def native_status() -> dict[str, Any]:
         return {"mode": "0", "active": False, "reason": "disabled_by_env"}
     native_dir = resolve_native_dir()
     try:
-        _verify_binary(native_dir)
+        _verify_binary(native_dir, ext_name=ext_name, expected_schema_sha=expected_schema_sha)
     except DanksV5NativeError as exc:
         return {"mode": mode, "active": False, "reason": exc.code}
     return {"mode": mode, "active": True, "reason": "verified"}
 
 
+def native_status() -> dict[str, Any]:
+    """Return bounded, secret-free diagnostic status of the optional v5 native backend."""
+    return _single_native_status(EXTENSION_NAME, expected_schema_sha=EXPECTED_SCHEMA_SHA256)
+
+
+def q15m_native_status() -> dict[str, Any]:
+    """Return bounded, secret-free diagnostic status of the optional q15m phys_v3 native backend."""
+    return _single_native_status(Q15M_EXTENSION_NAME, expected_schema_sha=None)
+
+
 __all__ = [
     "EXPECTED_ABI",
+    "EXPECTED_DUAL_NATIVE_ACTION_DIM",
+    "EXPECTED_DUAL_NATIVE_SCHEMA_SHA256",
+    "EXPECTED_DUAL_NATIVE_SCHEMA_VERSION",
+    "EXPECTED_DUAL_NATIVE_STATE_DIM",
+    "EXPECTED_PHYS_V3_ACTION_DIM",
+    "EXPECTED_PHYS_V3_STATE_DIM",
     "EXPECTED_SCHEMA_SHA256",
     "EXPECTED_SCHEMA_VERSION",
     "EXTENSION_NAME",
     "NATIVE_DIR_ENV",
     "NATIVE_MODE_ENV",
+    "OPTIONAL_V5_EXTENSIONS",
+    "Q15M_EXTENSION_NAME",
     "DanksV5NativeError",
     "abi_supported",
     "expected_native_specs",
     "load_native_extension",
+    "load_q15m_native_extension",
     "native_mode",
     "native_status",
+    "q15m_native_status",
     "reset_loader_cache",
     "resolve_native_dir",
+    "verify_dual_native_extension",
 ]

@@ -114,6 +114,10 @@ def _validated_packaged_catalog_bundle(bundle: Path) -> list[Path]:
         provider == "danks_v5"
         and manifest.get("runtime_contract") == "danks.v5.dual_shared_blade.v1"
     )
+    is_dual_native_s1 = (
+        provider == "danks_v5"
+        and manifest.get("runtime_contract") == "danks.v5.dual_native_s1.v1"
+    )
     companion_rel = (relative.parent / "u0080_batched.onnx").as_posix() if is_dual_shared_blade else None
     belief_rel = (relative.parent / "dual_belief_v2.onnx").as_posix() if is_dual_shared_blade else None
     sums = bundle / "SHA256SUMS"
@@ -150,7 +154,7 @@ def _validated_packaged_catalog_bundle(bundle: Path) -> list[Path]:
         except (OSError, UnicodeError):
             return []
         allowed.add(sums.resolve())
-    elif is_dual_shared_blade:
+    elif is_dual_shared_blade or is_dual_native_s1:
         return []
     extras = [path for path in bundle.rglob("*")
               if path.is_file() and path.resolve() not in allowed]

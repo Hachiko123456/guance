@@ -52,6 +52,7 @@ DANKS_V5_RUNTIME_CONTRACT = "danks.v5.onnx.cpu.v1"
 DANKS_V5_FACTS_CONTRACT = "danks.declared-facts.v1"
 DANKS_V5_DUAL_SHARED_BLADE_CONTRACT = "danks.v5.dual_shared_blade.v1"
 DANKS_V5_DUAL_SHARED_COMPANION_REL = "weights/u0080_batched.onnx"
+DANKS_V5_DUAL_NATIVE_S1_CONTRACT = "danks.v5.dual_native_s1.v1"
 DANKS_V5_INPUT_CONTRACT = PUBLIC_GAME_CONTRACT
 DANKS_V5_SCORE_KIND = "danks_v5_policy_logit"
 DANKS_V5_RULES_VERSION = "danks.gd-rules.c618f537.v1"
@@ -61,6 +62,7 @@ DANKS_V5_ENCODING_VERSION = "danks_v5_schema_v3"
 DANKS_V5_ALGORITHM = "danks-v5-full-action-set"
 DANKS_V5_ARCHITECTURE = "DanKSv5Net-v50"
 DANKS_V5_DUAL_ARCHITECTURE = "DanKSv5Net-v50-dual-shared"
+DANKS_V5_DUAL_NATIVE_S1_ARCHITECTURE = "DualNativeQ15MNet-hq1-b05-s1"
 DANKS_V5_ALLOWED_CLASSIFICATIONS = frozenset({"experimental", "evaluation_only"})
 DANKS_V5_EXPECTED_READINESS = {
     "experimental": True,
@@ -71,6 +73,7 @@ _ALLOWED_RUNTIME_CONTRACTS = frozenset({
     DANKS_V5_RUNTIME_CONTRACT,
     DANKS_V5_FACTS_CONTRACT,
     DANKS_V5_DUAL_SHARED_BLADE_CONTRACT,
+    DANKS_V5_DUAL_NATIVE_S1_CONTRACT,
 })
 
 _LOADER_ERROR_MAP: dict[str, str] = {
@@ -270,8 +273,12 @@ class DanksV5Advisor:
         return self.bundle.manifest.runtime_contract == DANKS_V5_DUAL_SHARED_BLADE_CONTRACT
 
     @property
+    def is_dual_native_s1(self) -> bool:
+        return self.bundle.manifest.runtime_contract == DANKS_V5_DUAL_NATIVE_S1_CONTRACT
+
+    @property
     def supports_partner_eval_obs(self) -> bool:
-        return self.is_dual_shared_blade
+        return self.is_dual_shared_blade or self.is_dual_native_s1
 
     @property
     def last_decision_meta(self) -> dict[str, Any]:
@@ -285,8 +292,72 @@ class DanksV5Advisor:
             raise ModelBackendError("MODEL_CLOSED")
         manifest = self.bundle.manifest
         sums = _verify_bundle_manifest_and_sums(
-            self.bundle, require_sums=self.is_dual_shared_blade
+            self.bundle,
+            require_sums=self.is_dual_shared_blade or self.is_dual_native_s1,
         )
+
+        if self.is_dual_native_s1:
+            if self._requested_device not in ("auto", "cpu"):
+                raise ModelBackendError("MODEL_UNAVAILABLE")
+            if self._loaded is None:
+                from .onnx_runtime import (
+                    DanksV5LoaderError,
+                    load_onnx_v5_dual_native_s1_model,
+                )
+
+                try:
+                    self._loaded = load_onnx_v5_dual_native_s1_model(
+                        self.bundle.artifact_path,
+                        expected_sha256=manifest.artifact_sha256,
+                        requested_device=self._requested_device,
+                    )
+                except DanksV5LoaderError as exc:
+                    raise ModelBackendError(_map_loader_error(exc.code)) from None
+
+            profile = self._loaded.hardware_profile
+            caps = dict(manifest.capabilities) if isinstance(manifest.capabilities, Mapping) else {}
+            caps["native_available"] = bool(self._loaded.native_available)
+            if bool(getattr(profile, "slow_cpu_adapted", False)):
+                caps["slow_cpu_adapted"] = True
+            slow_reason = str(getattr(profile, "slow_cpu_reason", "") or "")
+            if slow_reason in ("low_ram_le_10gb", "low_ram_and_slow_bench"):
+                caps["slow_cpu_low_ram"] = True
+            if slow_reason in ("slow_bench_b8", "low_ram_and_slow_bench"):
+                caps["slow_cpu_slow_bench"] = True
+            reason_parts = [str(profile.device_reason or "cpu_ort_s1_m6")]
+            if slow_reason:
+                reason_parts.append(slow_reason)
+            if getattr(profile, "total_ram_gb", None) is not None:
+                reason_parts.append(f"ram_{float(profile.total_ram_gb):.1f}gb")
+            if getattr(profile, "startup_cpu_ms", None) is not None:
+                reason_parts.append(f"b8_{float(profile.startup_cpu_ms):.1f}ms")
+            device_reason_token = ".".join(reason_parts)[:128]
+            return ModelMetadata(
+                status="loaded",
+                provider=manifest.provider,
+                backend=manifest.backend,
+                runtime=manifest.runtime,
+                runtime_version=str(getattr(self._loaded, "runtime_version", "") or ""),
+                runtime_contract=DANKS_V5_DUAL_NATIVE_S1_CONTRACT,
+                model_version=manifest.model_version,
+                iteration=0,
+                model_sha256=manifest.artifact_sha256,
+                bundle_fingerprint=manifest.artifact_sha256,
+                score_kind=DANKS_V5_SCORE_KIND,
+                test_only=False,
+                experimental=True,
+                public_self_supported=True,
+                requested_device=self._requested_device,
+                actual_device="cpu",
+                device_fallback=False,
+                device_reason=device_reason_token,
+                device_evidence=profile.device_evidence,
+                input_contract=manifest.input_contract,
+                output_contract=manifest.output_contract,
+                wire_input_contract=PUBLIC_GAME_CONTRACT,
+                wire_output_contract=ADVICE_CONTRACT,
+                capabilities=caps,
+            )
 
         if self.is_dual_shared_blade:
             if self._requested_device not in ("auto", "cpu", "cuda"):
@@ -318,6 +389,7 @@ class DanksV5Advisor:
 
             profile = self._loaded.hardware_profile
             caps = dict(manifest.capabilities) if isinstance(manifest.capabilities, Mapping) else {}
+            caps["native_available"] = bool(self._loaded.native_available)
             if bool(getattr(profile, "slow_cpu_adapted", False)):
                 caps["slow_cpu_adapted"] = True
             slow_reason = str(getattr(profile, "slow_cpu_reason", "") or "")
@@ -414,6 +486,116 @@ class DanksV5Advisor:
             raise ModelBackendError("MODEL_NOT_LOADED")
         started = perf_counter()
         view.validate()
+
+        if self.is_dual_native_s1:
+            from .adapter import (
+                DanksV5AdapterError,
+                declaration_interpretations,
+                partner_eval_wire_to_observation,
+                prepare_v5_dual_turn,
+                validate_danks_history_provenance,
+            )
+            from .onnx_runtime import (
+                DEFAULT_S1_FOLLOW_HARD_FUSE_MS,
+                DEFAULT_S1_FOLLOW_SOFT_FUSE_MS,
+                DEFAULT_S1_FREE_LEAD_HARD_FUSE_MS,
+                DEFAULT_S1_FREE_LEAD_SOFT_FUSE_MS,
+            )
+
+            replay = validate_danks_history_provenance(view, declared_facts)
+            assert declared_facts is not None
+            target_declaration = self._resolve_target(
+                view,
+                declared_facts,
+                declaration_interpretations,
+            )
+            try:
+                dual_turn = prepare_v5_dual_turn(view, target_declaration, declared_facts, replay)
+            except DanksV5AdapterError as exc:
+                if exc.code in ("FOLLOW_TARGET_UNSUPPORTED", "MODEL_INPUT_UNSUPPORTED"):
+                    raise ModelBackendError("MODEL_INPUT_UNSUPPORTED") from None
+                raise ModelBackendError("MODEL_INPUT_INVALID") from None
+
+            partner_obs = partner_eval_wire_to_observation(partner_eval_obs)
+            local_deal_ts = (
+                float(partner_eval_obs.local_deal_ts)
+                if partner_eval_obs is not None and partner_eval_obs.local_deal_ts is not None
+                else None
+            )
+            hw_profile = getattr(self._loaded, "hardware_profile", None)
+            if view.free_lead:
+                soft_fuse_ms = float(getattr(hw_profile, "free_lead_soft_fuse_ms", DEFAULT_S1_FREE_LEAD_SOFT_FUSE_MS))
+                hard_fuse_ms = float(getattr(hw_profile, "free_lead_hard_fuse_ms", DEFAULT_S1_FREE_LEAD_HARD_FUSE_MS))
+            else:
+                soft_fuse_ms = float(getattr(hw_profile, "follow_soft_fuse_ms", DEFAULT_S1_FOLLOW_SOFT_FUSE_MS))
+                hard_fuse_ms = float(getattr(hw_profile, "follow_hard_fuse_ms", DEFAULT_S1_FOLLOW_HARD_FUSE_MS))
+            try:
+                decision = self._loaded.decide_turn(
+                    my_seat_cw=dual_turn.my_seat_cw,
+                    level_label=dual_turn.level_label,
+                    hand_labels=dual_turn.hand_labels,
+                    public_counts_rel=dual_turn.public_counts_rel,
+                    played_rel_4x54=dual_turn.played_rel_4x54,
+                    current_kind=dual_turn.current_kind,
+                    current_rank=dual_turn.current_rank,
+                    current_size=dual_turn.current_size,
+                    current_cards=dual_turn.current_cards,
+                    last_player_rel=dual_turn.last_player_rel,
+                    history_events=dual_turn.history_events,
+                    canonical_actions=dual_turn.canonical_actions,
+                    first_finisher_rel=dual_turn.first_finisher_rel,
+                    partner_obs=partner_obs,
+                    local_match_id=view.game_id,
+                    local_first_seat_cw=dual_turn.first_seat_cw,
+                    local_deal_ts=local_deal_ts,
+                    soft_fuse_ms=soft_fuse_ms,
+                    hard_fuse_ms=hard_fuse_ms,
+                )
+            except Exception:
+                raise ModelBackendError("MODEL_INFERENCE_FAILED") from None
+
+            candidates = self._display_candidates(
+                view,
+                dual_turn.canonical_actions,
+                decision.b05_scores,
+                chosen_idx=decision.action_idx,
+            )
+            s1_meta: dict[str, Any] = {
+                "route": str(decision.route or ""),
+                "gate_kind": str(decision.gate_kind or "none"),
+                "use_shared_model": bool(decision.use_shared_model),
+                "partner_reason": str(decision.partner_reason or ""),
+                "partner_reconciled": bool(decision.partner_reconciled),
+                "search_triggered": bool(decision.search_triggered),
+                "search_overridden": bool(decision.search_overridden),
+                "soft_fuse_tripped": bool(decision.soft_fuse_tripped),
+                "hard_fuse_tripped": bool(decision.hard_fuse_tripped),
+                "wave_cap_tripped": bool(decision.wave_cap_tripped),
+                "fuse_tripped": bool(decision.soft_fuse_tripped or decision.hard_fuse_tripped),
+                "rollouts": max(0, int(decision.rollout_branches)),
+                "ort_calls": max(0, int(decision.ort_calls)),
+                "m_worlds_4p": max(0, int(getattr(hw_profile, "m_worlds_4p", 6))),
+                "decision_backend": str(decision.backend or "cpu"),
+            }
+            if decision.fast_table_ok is not None:
+                s1_meta["fast_table_ok"] = bool(decision.fast_table_ok)
+            if decision.fast_table_fail_code:
+                s1_meta["fast_table_fail_code"] = str(decision.fast_table_fail_code)
+            result = CanonicalAdviceResult(
+                view.session_id,
+                view.game_id,
+                view.state_version,
+                request_id,
+                candidates=candidates,
+                elapsed_ms=(perf_counter() - started) * 1000.0,
+                model_fingerprint=self.bundle.manifest.artifact_sha256,
+                score_kind=DANKS_V5_SCORE_KIND,
+                metadata=s1_meta,
+                provider=self.bundle.manifest.provider,
+                model_version=self.bundle.manifest.model_version,
+            )
+            validate_advice_for_view(view, result, declared_facts=declared_facts)
+            return result
 
         if self.is_dual_shared_blade:
             from .adapter import (
@@ -722,11 +904,12 @@ class DanksV5Provider(AbstractProviderFactory):
         }
         if any(getattr(manifest, name) != value for name, value in expected.items()):
             raise ModelBackendError("MODEL_VERSION_UNSUPPORTED")
-        allowed_archs = (
-            {DANKS_V5_ARCHITECTURE, DANKS_V5_DUAL_ARCHITECTURE}
-            if manifest.runtime_contract == DANKS_V5_DUAL_SHARED_BLADE_CONTRACT
-            else {DANKS_V5_ARCHITECTURE}
-        )
+        if manifest.runtime_contract == DANKS_V5_DUAL_SHARED_BLADE_CONTRACT:
+            allowed_archs = {DANKS_V5_ARCHITECTURE, DANKS_V5_DUAL_ARCHITECTURE}
+        elif manifest.runtime_contract == DANKS_V5_DUAL_NATIVE_S1_CONTRACT:
+            allowed_archs = {DANKS_V5_DUAL_NATIVE_S1_ARCHITECTURE}
+        else:
+            allowed_archs = {DANKS_V5_ARCHITECTURE}
         if manifest.architecture not in allowed_archs:
             raise ModelBackendError("MODEL_VERSION_UNSUPPORTED")
         validate_danks_v5_claims(manifest)
@@ -994,6 +1177,111 @@ def build_dual_shared_blade_bundle(
     return bundle
 
 
+def build_dual_native_s1_bundle(
+    merged_onnx_path: str | Path,
+    bundle_root: str | Path,
+    *,
+    expected_sha256: str,
+    model_id: str = "danks-v5-hq1-b05-s1-20261225",
+    model_version: str = "danks_v5_dual_native_v2-hq1-b05-s1-20261225",
+    training_version: str = "v5-hq1-b05-s1-merged-fp32",
+    artifact_name: str = "hq1_b05_merged_fp32.onnx",
+) -> ModelBundle:
+    """Materialize a Schema v2 catalog bundle for single-graph merged ``HQ1 + B05 + S1`` ONNX."""
+    source = Path(merged_onnx_path)
+    if source.is_symlink() or is_reparse_point(source):
+        raise ModelBackendError("MODEL_SOURCE_INVALID")
+    if not source.is_file():
+        raise ModelBackendError("ARTIFACT_MISSING")
+    if source.suffix.lower() != ".onnx":
+        raise ModelBackendError("MODEL_SOURCE_INVALID")
+    if not artifact_name.endswith(".onnx") or "/" in artifact_name or "\\" in artifact_name:
+        raise ModelBackendError("ARTIFACT_PATH_INVALID")
+
+    from .onnx_runtime import (
+        DanksV5LoaderError,
+        MAX_ONNX_V5_MODEL_BYTES,
+        load_onnx_v5_dual_native_s1_model,
+    )
+
+    try:
+        source_size = source.stat().st_size
+    except OSError:
+        raise ModelBackendError("ARTIFACT_MISSING") from None
+    if source_size <= 0 or source_size > MAX_ONNX_V5_MODEL_BYTES:
+        raise ModelBackendError("MODEL_LOAD_FAILED")
+
+    digest = sha256_file(source)
+    if digest != expected_sha256:
+        raise ModelBackendError("ARTIFACT_HASH_MISMATCH")
+
+    try:
+        load_onnx_v5_dual_native_s1_model(
+            source,
+            expected_sha256=digest,
+            requested_device="cpu",
+            load_native=False,
+            run_hw_bench=False,
+        )
+    except DanksV5LoaderError as exc:
+        raise ModelBackendError(_map_loader_error(exc.code)) from None
+
+    root = Path(bundle_root)
+    artifact_dir = root / "weights"
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    artifact_rel = f"weights/{artifact_name}"
+    artifact = artifact_dir / artifact_name
+    if not artifact.exists() or sha256_file(artifact) != digest:
+        shutil.copyfile(source, artifact)
+
+    manifest = ModelManifest.from_dict(
+        {
+            "schema_version": 2,
+            "model_id": model_id,
+            "backend": DANKS_V5_BACKEND,
+            "provider": DANKS_V5_PROVIDER,
+            "artifact": artifact_rel,
+            "artifact_format": DANKS_V5_ARTIFACT_FORMAT,
+            "artifact_sha256": digest,
+            "artifact_bytes": source_size,
+            "input_contract": DANKS_V5_INPUT_CONTRACT,
+            "output_contract": ADVICE_CONTRACT,
+            "runtime_contract": DANKS_V5_DUAL_NATIVE_S1_CONTRACT,
+            "model_version": model_version,
+            "training_version": training_version,
+            "rules_version": DANKS_V5_RULES_VERSION,
+            "action_version": DANKS_V5_ACTION_VERSION,
+            "environment_version": DANKS_V5_ENVIRONMENT_VERSION,
+            "encoding_version": DANKS_V5_ENCODING_VERSION,
+            "algorithm": DANKS_V5_ALGORITHM,
+            "architecture": DANKS_V5_DUAL_NATIVE_S1_ARCHITECTURE,
+            "runtime": DANKS_V5_RUNTIME,
+            "classification": "experimental",
+            "readiness": dict(DANKS_V5_EXPECTED_READINESS),
+            "capabilities": {
+                "recommend": True,
+                "top_n": True,
+                "complete_action": False,
+                "next_token_policy": False,
+                "confirmed_decision": False,
+                "beam_search": False,
+                "belief": True,
+                "search": True,
+                "public_plus_self": True,
+            },
+        }
+    )
+    DanksV5Provider().validate(manifest)
+    (root / "SHA256SUMS").write_text(f"{digest} *{artifact_rel}\n", encoding="utf-8")
+    (root / "manifest.json").write_text(
+        json.dumps(manifest.to_dict(), ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    bundle = ModelBundle(manifest, root)
+    bundle.verify()
+    return bundle
+
+
 __all__ = [
     "DANKS_V5_ACTION_VERSION",
     "DANKS_V5_ALGORITHM",
@@ -1002,6 +1290,8 @@ __all__ = [
     "DANKS_V5_ARTIFACT_FORMAT",
     "DANKS_V5_BACKEND",
     "DANKS_V5_DUAL_ARCHITECTURE",
+    "DANKS_V5_DUAL_NATIVE_S1_ARCHITECTURE",
+    "DANKS_V5_DUAL_NATIVE_S1_CONTRACT",
     "DANKS_V5_DUAL_SHARED_BLADE_CONTRACT",
     "DANKS_V5_DUAL_SHARED_COMPANION_REL",
     "DANKS_V5_ENCODING_VERSION",
@@ -1018,6 +1308,7 @@ __all__ = [
     "DanksV5Provider",
     "DanksV5ProviderError",
     "build_bundle",
+    "build_dual_native_s1_bundle",
     "build_dual_shared_blade_bundle",
     "validate_danks_v5_claims",
 ]

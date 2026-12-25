@@ -51,6 +51,7 @@ from guance.infrastructure.model.danks_v4.provider import (
 )
 from guance.infrastructure.model.danks_v4.vendor import schema as v4_schema
 from guance.infrastructure.model.danks_v5.provider import (
+    DANKS_V5_DUAL_NATIVE_S1_CONTRACT,
     DANKS_V5_DUAL_SHARED_BLADE_CONTRACT,
     DANKS_V5_ENCODING_VERSION,
     DANKS_V5_PROVIDER,
@@ -629,15 +630,23 @@ def inspect_onnx_bundle(bundle_path: Path) -> tuple[ExportStepResult, str, str]:
 
     try:
         if provider == DANKS_V5_PROVIDER:
-            if bundle.manifest.runtime_contract == DANKS_V5_DUAL_SHARED_BLADE_CONTRACT:
+            if bundle.manifest.runtime_contract in {
+                DANKS_V5_DUAL_SHARED_BLADE_CONTRACT,
+                DANKS_V5_DUAL_NATIVE_S1_CONTRACT,
+            }:
                 advisor = DanksV5Provider().create(bundle, requested_device="cpu")
                 try:
                     advisor.load()
                 finally:
                     advisor.close()
-                family_label = (
-                    f"DanKS v5 Dual-Shared Blade ONNX ({bundle.manifest.model_version or DANKS_V5_ENCODING_VERSION})"
-                )
+                if bundle.manifest.runtime_contract == DANKS_V5_DUAL_NATIVE_S1_CONTRACT:
+                    family_label = (
+                        f"DanKS v5 Dual-Native S1 ONNX ({bundle.manifest.model_version or DANKS_V5_ENCODING_VERSION})"
+                    )
+                else:
+                    family_label = (
+                        f"DanKS v5 Dual-Shared Blade ONNX ({bundle.manifest.model_version or DANKS_V5_ENCODING_VERSION})"
+                    )
             else:
                 from guance.infrastructure.model.danks_v5.onnx_runtime import load_onnx_v5_model
 
@@ -710,6 +719,9 @@ def resolve_active_onnx_bundle(
     return inspect_onnx_bundle(bundle_dir)
 
 
+ARCHIVE_LEVELS = ("fast", "balanced", "ultra")
+
+
 def _find_7z_cli() -> str | None:
     found = shutil.which("7z") or shutil.which("7za")
     if found:
@@ -720,6 +732,29 @@ def _find_7z_cli() -> str | None:
     ):
         if candidate.is_file():
             return str(candidate)
+    if os.name == "nt":
+        try:
+            import winreg
+        except ImportError:
+            return None
+        for hive, subkey in (
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\7-Zip"),
+            (winreg.HKEY_CURRENT_USER, r"SOFTWARE\7-Zip"),
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\7-Zip"),
+        ):
+            try:
+                with winreg.OpenKey(hive, subkey, 0, winreg.KEY_READ) as key:
+                    for value_name in ("Path64", "Path"):
+                        try:
+                            raw_dir, _ = winreg.QueryValueEx(key, value_name)
+                        except OSError:
+                            continue
+                        if isinstance(raw_dir, str) and raw_dir.strip():
+                            candidate = Path(raw_dir.strip()) / "7z.exe"
+                            if candidate.is_file():
+                                return str(candidate)
+            except OSError:
+                continue
     return None
 
 
@@ -1094,6 +1129,7 @@ def build_release_command(
     capture_backend: str = "go",
     include_legacy_model: bool = False,
     dist_archive: str = "7z",
+    archive_level: str = "balanced",
     dist_output: Path | None = None,
     dist_dir: Path | None = None,
     work_dir: Path | None = None,
@@ -1104,6 +1140,8 @@ def build_release_command(
     python_exe: str = sys.executable,
 ) -> tuple[list[str], Path, Path | None]:
     """构造 scripts/build_release.py 完整参数并返回 (cmd, effective_dist, archive_path)。"""
+    if archive_level not in ARCHIVE_LEVELS:
+        raise PackError(f"不支持的压缩级别：{archive_level!r}（可选：{', '.join(ARCHIVE_LEVELS)}）")
     eff_dist = (dist_dir if dist_dir is not None else root / "release").resolve()
     cmd = [
         python_exe,
@@ -1154,7 +1192,7 @@ def build_release_command(
     if model_hub_preset is not None:
         cmd.extend(["--model-hub-preset", str(Path(model_hub_preset).resolve())])
 
-    cmd.extend(["--dist-archive", dist_archive])
+    cmd.extend(["--dist-archive", dist_archive, "--archive-level", archive_level])
     archive_path: Path | None = None
     if dist_archive != "none":
         archive_path = (
@@ -1521,7 +1559,13 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--dist-archive",
         choices=("7z", "zip", "none"),
         default="7z",
-        help="便携分发压缩包格式（默认 7z 固实 LZMA2）。",
+        help="便携分发压缩包格式（默认 7z 多档并行 LZMA2）。",
+    )
+    parser.add_argument(
+        "--archive-level",
+        choices=ARCHIVE_LEVELS,
+        default="balanced",
+        help="7z 压缩级别（fast 极速 / balanced 均衡默认 / ultra 极限压缩）。",
     )
     parser.add_argument(
         "--dist-output",
@@ -1809,6 +1853,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 capture_backend=args.capture_backend,
                 include_legacy_model=bool(args.include_legacy_model),
                 dist_archive=args.dist_archive,
+                archive_level=args.archive_level,
                 dist_output=args.dist_output,
                 dist_dir=args.dist_dir,
                 work_dir=args.work_dir,
@@ -1883,6 +1928,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     )
                 ),
                 "activate_local": (not use_thin_mode) and (not args.no_activate) and (not args.use_active),
+                "archive_level": args.archive_level,
                 "build_command": build_cmd,
                 "archive_path": str(archive_path) if archive_path is not None else None,
             }
@@ -1971,6 +2017,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise PackError(f"build_release.py 打包失败（exit={build_proc.returncode}）。")
 
         package_dir = eff_dist / "Guance"
+        self_test_bat = package_dir / "自检模型与环境.bat"
+        if not self_test_bat.is_file():
+            from scripts.build_release import _write_self_test_launcher
+
+            _write_self_test_launcher(package_dir)
         dir_bytes, dir_files = _tree_size_and_files(package_dir)
 
         # Step 6: Post-build frozen smoke & ONNX load probe
@@ -2014,6 +2065,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             print("内置模型权重  ：无（瘦包模式，启动自动从云端模型源同步）")
         print(f"绿色版程序    ：{package_dir / 'Guance.exe'}")
+        if self_test_bat.is_file():
+            print(f"副机双击自检  ：{self_test_bat}")
         print(f"绿色版目录大小：{_format_mb(dir_bytes)} ({dir_files} 个文件)")
         if archive_path is not None and archive_path.is_file():
             arc_bytes = archive_path.stat().st_size

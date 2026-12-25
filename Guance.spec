@@ -210,6 +210,12 @@ TARGET_HIDDEN_IMPORTS = [
     "guance.infrastructure.model.danks_v5.vendor.canonical",
     "guance.infrastructure.model.danks_v5.vendor.features",
     "guance.infrastructure.model.danks_v5.vendor.blade_math",
+    "guance.infrastructure.model.danks_v5.vendor.belief_sir",
+    "guance.infrastructure.model.danks_v5.vendor.dual_native_schema",
+    "guance.infrastructure.model.danks_v5.vendor.dual_native_features",
+    "guance.infrastructure.model.danks_v5.vendor.s1_guard",
+    "guance.infrastructure.model.danks_v5.vendor.s1_engine",
+    "guance.model_self_test",
 ]
 hand_review_datas = []
 hand_review_binaries = []
@@ -369,6 +375,10 @@ def _validated_bundle_entries(bundle_root: Path) -> list[tuple[Path, Path]]:
         provider == "danks_v5"
         and manifest.get("runtime_contract") == "danks.v5.dual_shared_blade.v1"
     )
+    is_dual_native_s1 = (
+        provider == "danks_v5"
+        and manifest.get("runtime_contract") == "danks.v5.dual_native_s1.v1"
+    )
     companion_rel = (relative.parent / "u0080_batched.onnx").as_posix() if is_dual_shared_blade else None
     belief_rel = (relative.parent / "dual_belief_v2.onnx").as_posix() if is_dual_shared_blade else None
     sums = bundle_root / "SHA256SUMS"
@@ -390,8 +400,10 @@ def _validated_bundle_entries(bundle_root: Path) -> list[tuple[Path, Path]]:
                 raise SystemExit(f"duplicate model checksum entry: {sums}")
             seen.add(key)
             target = (bundle_root.joinpath(*checksum_path.parts)).resolve()
-            if (not target.is_relative_to(bundle_root.resolve()) or not target.is_file()
-                    or sha256(target.read_bytes()).hexdigest() != parts[0]):
+            if not target.is_relative_to(bundle_root.resolve()) or not target.is_file():
+                raise SystemExit(f"model checksum mismatch: {sums}")
+            target_digest = digest if target == artifact_path else sha256(target.read_bytes()).hexdigest()
+            if target_digest != parts[0]:
                 raise SystemExit(f"model checksum mismatch: {sums}")
             if companion_rel is not None and key == companion_rel:
                 allowed.add(target)
@@ -402,8 +414,8 @@ def _validated_bundle_entries(bundle_root: Path) -> list[tuple[Path, Path]]:
         if companion_rel is not None and companion_rel not in seen:
             raise SystemExit(f"model checksum does not cover companion artifact {companion_rel}: {sums}")
         allowed.add(sums.resolve())
-    elif is_dual_shared_blade:
-        raise SystemExit(f"dual_shared_blade bundle requires SHA256SUMS: {bundle_root}")
+    elif is_dual_shared_blade or is_dual_native_s1:
+        raise SystemExit(f"{manifest.get('runtime_contract')} bundle requires SHA256SUMS: {bundle_root}")
     extras = [path for path in bundle_root.rglob("*") if path.is_file() and path.resolve() not in allowed]
     if extras:
         raise SystemExit(f"unexpected files in model bundle: {[str(path) for path in extras[:4]]}")

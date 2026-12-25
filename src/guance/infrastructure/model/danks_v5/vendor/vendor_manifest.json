@@ -4,6 +4,8 @@
   "schema_sha256": "8a1edd3c6aa144435dceee3e28a4414e0c1fb32c2aa0f40e8ccdb7210d2df133",
   "shared_schema_version": "danks_v5_dual_shared_v1",
   "shared_schema_sha256": "ec55c9d669e254cbfa77f50a95a41925f7c5d4c4041aa12a0f4c3c22ef76ac48",
+  "dual_native_schema_version": "danks_v5_dual_native_v2",
+  "dual_native_schema_sha256": "91cd08929d04ae03e39cf81e0e1d239b3652909d1e755dea30bfbdfd997a7914",
   "import_rewrite": {
     "DanKS_v5.core.": "guance.infrastructure.model.danks_v5.vendor."
   },
@@ -41,16 +43,53 @@
       "vendored_sha256": "48ed976ea92a69773554ef97cc5aecff17c4695f6814a947a4acda243e33ea9c"
     }
   ],
+  "dual_native_s1_files": [
+    {
+      "source_path": "versions/v5/DanKS_v5/core/dual_native_schema.py",
+      "vendored_path": "src/guance/infrastructure/model/danks_v5/vendor/dual_native_schema.py",
+      "original_sha256": "59fa8472865c2f072889ab6a97808f62cac4d42f021683aeb04dfcc15d0a36f4",
+      "vendored_sha256": "08efc5d337c75f64e7602d72b8936c25d9bfc3fd82f745a1c716f2674a216250"
+    },
+    {
+      "source_path": "versions/v5/DanKS_v5/core/dual_native_features.py",
+      "vendored_path": "src/guance/infrastructure/model/danks_v5/vendor/dual_native_features.py",
+      "original_sha256": "87c44864f974db3e1599a436179e2bb505f3f4f9a56636b93185bbb1376d2787",
+      "vendored_sha256": "a73206e5bd0f3a41cb777038447abc2b0c0dc44bdb2c0ad50f26f9e173e8adb7"
+    },
+    {
+      "source_path": "versions/v5/DanKS_v5/joint_selective_guard/gate_and_lcb.py",
+      "vendored_path": "src/guance/infrastructure/model/danks_v5/vendor/s1_guard.py",
+      "original_sha256": "c97a0ebc438663083f8170a29702a9b92d9e7d2eacb54ff94d69c857c7a037ff",
+      "vendored_sha256": "c09aca284b10e32192bee7a4091ae54b0ec96da8d50e509f149105a75623b6b8"
+    },
+    {
+      "source_path": "versions/v5/DanKS_v5/s1_prod_provider/provider.py",
+      "vendored_path": "src/guance/infrastructure/model/danks_v5/vendor/s1_engine.py",
+      "original_sha256": "dfb36d4eee47d5e9af7fa17a8f1b2eeba23ebabcb4e31bbceca8975c303afb7d",
+      "vendored_sha256": "964a4573c25608a0d7213de7627370f7269eee53bed0e29fdd5cbb9186ef1467"
+    }
+  ],
   "optional_native_binaries": {
     "_danks_v5_cpp": {
       "filename": "_danks_v5_cpp.cp312-win_amd64.pyd",
-      "sha256": "3ee7bdb2072546c998e2cc045e0174a326548010b0278f96b94173d54a948e9c",
-      "bytes": 1825716,
+      "sha256": "be1b51940d221666991d1d6ce6f9f8e1c2771a13873290f6c483ae308832f7f4",
+      "bytes": 1989902,
       "abi": "cp312-win_amd64",
       "schema_version": "danks_v5_schema_v3",
       "schema_sha256": "8a1edd3c6aa144435dceee3e28a4414e0c1fb32c2aa0f40e8ccdb7210d2df133",
+      "dual_native_schema_version": "danks_v5_dual_native_v2",
+      "dual_native_schema_sha256": "91cd08929d04ae03e39cf81e0e1d239b3652909d1e755dea30bfbdfd997a7914",
       "source_path": "build/native_v5/_danks_v5_cpp.cp312-win_amd64.pyd"
+    },
+    "_danks_cline_q15m_cpp": {
+      "filename": "_danks_cline_q15m_cpp.cp312-win_amd64.pyd",
+      "sha256": "99010611140abc24a069f99c8f6736097eb287c40043c7a82c7fd20c9307289e",
+      "bytes": 915464,
+      "abi": "cp312-win_amd64",
+      "phys_v3_state_dim": 48,
+      "phys_v3_action_dim": 28,
+      "source_path": "build/native_cline_q15m/_danks_cline_q15m_cpp.cp312-win_amd64.pyd"
     }
   },
-  "note": "Pure-Python/NumPy DanKS v5 schema/canonical/features/blade_math vendored for PyTorch-free ONNX inference; optional _danks_v5_cpp native binary is verified externally and never tracked in Git."
+  "note": "Pure-Python/NumPy DanKS v5 schema/canonical/features/blade_math/dual_native_s1 vendored for PyTorch-free ONNX inference; optional _danks_v5_cpp and _danks_cline_q15m_cpp native binaries are verified externally and never tracked in Git."
 }

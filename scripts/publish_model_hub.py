@@ -70,6 +70,10 @@ DEFAULT_ACTIVE_MODEL_FILE = ROOT / "local_data" / "models" / "active_model.json"
 DEFAULT_MODELS_ROOT = ROOT / "local_data" / "models"
 DEFAULT_MODELSCOPE_CACHE_ROOT = ROOT / "local_data" / "model_hub_repos"
 _LFS_ONNX_RULE = "*.onnx filter=lfs diff=lfs merge=lfs -text"
+_RAW_METADATA_ATTR_RULES: tuple[str, ...] = (
+    "manifest.json -text",
+    "SHA256SUMS -text",
+)
 _PUBLISHER_AUTH_SCHEMA_VERSION = 1
 _USE_SAVED_REPO_SENTINEL = "__SAVED__"
 
@@ -269,6 +273,32 @@ def build_bundle_index_entry(
     return entry, validated_files
 
 
+def _normalize_staged_metadata_eol(bundle_dir: Path) -> None:
+    """Normalize text metadata files to canonical LF so Git/ModelScope never alters byte sizes.
+
+    ``SHA256SUMS`` is always normalized to LF. ``manifest.json`` is normalized to LF
+    unless ``SHA256SUMS`` explicitly pins a checksum for ``manifest.json``.
+    """
+    sums_path = bundle_dir / "SHA256SUMS"
+    sums_pinned_manifest = False
+    if sums_path.is_file():
+        raw_sums = sums_path.read_bytes()
+        norm_sums = raw_sums.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+        if norm_sums != raw_sums:
+            sums_path.write_bytes(norm_sums)
+        for line in norm_sums.decode("utf-8", errors="replace").splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[1].lstrip("*").strip().lower() == "manifest.json":
+                sums_pinned_manifest = True
+                break
+    manifest_path = bundle_dir / "manifest.json"
+    if manifest_path.is_file() and not sums_pinned_manifest:
+        raw_man = manifest_path.read_bytes()
+        norm_man = raw_man.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+        if norm_man != raw_man:
+            manifest_path.write_bytes(norm_man)
+
+
 def stage_bundle_to_directory(
     bundle_dir: Path,
     stage_dir: Path,
@@ -277,13 +307,13 @@ def stage_bundle_to_directory(
     published_at: str | None = None,
 ) -> dict[str, Any]:
     """Copy a verified bundle into ``stage_dir/<bundle_dir>`` and atomically update ``stage_dir/index.json``."""
-    entry, files = build_bundle_index_entry(bundle_dir, notes=notes, published_at=published_at)
+    src_entry, files = build_bundle_index_entry(bundle_dir, notes=notes, published_at=published_at)
     bundle_root = Path(bundle_dir).resolve()
     stage_root = Path(stage_dir).resolve()
     stage_root.mkdir(parents=True, exist_ok=True)
 
-    dest_bundle = stage_root / entry["bundle_dir"]
-    tmp_bundle = stage_root / f".{entry['bundle_dir']}.stage.{os.getpid()}"
+    dest_bundle = stage_root / src_entry["bundle_dir"]
+    tmp_bundle = stage_root / f".{src_entry['bundle_dir']}.stage.{os.getpid()}"
     shutil.rmtree(tmp_bundle, ignore_errors=True)
     try:
         tmp_bundle.mkdir(parents=True)
@@ -292,6 +322,12 @@ def stage_bundle_to_directory(
             dst = tmp_bundle / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
+        _normalize_staged_metadata_eol(tmp_bundle)
+        # Re-validate and compute index.json sizes/SHA-256 strictly from the staged LF bytes.
+        entry, _staged_files = build_bundle_index_entry(
+            tmp_bundle, notes=notes, published_at=src_entry["published_at"]
+        )
+        entry["bundle_dir"] = src_entry["bundle_dir"]
         if dest_bundle.exists():
             shutil.rmtree(dest_bundle)
         tmp_bundle.rename(dest_bundle)
@@ -318,7 +354,7 @@ def stage_bundle_to_directory(
 
     tmp_index = stage_root / f".index.json.{os.getpid()}.tmp"
     try:
-        tmp_index.write_text(json.dumps(index_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp_index.write_bytes((json.dumps(index_doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
         tmp_index.replace(index_path)
     finally:
         if tmp_index.exists():
@@ -347,9 +383,18 @@ def _ensure_lfs_gitattributes(repo_dir: Path) -> None:
     lines: list[str] = []
     if attr_path.is_file():
         lines = attr_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    changed = False
     if not any(line.strip().startswith("*.onnx ") and "filter=lfs" in line for line in lines):
         lines.append(_LFS_ONNX_RULE)
-        attr_path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+        changed = True
+    stripped_set = {line.strip() for line in lines}
+    for rule in _RAW_METADATA_ATTR_RULES:
+        if rule not in stripped_set:
+            lines.append(rule)
+            stripped_set.add(rule)
+            changed = True
+    if changed:
+        attr_path.write_bytes(("\n".join(lines).rstrip() + "\n").encode("utf-8"))
 
 
 def _make_git_askpass_script(tmp_dir: Path) -> Path:
@@ -445,8 +490,10 @@ def publish_to_modelscope(
                 bypass_credential_helper=True,
             )
             _run_git(["config", "--local", "credential.helper", ""], cwd=repo_dir)
+            _run_git(["config", "--local", "core.autocrlf", "false"], cwd=repo_dir)
         else:
             _run_git(["config", "--local", "credential.helper", ""], cwd=repo_dir)
+            _run_git(["config", "--local", "core.autocrlf", "false"], cwd=repo_dir)
             _run_git(["remote", "set-url", "origin", remote_url], cwd=repo_dir)
             _run_git(["fetch", "--depth", "1", "origin", revision], cwd=repo_dir, bypass_credential_helper=True)
             _run_git(["checkout", "-B", revision, f"origin/{revision}"], cwd=repo_dir)

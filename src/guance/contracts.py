@@ -30,6 +30,8 @@ _METADATA_KEYS = frozenset({"provider", "model_version", "action_version", "stra
                             "score_kind", "input_contract", "output_contract",
                             "wire_input_contract", "wire_output_contract",
                             "route", "use_shared_model", "partner_reason", "partner_reconciled",
+                            "gate_kind", "search_triggered", "search_overridden",
+                            "soft_fuse_tripped", "hard_fuse_tripped", "wave_cap_tripped",
                             "blade_triggered", "blade_name", "blade_overridden", "fuse_tripped",
                             "rollouts", "ort_calls", "m_worlds_4p", "decision_backend",
                             "fast_table_ok", "fast_table_fail_code",

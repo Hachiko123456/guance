@@ -20,6 +20,7 @@ DEFAULT_MODELSCOPE_REVISION = "master"
 
 SUPPORTED_HUB_PROVIDERS = frozenset({"modelscope", "generic_http"})
 SUPPORTED_REMOTE_RUNTIME_CONTRACTS = frozenset({
+    "danks.v5.dual_native_s1.v1",
     "danks.v5.dual_shared_blade.v1",
     "danks.v5.onnx.cpu.v1",
     "danks.declared-facts.v1",

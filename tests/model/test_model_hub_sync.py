@@ -567,11 +567,23 @@ def test_one_click_publish_to_modelscope_public_generates_token_free_client_conf
         assert env.get("GCM_INTERACTIVE") == "never"
         assert env.get("GIT_ASKPASS")
 
-    # .gitattributes tracks *.onnx in Git LFS and index.json is valid
+    # .gitattributes tracks *.onnx in Git LFS and protects raw bytes of manifest.json / SHA256SUMS
     repo_dir = Path(res["cache_repo_dir"])
-    assert "*.onnx filter=lfs" in (repo_dir / ".gitattributes").read_text(encoding="utf-8")
+    attrs_text = (repo_dir / ".gitattributes").read_text(encoding="utf-8")
+    assert "*.onnx filter=lfs" in attrs_text
+    assert "manifest.json -text" in attrs_text
+    assert "SHA256SUMS -text" in attrs_text
+    assert any(cmd[-3:] == ["core.autocrlf", "false"] or cmd[-2:] == ["core.autocrlf", "false"] for cmd, _env in recorded_cmds)
     idx = ModelHubIndex.from_dict(json.loads((repo_dir / "index.json").read_text(encoding="utf-8")))
     assert idx.latest_model_id == "danks-v5-public-v1"
+    # Staged manifest.json & SHA256SUMS must be canonical LF and match index.json sizes/hashes exactly
+    staged_dir = repo_dir / "danks-v5-public-v1"
+    for fname in ("manifest.json", "SHA256SUMS"):
+        raw_bytes = (staged_dir / fname).read_bytes()
+        assert b"\r\n" not in raw_bytes
+        f_spec = next(f for f in idx.models[0].files if f.path == fname)
+        assert f_spec.bytes == len(raw_bytes)
+        assert f_spec.sha256 == hashlib.sha256(raw_bytes).hexdigest()
 
     # Public client config must contain ZERO upload token
     raw_client_cfg = cfg_out.read_text(encoding="utf-8")

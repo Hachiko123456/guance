@@ -33,24 +33,47 @@ env/
 /runtime/.mitmproxy-runtime.json
 *.exe
 *.dll
+*.pyd
+*.so
+*.pdb
+*.lib
+*.exp
 *.msi
+*.7z
+*.7z.sha256
+*.zip.sha256
 
 # Local logs, recordings, proxy leases and preferences
 /local_data/
 /reports/
+/tmp/
 /logs/*
 !/logs/.gitkeep
 /debug/captures/
 /private_data/
+.hub_staging/
+model_hub_repos/
 *.log
 *.mitm
 *.pcap
 *.pcapng
 *.dmp
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.part
+*.tmp
+guance-diagnostic-*.zip
+guance-data-*.zip
 proxy-lease.json
 proxy-lease.journal.jsonl
 preferences.json
 active_model.json
+active_model.commit.json
+active_model.staged.json
+device.json
 emqx_preset.json
 model_hub.json
 
@@ -71,6 +94,7 @@ model_hub.json
 *.pth
 *.ckpt
 *.onnx
+*.onnx.data
 *.safetensors
 !data/profiles/*/models/README.md
 
