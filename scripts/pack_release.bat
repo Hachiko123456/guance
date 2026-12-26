@@ -1,5 +1,5 @@
 @echo off
-setlocal EnableExtensions
+setlocal EnableExtensions EnableDelayedExpansion
 chcp 65001 >nul
 set "PYTHONUTF8=1"
 set "GUANCE_PAUSE_IF_STANDALONE_CONSOLE=1"
@@ -11,8 +11,19 @@ if not exist "%PY_SCRIPT%" (
     exit /b 1
 )
 
-set "DEFAULT_ARGS=--use-active"
-if "%~1"=="" set "DEFAULT_ARGS=--use-active --open-output"
+set "DEFAULT_ARGS=--no-bundled-models"
+if "%~1"=="" (
+    set "DEFAULT_ARGS=--no-bundled-models --open-output"
+) else (
+    for %%A in (%*) do (
+        if /I "%%~A"=="--use-active" set "DEFAULT_ARGS="
+        if /I "%%~A"=="--onnx-bundle" set "DEFAULT_ARGS="
+        if /I "%%~A"=="--pt" set "DEFAULT_ARGS="
+        if /I "%%~A"=="--no-bundled-models" set "DEFAULT_ARGS="
+    )
+    set "FIRST_ARG=%~1"
+    if not "!FIRST_ARG:~0,1!"=="-" set "DEFAULT_ARGS="
+)
 
 where py >nul 2>&1
 if %ERRORLEVEL% EQU 0 (

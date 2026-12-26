@@ -35,7 +35,9 @@ _METADATA_KEYS = frozenset({"provider", "model_version", "action_version", "stra
                             "blade_triggered", "blade_name", "blade_overridden", "fuse_tripped",
                             "rollouts", "ort_calls", "m_worlds_4p", "decision_backend",
                             "fast_table_ok", "fast_table_fail_code",
-                            "belief_used", "belief_postgate", "belief_k_1t", "belief_p_1t"})
+                            "belief_used", "belief_postgate", "belief_k_1t", "belief_p_1t",
+                            "mult_applied", "human_pass_cal_applied",
+                            "switched_via_3lock_1t", "v2_engine_tag"})
 
 class ModelLifecycleState(str, Enum):
     UNSELECTED = "unselected"
@@ -708,6 +710,59 @@ class PartnerEvalObservationWire:
         return wire
 
 
+_TABLE_MULT_FIELDS = frozenset({"seat_double_mults_wire", "room_tag"})
+
+
+@dataclass(frozen=True, slots=True)
+class TableMultObservationWire:
+    """Ephemeral in-memory / worker-IPC table doubling & room-tag metadata for S1 V2_PureSearch.
+
+    NEVER included in ``CanonicalPublicGameView.v1``, ``DeclaredFacts``,
+    ``DiagnosticLog``, ``guance.db``, ``hand_cases``, ``training_data``,
+    or diagnostic exports, and NEVER forwarded to non-S1 providers.
+    """
+
+    seat_double_mults_wire: tuple[int, int, int, int] | None = None
+    room_tag: str = ""
+
+    def validate(self) -> None:
+        if self.seat_double_mults_wire is not None:
+            if (not isinstance(self.seat_double_mults_wire, (tuple, list))
+                    or len(self.seat_double_mults_wire) != 4
+                    or not all(_integer(v, 0, 1024) for v in self.seat_double_mults_wire)):
+                raise ModelContractError("MODEL_INPUT_INVALID")
+        if (not isinstance(self.room_tag, str)
+                or len(self.room_tag) > 40
+                or any(not (char.isalnum() or char in "._:-") for char in self.room_tag)):
+            raise ModelContractError("MODEL_INPUT_INVALID")
+
+    def to_dict(self) -> dict[str, Any]:
+        self.validate()
+        data: dict[str, Any] = {}
+        if self.seat_double_mults_wire is not None:
+            data["seat_double_mults_wire"] = list(self.seat_double_mults_wire)
+        if self.room_tag:
+            data["room_tag"] = self.room_tag
+        return data
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "TableMultObservationWire":
+        if not isinstance(data, dict) or set(data) - _TABLE_MULT_FIELDS:
+            raise ModelContractError("MODEL_INPUT_INVALID")
+        raw_mults = data.get("seat_double_mults_wire")
+        mults: tuple[int, int, int, int] | None = None
+        if raw_mults is not None:
+            if not isinstance(raw_mults, (tuple, list)) or len(raw_mults) != 4:
+                raise ModelContractError("MODEL_INPUT_INVALID")
+            mults = (raw_mults[0], raw_mults[1], raw_mults[2], raw_mults[3])
+        raw_room = data.get("room_tag", "")
+        if not isinstance(raw_room, str):
+            raise ModelContractError("MODEL_INPUT_INVALID")
+        wire = cls(seat_double_mults_wire=mults, room_tag=raw_room)
+        wire.validate()
+        return wire
+
+
 @dataclass(frozen=True, slots=True)
 class PublicRecommendationRequestV2:
     """Public recommendation request carrying versioned declaration facts.
@@ -715,15 +770,16 @@ class PublicRecommendationRequestV2:
     The view bytes and identity semantics are identical to
     ``PublicRecommendationRequest``; providers that do not declare
     ``DeclaredFacts.v1`` support never receive the facts member (legacy
-    wire behavior is byte-identical). Ephemeral ``partner_eval_obs`` is
-    forwarded only to advisors that explicitly declare
-    ``supports_partner_eval_obs = True`` and is never persisted.
+    wire behavior is byte-identical). Ephemeral ``partner_eval_obs`` and
+    ``table_mult_obs`` are forwarded only to explicitly opt-in advisors and
+    are never persisted.
     """
 
     identity: RequestIdentity
     view: "CanonicalPublicGameView"
     declared_facts: DeclaredFacts
     partner_eval_obs: PartnerEvalObservationWire | None = None
+    table_mult_obs: TableMultObservationWire | None = None
 
     def validate(self) -> None:
         if type(self.identity) is not RequestIdentity:
@@ -733,6 +789,10 @@ class PublicRecommendationRequestV2:
             if not isinstance(self.partner_eval_obs, PartnerEvalObservationWire):
                 raise ModelContractError("MODEL_INPUT_INVALID")
             self.partner_eval_obs.validate()
+        if self.table_mult_obs is not None:
+            if not isinstance(self.table_mult_obs, TableMultObservationWire):
+                raise ModelContractError("MODEL_INPUT_INVALID")
+            self.table_mult_obs.validate()
 
 
 # Backward-compatible name for the public request; the union is explicit and tagged.

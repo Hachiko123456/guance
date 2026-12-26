@@ -57,16 +57,16 @@
       "vendored_sha256": "a73206e5bd0f3a41cb777038447abc2b0c0dc44bdb2c0ad50f26f9e173e8adb7"
     },
     {
-      "source_path": "versions/v5/DanKS_v5/joint_selective_guard/gate_and_lcb.py",
+      "source_path": "versions/v5/DanKS_v5/human_craft_v2_exam/v2_engine.py+human_sim_phase2/mult_world_sampler.py+joint_selective_guard/gate_and_lcb.py",
       "vendored_path": "src/guance/infrastructure/model/danks_v5/vendor/s1_guard.py",
-      "original_sha256": "c97a0ebc438663083f8170a29702a9b92d9e7d2eacb54ff94d69c857c7a037ff",
-      "vendored_sha256": "502306fa85a9e0db2c5bda88d82456640d8a03f4910671420cfe3c426dfc840d"
+      "original_sha256": "bd0f3cca5219008a9290e64ec84d4525d325f4e6fbb3552089c4f2dc9eebc588",
+      "vendored_sha256": "8a987b6e0c7435c6e900c3223bd5f31606c7eb8adc2cb0b74040ea8708061aa2"
     },
     {
-      "source_path": "versions/v5/DanKS_v5/s1_prod_provider/provider.py",
+      "source_path": "versions/v5/DanKS_v5/s1_prod_provider/provider.py+human_craft_v2_exam/v2_engine.py",
       "vendored_path": "src/guance/infrastructure/model/danks_v5/vendor/s1_engine.py",
       "original_sha256": "dfb36d4eee47d5e9af7fa17a8f1b2eeba23ebabcb4e31bbceca8975c303afb7d",
-      "vendored_sha256": "94d6f44ee0abff7bd953dcf3dfedb86b85f6615ea87a6afe9d3ebec766629112"
+      "vendored_sha256": "27f6512b78fa8c5613a11f54b73103c235a53922be77bfdd7841b853978fa844"
     }
   ],
   "optional_native_binaries": {

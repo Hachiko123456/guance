@@ -2138,6 +2138,8 @@ class OnnxDanKSv5DualNativeS1Model:
         hard_fuse_ms: float | None = None,
         enable_search: bool = True,
         seed_base: int | None = None,
+        seat_double_mults_cw: tuple[int, int, int, int] | Sequence[int] | None = None,
+        room_tag: str = "",
     ) -> Any:
         is_free = current_kind is None
         eff_hard = (
@@ -2172,6 +2174,8 @@ class OnnxDanKSv5DualNativeS1Model:
             hard_fuse_ms=eff_hard,
             enable_search=enable_search,
             seed_base=seed_base,
+            seat_double_mults_cw=seat_double_mults_cw,
+            room_tag=room_tag,
         )
         meta: dict[str, Any] = {
             "route": str(decision.route),
@@ -2189,6 +2193,10 @@ class OnnxDanKSv5DualNativeS1Model:
             "ort_calls": max(0, int(decision.ort_calls)),
             "m_worlds_4p": max(0, int(self.hardware_profile.m_worlds_4p)),
             "decision_backend": str(decision.backend or "cpu"),
+            "mult_applied": bool(getattr(decision, "mult_applied", False)),
+            "human_pass_cal_applied": bool(getattr(decision, "human_pass_cal_applied", False)),
+            "switched_via_3lock_1t": bool(getattr(decision, "switched_via_3lock_1t", False)),
+            "v2_engine_tag": str(getattr(decision, "v2_engine_tag", "v2_pure_search") or "v2_pure_search"),
         }
         if decision.fast_table_ok is not None:
             meta["fast_table_ok"] = bool(decision.fast_table_ok)

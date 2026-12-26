@@ -1,11 +1,13 @@
-"""一键打包绿色版 Guance.exe（支持选 .pt 自动转 ONNX，或直接按当前/已有 ONNX 模型打包）。
+"""一键打包绿色版 Guance.exe（默认通过 ``scripts/pack_release.bat`` 构建免模型瘦客户端，也支持按当前/已有 ONNX 或 .pt 自动转 ONNX 打包）。
 
-支持三种一键使用方式：
-1. **直接按当前已激活模型一键打包**（无需 .pt、无需 PyTorch；直接双击 ``scripts/pack_release.bat``）：
+支持四种一键使用方式：
+1. **免模型瘦客户端一键打包（默认，直接双击 ``scripts/pack_release.bat``，不把模型权重打进压缩包）**：
+   ``python -B scripts/pack_pt_release.py --no-bundled-models``
+2. **直接按当前已激活模型打包离线完整版**（无需 .pt、无需 PyTorch）：
    ``python -B scripts/pack_pt_release.py --use-active``
-2. **指定已有 ONNX 模型目录打包**（无需 .pt、无需 PyTorch；也支持直接拖拽模型目录或 ``manifest.json``）：
+3. **指定已有 ONNX 模型目录打包**（无需 .pt、无需 PyTorch；也支持直接拖拽模型目录或 ``manifest.json``）：
    ``python -B scripts/pack_pt_release.py --onnx-bundle local_data\\models\\catalog\\danks-v4-...``
-3. **选择 .pt 权重自动导出 ONNX 并打包**（双击 ``scripts/pack_pt_release.bat`` 弹窗选文件，或直接将 .pt 拖拽到批处理上）：
+4. **选择 .pt 权重自动导出 ONNX 并打包**（双击 ``scripts/pack_pt_release.bat`` 弹窗选文件，或直接将 .pt 拖拽到批处理上）：
    ``python -B scripts/pack_pt_release.py --pt D:\\project\\DanKS\\runs\\...\\best_deploy.pt``
 
 支持的权重家族（均严格 fail-closed 校验）：

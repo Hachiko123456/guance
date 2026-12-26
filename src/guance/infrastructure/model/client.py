@@ -187,8 +187,10 @@ class InferenceClient:
                     DeclaredFacts,
                     PartnerEvalObservationWire,
                     PublicRecommendationRequestV2,
+                    TableMultObservationWire,
                 )
                 raw_partner = getattr(request, "partner_eval_obs", None)
+                raw_table_mult = getattr(request, "table_mult_obs", None)
                 try:
                     if not isinstance(declared_facts, DeclaredFacts):
                         raise ModelContractError("MODEL_INPUT_INVALID")
@@ -198,6 +200,11 @@ class InferenceClient:
                         if not isinstance(raw_partner, PartnerEvalObservationWire):
                             raise ModelContractError("MODEL_INPUT_INVALID")
                         partner_dict = raw_partner.to_dict()
+                    table_mult_dict: dict[str, Any] | None = None
+                    if raw_table_mult is not None:
+                        if not isinstance(raw_table_mult, TableMultObservationWire):
+                            raise ModelContractError("MODEL_INPUT_INVALID")
+                        table_mult_dict = raw_table_mult.to_dict()
                 except Exception as exc:
                     self.invalidate()
                     self._notify_status({"model_status": "error", **public_error(exc, "MODEL_INPUT_INVALID")})
@@ -205,12 +212,15 @@ class InferenceClient:
                 prepared_body["declared_facts"] = facts_dict
                 if partner_dict is not None:
                     prepared_body["partner_eval_obs"] = partner_dict
+                if table_mult_dict is not None:
+                    prepared_body["table_mult_obs"] = table_mult_dict
                 if type(request) is not PublicRecommendationRequestV2 or request.view is not view:
                     request = PublicRecommendationRequestV2(
                         request.identity,
                         view,
                         declared_facts,
                         partner_eval_obs=raw_partner,
+                        table_mult_obs=raw_table_mult,
                     )
             else:
                 if type(request) is not PublicRecommendationRequest or request.view is not view:
@@ -469,6 +479,9 @@ class InferenceClient:
                         partner_eval_obs = getattr(request, "partner_eval_obs", None)
                         if partner_eval_obs is not None:
                             body["partner_eval_obs"] = partner_eval_obs.to_dict()
+                        table_mult_obs = getattr(request, "table_mult_obs", None)
+                        if table_mult_obs is not None:
+                            body["table_mult_obs"] = table_mult_obs.to_dict()
                     else:
                         body = {"request_kind": kind, "decision": dict(request.decision)}
                     self._send(envelope("recommend", ids, **body))

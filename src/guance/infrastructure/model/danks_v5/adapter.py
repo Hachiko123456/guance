@@ -102,6 +102,32 @@ class PreparedV5DualTurn:
     canonical_actions: list[CanonicalAction]
 
 
+def reflect_wire_seat_mults_to_cw(
+    seat_double_mults_wire: Sequence[int] | None,
+) -> tuple[int, int, int, int] | None:
+    """Reflect Guance counter-clockwise wire seat multipliers ``(m0, m1, m2, m3)``
+    into DanKS clockwise seat order ``cw[danks_seat(w)] = wire[w]`` -> ``(m0, m3, m2, m1)``.
+
+    Fail-safe: returns ``None`` on missing or malformed input without raising.
+    """
+    if seat_double_mults_wire is None or isinstance(seat_double_mults_wire, (str, bytes)):
+        return None
+    try:
+        if len(seat_double_mults_wire) != 4:
+            return None
+        vals: list[int] = []
+        for item in seat_double_mults_wire:
+            if isinstance(item, bool) or not isinstance(item, (int, np.integer)):
+                return None
+            vals.append(int(item))
+    except TypeError:
+        return None
+    cw = [0, 0, 0, 0]
+    for w in range(4):
+        cw[danks_seat(w)] = vals[w]
+    return (cw[0], cw[1], cw[2], cw[3])
+
+
 def partner_eval_wire_to_observation(wire: Any) -> PartnerHandObservation | None:
     """Safely convert ephemeral ``PartnerEvalObservationWire`` to ``PartnerHandObservation``.
 
@@ -374,6 +400,7 @@ __all__ = [
     "partner_eval_wire_to_observation",
     "prepare_v5_dual_turn",
     "prepare_v5_turn",
+    "reflect_wire_seat_mults_to_cw",
     "validate_danks_history_provenance",
     "wire_cards_to_labels",
 ]

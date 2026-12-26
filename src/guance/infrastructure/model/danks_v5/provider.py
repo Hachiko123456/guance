@@ -28,6 +28,7 @@ from guance.contracts import (
     PUBLIC_GAME_CONTRACT,
     PUBLIC_GAME_CONTRACT_ALIASES,
     PartnerEvalObservationWire,
+    TableMultObservationWire,
     validate_advice_for_view,
 )
 from ..errors import ModelBackendError
@@ -281,6 +282,10 @@ class DanksV5Advisor:
         return self.is_dual_shared_blade or self.is_dual_native_s1
 
     @property
+    def supports_table_mult_obs(self) -> bool:
+        return self.is_dual_native_s1
+
+    @property
     def last_decision_meta(self) -> dict[str, Any]:
         if self._loaded is None:
             return {}
@@ -479,6 +484,7 @@ class DanksV5Advisor:
         request_id: str,
         declared_facts: DeclaredFacts | None = None,
         partner_eval_obs: PartnerEvalObservationWire | None = None,
+        table_mult_obs: TableMultObservationWire | None = None,
     ) -> CanonicalAdviceResult:
         if self._closed:
             raise ModelBackendError("MODEL_CLOSED")
@@ -493,6 +499,7 @@ class DanksV5Advisor:
                 declaration_interpretations,
                 partner_eval_wire_to_observation,
                 prepare_v5_dual_turn,
+                reflect_wire_seat_mults_to_cw,
                 validate_danks_history_provenance,
             )
             from .onnx_runtime import (
@@ -522,6 +529,12 @@ class DanksV5Advisor:
                 if partner_eval_obs is not None and partner_eval_obs.local_deal_ts is not None
                 else None
             )
+            seat_double_mults_cw = (
+                reflect_wire_seat_mults_to_cw(table_mult_obs.seat_double_mults_wire)
+                if table_mult_obs is not None
+                else None
+            )
+            room_tag = str(table_mult_obs.room_tag or "") if table_mult_obs is not None else ""
             hw_profile = getattr(self._loaded, "hardware_profile", None)
             if view.free_lead:
                 soft_fuse_ms = float(getattr(hw_profile, "free_lead_soft_fuse_ms", DEFAULT_S1_FREE_LEAD_SOFT_FUSE_MS))
@@ -550,6 +563,8 @@ class DanksV5Advisor:
                     local_deal_ts=local_deal_ts,
                     soft_fuse_ms=soft_fuse_ms,
                     hard_fuse_ms=hard_fuse_ms,
+                    seat_double_mults_cw=seat_double_mults_cw,
+                    room_tag=room_tag,
                 )
             except Exception:
                 raise ModelBackendError("MODEL_INFERENCE_FAILED") from None
@@ -576,6 +591,10 @@ class DanksV5Advisor:
                 "ort_calls": max(0, int(decision.ort_calls)),
                 "m_worlds_4p": max(0, int(getattr(hw_profile, "m_worlds_4p", 6))),
                 "decision_backend": str(decision.backend or "cpu"),
+                "mult_applied": bool(getattr(decision, "mult_applied", False)),
+                "human_pass_cal_applied": bool(getattr(decision, "human_pass_cal_applied", False)),
+                "switched_via_3lock_1t": bool(getattr(decision, "switched_via_3lock_1t", False)),
+                "v2_engine_tag": str(getattr(decision, "v2_engine_tag", "v2_pure_search") or "v2_pure_search"),
             }
             if decision.fast_table_ok is not None:
                 s1_meta["fast_table_ok"] = bool(decision.fast_table_ok)
@@ -598,6 +617,7 @@ class DanksV5Advisor:
             return result
 
         if self.is_dual_shared_blade:
+            del table_mult_obs
             from .adapter import (
                 DanksV5AdapterError,
                 declaration_interpretations,
@@ -709,7 +729,7 @@ class DanksV5Advisor:
             validate_advice_for_view(view, result, declared_facts=declared_facts)
             return result
 
-        del partner_eval_obs
+        del partner_eval_obs, table_mult_obs
         from .adapter import (
             DanksV5AdapterError,
             declaration_interpretations,

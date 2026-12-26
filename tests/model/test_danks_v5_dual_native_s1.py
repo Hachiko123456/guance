@@ -44,6 +44,7 @@ from guance.contracts import (
     ModelStatusSnapshot,
     PartnerEvalObservationWire,
     PublicAction,
+    TableMultObservationWire,
     validate_advice_for_view,
 )
 from guance.infrastructure.model.catalog import ModelCatalog
@@ -58,6 +59,7 @@ from guance.infrastructure.model.danks_v5 import native_loader
 from guance.infrastructure.model.danks_v5.adapter import (
     danks_seat,
     declaration_interpretations,
+    reflect_wire_seat_mults_to_cw,
 )
 from guance.infrastructure.model.danks_v5.onnx_runtime import (
     DEFAULT_S1_FOLLOW_HARD_FUSE_MS,
@@ -77,9 +79,18 @@ from guance.infrastructure.model.danks_v5.vendor.s1_engine import (
     build_public_root_context_from_table_safe,
 )
 from guance.infrastructure.model.danks_v5.vendor.s1_guard import (
+    LOCKED_OPENING_DOUBLING_PRIOR_SHA256,
+    OpeningDoublingPriorModel,
+    PublicPassEvent,
+    _bomb_cost_sort_key,
+    _compute_human_calibrated_pass_consistency_vec,
     check_4p_selective_guard_trigger,
+    extract_opening_hand_27_features_vec,
     is_3p_perfect_info,
+    sample_w_m2_struct_human_worlds,
     sample_w_m2_struct_worlds,
+    select_v2_action_lcb_tempo,
+    select_v2_pruned_candidates,
 )
 from guance.infrastructure.model.errors import ModelBackendError
 from guance.infrastructure.model.manifest import load_bundle
@@ -1131,9 +1142,12 @@ def test_s1_sprint_gate_candidate_floor_and_tempo_dominance_unit() -> None:
         select_structured_wide_candidates,
     )
 
-    # 1. Default 4P rollout wave cap raised from 22 -> 36
+    # 1. Default V2_PureSearch 4P hyperparameters (K=5, W=22, beta_mult=1.0, human_pass_cal=True)
     dummy_eng = OrtDualNativeS1Engine(session=None, cpp_mod=None, q15m_mod=None)
-    assert dummy_eng.max_rollout_nn_waves_4p == 36
+    assert dummy_eng.k_root_4p == 5
+    assert dummy_eng.max_rollout_nn_waves_4p == 22
+    assert dummy_eng.beta_mult_4p == 1.0
+    assert dummy_eng.human_pass_calibration_4p is True
 
     # 2. check_4p_selective_guard_trigger preserves legacy non-sprint kinds & enables sprint gate (incl. pt_c==0)
     pv3_plain = np.zeros((6, 28), dtype=np.float32)
@@ -1203,6 +1217,7 @@ def test_s1_sprint_gate_candidate_floor_and_tempo_dominance_unit() -> None:
     class _FakeTable:
         def __init__(self, *, is_free: bool, greater_pos: int, counts: tuple[int, int, int, int], meta_arr: np.ndarray):
             self.current_seat = 0
+            self.level_idx = 0
             self.done = False
             self.is_free_lead = is_free
             self.trick_kind = 0 if is_free else 2
@@ -1214,7 +1229,7 @@ def test_s1_sprint_gate_candidate_floor_and_tempo_dominance_unit() -> None:
             self.num_legal_actions = int(meta_arr.shape[0])
 
         def legal_actions_arrays(self):
-            return self._meta, np.zeros((1,), dtype=np.uint8), np.zeros((self._meta.shape[0] + 1,), dtype=np.int32)
+            return self._meta, np.zeros((0,), dtype=np.uint8), np.zeros((self._meta.shape[0] + 1,), dtype=np.int32)
 
         def clone(self):
             return self
@@ -1238,7 +1253,7 @@ def test_s1_sprint_gate_candidate_floor_and_tempo_dominance_unit() -> None:
                 "q_ev": [np.zeros_like(self._scores)],
                 "actions": np.asarray([int(np.argmax(self._scores))], dtype=np.int32),
                 "pv3_a": [self._pv3],
-                "m2_owner_probs_54": [np.full((54, 2), 0.5, dtype=np.float32)],
+                "m2_owner_probs_54": [np.full((54,), 0.5, dtype=np.float32)],
                 "m2_threat_probs_14": [np.zeros((14,), dtype=np.float32)],
             }
 
@@ -1247,21 +1262,28 @@ def test_s1_sprint_gate_candidate_floor_and_tempo_dominance_unit() -> None:
 
     import guance.infrastructure.model.danks_v5.vendor.s1_engine as s1_eng_mod
 
-    orig_sampler = s1_eng_mod.sample_w_m2_struct_worlds
+    orig_sampler = s1_eng_mod.sample_w_m2_struct_human_worlds
     orig_seed_fn = s1_eng_mod._derive_public_world_seed
     try:
         s1_eng_mod._derive_public_world_seed = lambda *a, **kw: 12345
         # Case 4A: Free-lead 4P sprint -> B05 prefers Single (idx 0), 1T-finish 5-Bomb (idx 1) ties raw=+4
-        # across all 6 worlds with strictly faster tempo -> MUST switch to idx 1!
+        # across all 6 terminal worlds with strictly faster tempo -> MUST switch via 3-Lock 1T!
         meta_fl = np.array([[v5_schema.KIND_SINGLE_IDX, 8, 1], [v5_schema.KIND_BOMB_IDX, 12, 5]], dtype=np.int32)
         pv3_fl = np.zeros((2, 28), dtype=np.float32)
         pv3_fl[1, 12] = 1.0
         tbl_fl = _FakeTable(is_free=True, greater_pos=-1, counts=(5, 20, 10, 13), meta_arr=meta_fl)
-        s1_eng_mod.sample_w_m2_struct_worlds = lambda *a, **kw: {"tables": [tbl_fl] * 6}
+        s1_eng_mod.sample_w_m2_struct_human_worlds = lambda *a, **kw: {
+            "tables": [tbl_fl] * 6,
+            "mult_applied": False,
+            "human_pass_calibration": True,
+        }
         r_tie_faster = {
             "payoffs": [4.0] * 6 + [4.0] * 6,
             "raw_payoffs": [4.0] * 6 + [4.0] * 6,
             "tempo_payoffs": [3.980] * 6 + [3.996] * 6,
+            "is_terminal": [True] * 12,
+            "self_done_waves": [4] * 6 + [0] * 6,
+            "game_done_waves": [4] * 6 + [2] * 6,
             "all_evaluated": True,
             "ort_calls": 4,
             "waves": 4,
@@ -1274,6 +1296,8 @@ def test_s1_sprint_gate_candidate_floor_and_tempo_dominance_unit() -> None:
         dec_fl = eng_fl.decide_fast_table(tbl_fl, pub_ctx=object())
         assert dec_fl.route == "s1_4p_guard" and dec_fl.gate_kind == "self_sprint"
         assert dec_fl.b05_top1_idx == 0 and dec_fl.action_idx == 1 and dec_fl.search_overridden is True
+        assert dec_fl.switched_via_3lock_1t is True
+        assert dec_fl.v2_engine_tag == "v2_pure_search"
 
         # Case 4B: If 1T-finish loses raw payoff in EVEN ONE world -> MUST NOT override!
         r_one_downside = dict(r_tie_faster)
@@ -1281,6 +1305,7 @@ def test_s1_sprint_gate_candidate_floor_and_tempo_dominance_unit() -> None:
         r_one_downside["tempo_payoffs"] = [3.980] * 6 + [1.996, 3.996, 3.996, 3.996, 3.996, 3.996]
         dec_down = _StubEngine([2.0, 0.5], pv3_fl, r_one_downside).decide_fast_table(tbl_fl, pub_ctx=object())
         assert dec_down.action_idx == 0 and dec_down.search_overridden is False
+        assert dec_down.switched_via_3lock_1t is False
 
         # Case 4C: Partner holds lead (greater_pos=2 -> holder_rel==2), B05 prefers PASS (idx 0),
         # 5-card StraightFlush (idx 1) ties raw=+4 with faster self_done_wave -> MUST KEEP PASS (4P AND 3P)!
@@ -1290,9 +1315,14 @@ def test_s1_sprint_gate_candidate_floor_and_tempo_dominance_unit() -> None:
         pv3_pt = np.zeros((2, 28), dtype=np.float32)
         pv3_pt[1, 12] = 1.0
         tbl_pt_4p = _FakeTable(is_free=False, greater_pos=2, counts=(5, 12, 2, 10), meta_arr=meta_pt)
-        s1_eng_mod.sample_w_m2_struct_worlds = lambda *a, **kw: {"tables": [tbl_pt_4p] * 6}
+        s1_eng_mod.sample_w_m2_struct_human_worlds = lambda *a, **kw: {
+            "tables": [tbl_pt_4p] * 6,
+            "mult_applied": False,
+            "human_pass_calibration": True,
+        }
         dec_pt_4p = _StubEngine([2.0, 0.5], pv3_pt, r_tie_faster).decide_fast_table(tbl_pt_4p, pub_ctx=object())
         assert dec_pt_4p.action_idx == 0 and dec_pt_4p.search_overridden is False
+        assert dec_pt_4p.switched_via_3lock_1t is False
 
         # 3P exact endgame: partner holds lead, B05 prefers PASS, StraightFlush ties raw=+4 -> MUST KEEP PASS!
         tbl_pt_3p = _FakeTable(is_free=False, greater_pos=2, counts=(5, 12, 2, 0), meta_arr=meta_pt)
@@ -1300,6 +1330,9 @@ def test_s1_sprint_gate_candidate_floor_and_tempo_dominance_unit() -> None:
             "payoffs": [4.0, 4.0],
             "raw_payoffs": [4.0, 4.0],
             "tempo_payoffs": [3.980, 3.996],
+            "is_terminal": [True, True],
+            "self_done_waves": [4, 0],
+            "game_done_waves": [4, 2],
             "all_evaluated": True,
             "ort_calls": 2,
             "waves": 2,
@@ -1318,7 +1351,7 @@ def test_s1_sprint_gate_candidate_floor_and_tempo_dominance_unit() -> None:
         assert dec_fl_3p.route == "s1_3p_rolling_1ply"
         assert dec_fl_3p.action_idx == 1 and dec_fl_3p.search_overridden is True
     finally:
-        s1_eng_mod.sample_w_m2_struct_worlds = orig_sampler
+        s1_eng_mod.sample_w_m2_struct_human_worlds = orig_sampler
         s1_eng_mod._derive_public_world_seed = orig_seed_fn
 
 
@@ -1461,3 +1494,800 @@ def test_s1_single_pass_replay_diag_matches_reconstructed_table_bit_for_bit(
     validate_advice_for_view(view_g, res, declared_facts=facts_g)
     assert res.metadata["fast_table_ok"] is True
     assert res.metadata["route"] == "s1_4p_guard"
+
+
+# ---------------------------------------------------------------------------
+# V2_PureSearch Acceptance Tests (a)-(f)
+# ---------------------------------------------------------------------------
+
+
+def test_v2_pure_search_zero_torch_import_and_locked_onnx_sha256() -> None:
+    """Gate (a): verify_v5_vendor_manifest passes, zero torch import across full V2 stack, ONNX SHA unchanged."""
+    import hashlib
+
+    info = verify_v5_vendor_manifest()
+    assert info["dual_native_s1_files"] == 4
+    if S1_LOCAL_BUNDLE.is_dir():
+        onnx_path = S1_LOCAL_BUNDLE / "weights" / "hq1_b05_merged_fp32.onnx"
+        assert hashlib.sha256(onnx_path.read_bytes()).hexdigest() == S1_EXPECTED_SHA256
+
+    code = (
+        f"import sys, builtins\n"
+        f"sys.path.insert(0, {str(ROOT / 'src')!r})\n"
+        "real_import = builtins.__import__\n"
+        "def guard(name, *a, **kw):\n"
+        "    if name.partition('.')[0] == 'torch':\n"
+        "        raise AssertionError('forbidden torch import: ' + name)\n"
+        "    return real_import(name, *a, **kw)\n"
+        "builtins.__import__ = guard\n"
+        "from guance.infrastructure.model.danks_v5.onnx_runtime import verify_v5_vendor_manifest\n"
+        "from guance.infrastructure.model.danks_v5.vendor import s1_guard, s1_engine\n"
+        "from guance.infrastructure.model.danks_v5 import adapter, provider\n"
+        "verify_v5_vendor_manifest()\n"
+        "prior = s1_guard.OpeningDoublingPriorModel.locked_default()\n"
+        "assert prior.W.shape == (11, 2) and prior.b.shape == (1, 2)\n"
+        "assert 'torch' not in sys.modules\n"
+    )
+    proc = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_v2_ccw_to_cw_seat_multiplier_reflection_all_4_seats(
+    loaded_s1_advisor: DanksV5Advisor,
+) -> None:
+    """Gate (b): CCW wire -> CW DanKS reflection places 4x/2x enemy multipliers on exact e1/e2 for all 4 seats."""
+    # Exact algebraic check: cw[danks_seat(w)] == wire[w] -> (m0, m3, m2, m1)
+    assert reflect_wire_seat_mults_to_cw((10, 20, 30, 40)) == (10, 40, 30, 20)
+    assert reflect_wire_seat_mults_to_cw(None) is None
+    assert reflect_wire_seat_mults_to_cw((1, 2, 3)) is None
+    assert reflect_wire_seat_mults_to_cw((1, True, 2, 4)) is None  # type: ignore[arg-type]
+
+    cpp = loaded_s1_advisor._loaded._native_mod
+    if cpp is None:
+        pytest.skip("local _danks_v5_cpp extension required")
+
+    # For EVERY my_seat_wire in {0, 1, 2, 3}, place 4x on next_opp (right in Guance CCW) and 1x on prev_opp (left),
+    # then flip to 1x on next_opp and 4x on prev_opp. Verify BOTH seat-index alignment AND posterior bomb shift
+    # in `sample_w_m2_struct_human_worlds`!
+    for my_wire in range(4):
+        my_cw = danks_seat(my_wire)
+        e1_cw = (my_cw + 1) % 4  # DanKS next_opp <-> Guance (my_wire - 1) % 4
+        e2_cw = (my_cw + 3) % 4  # DanKS prev_opp <-> Guance (my_wire + 1) % 4
+        next_opp_wire = (my_wire - 1) % 4
+        prev_opp_wire = (my_wire + 1) % 4
+
+        mults_wire_e1_4x = [1, 1, 1, 1]
+        mults_wire_e1_4x[next_opp_wire] = 4
+        mults_wire_e1_4x[prev_opp_wire] = 1
+        cw_e1_4x = reflect_wire_seat_mults_to_cw(tuple(mults_wire_e1_4x))
+        assert cw_e1_4x is not None
+        assert cw_e1_4x[e1_cw] == 4 and cw_e1_4x[e2_cw] == 1
+        assert cw_e1_4x[my_cw] == 1 and cw_e1_4x[(my_cw + 2) % 4] == 1
+
+        mults_wire_e2_4x = [1, 1, 1, 1]
+        mults_wire_e2_4x[next_opp_wire] = 1
+        mults_wire_e2_4x[prev_opp_wire] = 4
+        cw_e2_4x = reflect_wire_seat_mults_to_cw(tuple(mults_wire_e2_4x))
+        assert cw_e2_4x is not None
+        assert cw_e2_4x[e1_cw] == 1 and cw_e2_4x[e2_cw] == 4
+
+        # Empirical check on a real FastTable where `tbl.current_seat == my_cw` (opening deal, 27 cards each)
+        tbl = cpp.FastTable(512)
+        tbl.reset_seeded(55500 + my_wire, 0, my_cw, 0)
+        assert int(tbl.current_seat) == my_cw
+        ctx = build_public_root_context_from_table_safe(tbl)
+        m2_own = np.full((54,), 0.5, dtype=np.float32)
+        m2_th = np.full((14,), 0.5, dtype=np.float32)
+
+        w_e1 = sample_w_m2_struct_human_worlds(
+            cpp,
+            ctx,
+            m2_owner_probs_54=m2_own,
+            m2_threat_probs_14=m2_th,
+            seat_double_mults_cw=cw_e1_4x,
+            room_tag="classic_middle",
+            beta_mult=1.0,
+            human_pass_calibration=True,
+            m_small=4,
+            m_large=6,
+            pool_size=384,
+            seed=9900 + my_wire,
+            build_tables=False,
+            return_diagnostics=True,
+        )
+        w_e2 = sample_w_m2_struct_human_worlds(
+            cpp,
+            ctx,
+            m2_owner_probs_54=m2_own,
+            m2_threat_probs_14=m2_th,
+            seat_double_mults_cw=cw_e2_4x,
+            room_tag="classic_middle",
+            beta_mult=1.0,
+            human_pass_calibration=True,
+            m_small=4,
+            m_large=6,
+            pool_size=384,
+            seed=9900 + my_wire,
+            build_tables=False,
+            return_diagnostics=True,
+        )
+        assert w_e1["mult_applied"] is True and w_e2["mult_applied"] is True
+        # When e1 has 4x & e2 has 1x, posterior E[est_bomb_cnt(e1) - est_bomb_cnt(e2)] MUST strictly exceed
+        # the flipped case (e1=1x, e2=4x) — proving zero left/right enemy inversion on every seat!
+        diff_e1_4x = float(
+            np.dot(w_e1["posterior_weights"], w_e1["feat_nx_pool"]["est_bomb_cnt"] - w_e1["feat_pv_pool"]["est_bomb_cnt"])
+        )
+        diff_e2_4x = float(
+            np.dot(w_e2["posterior_weights"], w_e2["feat_nx_pool"]["est_bomb_cnt"] - w_e2["feat_pv_pool"]["est_bomb_cnt"])
+        )
+        assert diff_e1_4x > diff_e2_4x + 0.15, (
+            f"seat wire={my_wire} cw={my_cw}: expected e1_4x bomb delta > e2_4x, got {diff_e1_4x:.4f} vs {diff_e2_4x:.4f}"
+        )
+
+
+def test_v2_2enemy_hidden_swap_zero_peeking_with_mult_and_human_pass_cal(
+    loaded_s1_advisor: DanksV5Advisor,
+    sampled_real_states,
+) -> None:
+    """Gate (c): 2-enemy hidden card swap produces strictly 0.0 diff with mults=(1,4,1,2) & human_pass_cal=True."""
+    from guance.infrastructure.model.danks_v5.adapter import prepare_v5_dual_turn, validate_danks_history_provenance
+    from guance.infrastructure.model.danks_v5.vendor.belief_sir import build_fast_table_with_enemy_hands
+    from guance.infrastructure.model.danks_v5.vendor.blade_math import reconstruct_midgame_fast_table
+
+    cpp = loaded_s1_advisor._loaded._native_mod
+    engine = loaded_s1_advisor._loaded.engine
+    tbl, hist = sampled_real_states["gate_4p"]
+    view, facts, _partner = _build_view_and_partner_from_played_table(
+        tbl=tbl, history_records=hist, game_id="s1_v2_swap_zero_peek", deal_ts=time.time()
+    )
+    replay = validate_danks_history_provenance(view, facts)
+    target_decl = facts.current_winning_declaration.declaration if not view.free_lead else None
+    dual_turn = prepare_v5_dual_turn(view, target_decl, facts, replay)
+    hands_now = tbl.hands_54()
+    my_cw = dual_turn.my_seat_cw
+    ft_diag: dict[str, Any] = {}
+    tbl_a = reconstruct_midgame_fast_table(
+        fast_table_cls=cpp.FastTable,
+        my_seat=my_cw,
+        level=dual_turn.level_label,
+        my_hand_54=hands_now[my_cw].astype(np.int16),
+        partner_hand_54=hands_now[(my_cw + 2) % 4].astype(np.int16),
+        public_counts_rel=dual_turn.public_counts_rel,
+        played_by_rel_seat=dual_turn.played_rel_4x54,
+        history_events=dual_turn.history_events,
+        current_kind=dual_turn.current_kind,
+        current_rank=dual_turn.current_rank,
+        current_size=dual_turn.current_size,
+        local_first_seat=dual_turn.first_seat_cw,
+        diag_out=ft_diag,
+    )
+    assert tbl_a is not None
+    hist_steps = ft_diag["history_steps"]
+    ctx_a = build_public_root_context_from_reconstructed_table(cpp, tbl_a, hist_steps)
+    assert len(ctx_a.enemy_pass_events) >= 1
+
+    # Construct swapped hidden 2-enemy hand split with identical public unseen pool & counts
+    unseen = ctx_a.enemy_unseen_54
+    flat_u = np.repeat(np.arange(54, dtype=np.uint8), unseen)[::-1]
+    alt_nh = np.bincount(flat_u[: ctx_a.next_c], minlength=54).astype(np.uint8)
+    alt_ph = (unseen - alt_nh).astype(np.uint8)
+    tbl_b = build_fast_table_with_enemy_hands(
+        cpp=cpp,
+        lvl_idx=ctx_a.lvl_idx,
+        first_player=ctx_a.first_player,
+        my_seat=ctx_a.actor_seat,
+        hands_54=np.asarray(tbl_a.hands_54(), dtype=np.uint8),
+        played_by_seat_54=np.asarray(tbl_a.played_by_seat(), dtype=np.uint8),
+        history_steps=hist_steps,
+        next_hand_54=alt_nh,
+        prev_hand_54=alt_ph,
+    )
+    ctx_b = build_public_root_context_from_table_safe(
+        tbl_b, history_steps=hist_steps, enemy_pass_events=ctx_a.enemy_pass_events
+    )
+
+    out_a = engine.infer_tables([tbl_a], return_m2=True, return_pv3=True)
+    out_b = engine.infer_tables([tbl_b], return_m2=True, return_pv3=True)
+    assert float(np.max(np.abs(out_a["scores"][0] - out_b["scores"][0]))) == 0.0
+    assert float(np.max(np.abs(out_a["m2_owner_probs_54"][0] - out_b["m2_owner_probs_54"][0]))) == 0.0
+    assert float(np.max(np.abs(out_a["m2_threat_probs_14"][0] - out_b["m2_threat_probs_14"][0]))) == 0.0
+
+    mults_cw = (1, 4, 1, 2)
+    ws_a = sample_w_m2_struct_human_worlds(
+        cpp,
+        ctx_a,
+        m2_owner_probs_54=out_a["m2_owner_probs_54"][0],
+        m2_threat_probs_14=out_a["m2_threat_probs_14"][0],
+        seat_double_mults_cw=mults_cw,
+        room_tag="classic_middle",
+        beta_mult=1.0,
+        human_pass_calibration=True,
+        m_small=4,
+        m_large=6,
+        pool_size=384,
+        seed=777777,
+        build_tables=False,
+        return_diagnostics=True,
+    )
+    ws_b = sample_w_m2_struct_human_worlds(
+        cpp,
+        ctx_b,
+        m2_owner_probs_54=out_b["m2_owner_probs_54"][0],
+        m2_threat_probs_14=out_b["m2_threat_probs_14"][0],
+        seat_double_mults_cw=mults_cw,
+        room_tag="classic_middle",
+        beta_mult=1.0,
+        human_pass_calibration=True,
+        m_small=4,
+        m_large=6,
+        pool_size=384,
+        seed=777777,
+        build_tables=False,
+        return_diagnostics=True,
+    )
+    assert ws_a["mult_applied"] is True and ws_b["mult_applied"] is True
+    assert float(np.max(np.abs(ws_a["nh_pool"].astype(np.int32) - ws_b["nh_pool"].astype(np.int32)))) == 0.0
+    assert float(np.max(np.abs(ws_a["ph_pool"].astype(np.int32) - ws_b["ph_pool"].astype(np.int32)))) == 0.0
+    assert float(np.max(np.abs(ws_a["ll_mult"] - ws_b["ll_mult"]))) == 0.0
+    assert float(np.max(np.abs(ws_a["posterior_weights"] - ws_b["posterior_weights"]))) == 0.0
+    assert ws_a["ess"] == ws_b["ess"]
+    for nh_a, nh_b, ph_a, ph_b in zip(ws_a["nh_list"], ws_b["nh_list"], ws_a["ph_list"], ws_b["ph_list"]):
+        assert np.array_equal(nh_a, nh_b) and np.array_equal(ph_a, ph_b)
+
+    dec_a = engine.decide_fast_table(
+        tbl_a,
+        pub_ctx=ctx_a,
+        seed_base=515151,
+        seat_double_mults_cw=mults_cw,
+        room_tag="classic_middle",
+        beta_mult=1.0,
+        human_pass_calibration=True,
+    )
+    dec_b = engine.decide_fast_table(
+        tbl_b,
+        pub_ctx=ctx_b,
+        seed_base=515151,
+        seat_double_mults_cw=mults_cw,
+        room_tag="classic_middle",
+        beta_mult=1.0,
+        human_pass_calibration=True,
+    )
+    assert dec_a.route == "s1_4p_guard" and dec_b.route == "s1_4p_guard"
+    assert dec_a.mult_applied is True and dec_b.mult_applied is True
+    assert dec_a.human_pass_cal_applied is True and dec_b.human_pass_cal_applied is True
+    assert dec_a.action_idx == dec_b.action_idx
+    assert float(np.max(np.abs(dec_a.b05_scores - dec_b.b05_scores))) == 0.0
+    assert float(np.max(np.abs(dec_a.q_ev - dec_b.q_ev))) == 0.0
+
+
+def test_v2_mult_none_bit_exact_degradation_and_invalid_mult_failsafe(
+    loaded_s1_advisor: DanksV5Advisor,
+    sampled_real_states,
+) -> None:
+    """Gate (d): exact 0.0 degradation to W_m2_struct when mult=None & human_pass_cal=False, plus fail-safe."""
+    from guance.infrastructure.model.danks_v5.adapter import prepare_v5_dual_turn, validate_danks_history_provenance
+    from guance.infrastructure.model.danks_v5.vendor.blade_math import reconstruct_midgame_fast_table
+
+    cpp = loaded_s1_advisor._loaded._native_mod
+    engine = loaded_s1_advisor._loaded.engine
+    tbl, hist = sampled_real_states["gate_4p"]
+    view, facts, _partner = _build_view_and_partner_from_played_table(
+        tbl=tbl, history_records=hist, game_id="s1_v2_degrade", deal_ts=time.time()
+    )
+    replay = validate_danks_history_provenance(view, facts)
+    target_decl = facts.current_winning_declaration.declaration if not view.free_lead else None
+    dual_turn = prepare_v5_dual_turn(view, target_decl, facts, replay)
+    hands_now = tbl.hands_54()
+    my_cw = dual_turn.my_seat_cw
+    ft_diag: dict[str, Any] = {}
+    recon = reconstruct_midgame_fast_table(
+        fast_table_cls=cpp.FastTable,
+        my_seat=my_cw,
+        level=dual_turn.level_label,
+        my_hand_54=hands_now[my_cw].astype(np.int16),
+        partner_hand_54=hands_now[(my_cw + 2) % 4].astype(np.int16),
+        public_counts_rel=dual_turn.public_counts_rel,
+        played_by_rel_seat=dual_turn.played_rel_4x54,
+        history_events=dual_turn.history_events,
+        current_kind=dual_turn.current_kind,
+        current_rank=dual_turn.current_rank,
+        current_size=dual_turn.current_size,
+        local_first_seat=dual_turn.first_seat_cw,
+        diag_out=ft_diag,
+    )
+    assert recon is not None
+    ctx = build_public_root_context_from_reconstructed_table(cpp, recon, ft_diag["history_steps"])
+    out = engine.infer_tables([recon], return_m2=True, return_pv3=False)
+    m2_own = out["m2_owner_probs_54"][0]
+    m2_th = out["m2_threat_probs_14"][0]
+
+    ref = sample_w_m2_struct_worlds(
+        cpp, ctx, m2_owner_probs_54=m2_own, m2_threat_probs_14=m2_th, m_small=4, m_large=6, pool_size=384, seed=600123
+    )
+    deg_none = sample_w_m2_struct_human_worlds(
+        cpp,
+        ctx,
+        m2_owner_probs_54=m2_own,
+        m2_threat_probs_14=m2_th,
+        seat_double_mults_cw=None,
+        beta_mult=1.0,
+        human_pass_calibration=False,
+        m_small=4,
+        m_large=6,
+        pool_size=384,
+        seed=600123,
+    )
+    deg_beta0 = sample_w_m2_struct_human_worlds(
+        cpp,
+        ctx,
+        m2_owner_probs_54=m2_own,
+        m2_threat_probs_14=m2_th,
+        seat_double_mults_cw=(1, 4, 2, 4),
+        beta_mult=0.0,
+        human_pass_calibration=False,
+        m_small=4,
+        m_large=6,
+        pool_size=384,
+        seed=600123,
+    )
+    for deg in (deg_none, deg_beta0):
+        assert deg["sampler"] == "W_m2_struct"
+        assert deg["mult_applied"] is False
+        assert deg["ess"] == ref["ess"]
+        assert deg["selected_from_cohesive_proposal_frac"] == ref["selected_from_cohesive_proposal_frac"]
+        for a, b in zip(deg["nh_list"], ref["nh_list"]):
+            assert float(np.max(np.abs(a.astype(np.int32) - b.astype(np.int32)))) == 0.0
+        for a, b in zip(deg["ph_list"], ref["ph_list"]):
+            assert float(np.max(np.abs(a.astype(np.int32) - b.astype(np.int32)))) == 0.0
+
+    # Fail-safe on malformed / out-of-set multipliers: never raises, silently degrades to ll_mult == 0.0
+    for bad_mults in (
+        (0, 99, 1, 1),
+        (1, 3, 1, 2),
+        (1, 2),
+        (1, 2, 4, 1, 1),
+        "1241",
+    ):
+        ws_bad = sample_w_m2_struct_human_worlds(
+            cpp,
+            ctx,
+            m2_owner_probs_54=m2_own,
+            m2_threat_probs_14=m2_th,
+            seat_double_mults_cw=bad_mults,  # type: ignore[arg-type]
+            beta_mult=1.0,
+            human_pass_calibration=False,
+            m_small=4,
+            m_large=6,
+            pool_size=384,
+            seed=600123,
+            build_tables=False,
+            return_diagnostics=True,
+        )
+        assert ws_bad["mult_applied"] is False
+        assert float(np.max(np.abs(ws_bad["ll_mult"]))) == 0.0
+        assert ws_bad["ess"] == ref["ess"]
+        for a, b in zip(ws_bad["nh_list"], ref["nh_list"]):
+            assert np.array_equal(a, b)
+
+    # Strict 27-card conservation in extract_opening_hand_27_features_vec + Fail-Closed skip in sampler
+    bad_h = np.zeros((2, 54), dtype=np.int32)
+    bad_h[:, :26] = 1
+    with pytest.raises(ValueError, match="27-CARD CONSERVATION"):
+        extract_opening_hand_27_features_vec(bad_h, 0, "classic_middle")
+
+    from copy import deepcopy
+
+    ctx_bad27 = deepcopy(ctx)
+    ctx_bad27.played_by_seat_54 = ctx.played_by_seat_54.copy()
+    e1 = (int(ctx.actor_seat) + 1) % 4
+    ctx_bad27.played_by_seat_54[e1, 0] = (int(ctx_bad27.played_by_seat_54[e1, 0]) + 1) % 255
+    ws_bad27 = sample_w_m2_struct_human_worlds(
+        cpp,
+        ctx_bad27,
+        m2_owner_probs_54=m2_own,
+        m2_threat_probs_14=m2_th,
+        seat_double_mults_cw=(1, 4, 1, 2),
+        beta_mult=1.0,
+        human_pass_calibration=True,
+        m_small=4,
+        m_large=6,
+        pool_size=64,
+        seed=600123,
+        build_tables=False,
+        return_diagnostics=True,
+    )
+    assert ws_bad27["mult_applied"] is False
+    assert float(np.max(np.abs(ws_bad27["ll_mult"]))) == 0.0
+
+    # Verify locked 24-param constants match upstream phase1_summary.json bit-for-bit when present
+    phase1_path = Path(r"D:\project\DanKS\runs\human_sim_phase1_local_v1\phase1_summary.json")
+    if phase1_path.is_file():
+        import hashlib
+
+        assert hashlib.sha256(phase1_path.read_bytes()).hexdigest() == LOCKED_OPENING_DOUBLING_PRIOR_SHA256
+        dp_doc = json.loads(phase1_path.read_text(encoding="utf-8"))["opening_doubling_prior"][
+            "joint_t108_plus_t54_solo_partner"
+        ]
+        prior_file = OpeningDoublingPriorModel.from_dict(dp_doc)
+        prior_emb = OpeningDoublingPriorModel.locked_default()
+        assert float(np.max(np.abs(prior_file.mu - prior_emb.mu))) == 0.0
+        assert float(np.max(np.abs(prior_file.sd - prior_emb.sd))) == 0.0
+        assert float(np.max(np.abs(prior_file.W - prior_emb.W))) == 0.0
+        assert float(np.max(np.abs(prior_file.b - prior_emb.b))) == 0.0
+
+
+def test_v2_c6_urgent_k5_candidates_and_3lock_1t_rules() -> None:
+    """Gate (e): C6 urgent K=5 guarantees best non-bomb + cheapest 4-bomb; 3-Lock 1T enforces all 3 locks."""
+    # Build synthetic follow table where leading enemy (seat 1) has 3 cards remaining (<= 4 -> C6 urgent!)
+    # Level = "2" (lvl_idx=0 -> wild card cid = 13 = H2).
+    # Legal actions (8 total):
+    #   0: PASS (highest B05 score = 5.0 -> slot 0 base_top1)
+    #   1: StraightFlush (B05 = 4.5, tier 2)
+    #   2: 5-Bomb (B05 = 4.4, tier 1)
+    #   3: 4-Bomb using wild H2 (B05 = 4.3, tier 0, wild=1)
+    #   4: 4-Bomb natural rank A (B05 = 4.2, tier 0, wild=0, rk_str=11)
+    #   5: 4-Bomb natural rank 3 (B05 = 1.0, tier 0, wild=0, rk_str=0 -> CHEAPEST BOMB!)
+    #   6: Non-bomb Pair K (B05 = 2.0 -> BEST NON-BOMB!)
+    #   7: Non-bomb Pair Q (B05 = 0.5)
+    meta = np.array(
+        [
+            [v5_schema.KIND_PASS_IDX, 15, 0],
+            [v5_schema.KIND_STRAIGHT_FLUSH_IDX, 5, 5],
+            [v5_schema.KIND_BOMB_IDX, 6, 5],
+            [v5_schema.KIND_BOMB_IDX, 1, 4],
+            [v5_schema.KIND_BOMB_IDX, 12, 4],
+            [v5_schema.KIND_BOMB_IDX, 1, 4],
+            [v5_schema.KIND_PAIR_IDX, 11, 2],
+            [v5_schema.KIND_PAIR_IDX, 10, 2],
+        ],
+        dtype=np.int32,
+    )
+    cards_by_act = [
+        [],
+        [2, 3, 4, 5, 6],
+        [6, 19, 32, 45, 6],
+        [1, 14, 27, 13],  # uses wild cid=13 (H2)
+        [12, 25, 38, 51],
+        [1, 14, 27, 40],  # natural 4-bomb of 3s (no wild, lowest rank!)
+        [11, 24],
+        [10, 23],
+    ]
+    cf_list: list[int] = []
+    co_list: list[int] = [0]
+    for cl in cards_by_act:
+        cf_list.extend(cl)
+        co_list.append(len(cf_list))
+    cf = np.asarray(cf_list, dtype=np.uint8)
+    co = np.asarray(co_list, dtype=np.int32)
+    scores = np.array([5.0, 4.5, 4.4, 4.3, 4.2, 1.0, 2.0, 0.5], dtype=np.float32)
+    pv3_a = np.zeros((8, 28), dtype=np.float32)
+
+    class _UrgentTable:
+        current_seat = 0
+        level_idx = 0
+        is_free_lead = False
+        trick_kind = v5_schema.KIND_PAIR_IDX
+        trick_size = 2
+        trick_greater_pos = 1  # enemy seat 1 holds trick
+        public_counts = [10, 3, 12, 11]  # enemy holder has 3 <= 4 cards!
+
+        def legal_actions_arrays(self):
+            return meta, cf, co
+
+    cands, tags = select_v2_pruned_candidates(_UrgentTable(), scores, pv3_a, k_max=5)
+    assert len(cands) == 5
+    assert cands[0] == 0 and tags[0] == "base_top1"
+    assert 6 in cands and tags[cands.index(6)] == "urgent_best_nonbomb"
+    assert 5 in cands and tags[cands.index(5)] == "urgent_cheapest_bomb"
+    # Verify _bomb_cost_sort_key strictly prefers natural 4-bomb over wild 4-bomb, 5-bomb, and SF
+    k_nat4 = _bomb_cost_sort_key(v5_schema.KIND_BOMB_IDX, 1, 4, 0, False, 1.0)
+    k_wild4 = _bomb_cost_sort_key(v5_schema.KIND_BOMB_IDX, 1, 4, 0, True, 4.3)
+    k_5b = _bomb_cost_sort_key(v5_schema.KIND_BOMB_IDX, 6, 5, 0, False, 4.4)
+    k_sf = _bomb_cost_sort_key(v5_schema.KIND_STRAIGHT_FLUSH_IDX, 5, 5, 0, False, 4.5)
+    assert k_nat4 < k_wild4 < k_5b < k_sf
+
+    # Piecewise human pass calibration: non-alarm PASS (holder_cards_rem=10) does NOT penalize bombs,
+    # sprint-alarm PASS (holder_cards_rem=3) DOES penalize bombs.
+    feat_bomb = {
+        "has_bomb": np.array([1.0, 0.0]),
+        "has_big_bomb": np.array([1.0, 0.0]),
+        "max_single_str": np.array([14, 14]),
+    }
+    feat_zero = {
+        "has_bomb": np.array([0.0, 0.0]),
+        "has_big_bomb": np.array([0.0, 0.0]),
+        "max_single_str": np.array([5, 5]),
+    }
+    ev_non_alarm = [PublicPassEvent(0, v5_schema.KIND_SINGLE_IDX, 5, 1, True, 10, 10)]
+    ev_alarm = [PublicPassEvent(0, v5_schema.KIND_SINGLE_IDX, 5, 1, True, 3, 10)]
+    s_non_alarm = _compute_human_calibrated_pass_consistency_vec(
+        ev_non_alarm, feat_bomb, feat_zero, np.zeros(2), np.zeros(2), 0
+    )
+    s_alarm = _compute_human_calibrated_pass_consistency_vec(
+        ev_alarm, feat_bomb, feat_zero, np.zeros(2), np.zeros(2), 0
+    )
+    assert s_non_alarm[0] >= s_non_alarm[1]  # non-alarm does not penalize holding bomb
+    assert s_alarm[0] < s_alarm[1] - 1.0     # sprint-alarm strongly penalizes holding bomb
+
+    # 3-Lock 1T checks on select_v2_action_lcb_tempo:
+    g_raw = np.array([[4.0] * 6, [4.0] * 6], dtype=np.float64)
+    sdw = np.array([[4.0] * 6, [0.0] * 6], dtype=np.float64)
+    gdw = np.array([[4.0] * 6, [2.0] * 6], dtype=np.float64)
+    sc = np.array([2.0, 0.5], dtype=np.float64)
+    is1t = np.array([False, True], dtype=bool)
+    all_term = np.ones((2, 6), dtype=bool)
+
+    # All 3 locks satisfied (free lead) -> switches via 3-Lock 1T
+    sel_ok = select_v2_action_lcb_tempo(
+        g_raw, all_term, sdw, gdw, sc, is1t, is_free_lead=True, holder_is_enemy=False, holder_cards_rem=0
+    )
+    assert sel_ok["best_k"] == 1 and sel_ok["switched_via_3lock_1t"] is True
+
+    # All 3 locks satisfied (enemy leads with <= 6 cards) -> switches via 3-Lock 1T
+    sel_e6 = select_v2_action_lcb_tempo(
+        g_raw, all_term, sdw, gdw, sc, is1t, is_free_lead=False, holder_is_enemy=True, holder_cards_rem=6
+    )
+    assert sel_e6["best_k"] == 1 and sel_e6["switched_via_3lock_1t"] is True
+
+    # Lock ① broken (one truncated branch) -> MUST NOT trigger 3-Lock 1T!
+    not_all_term = all_term.copy()
+    not_all_term[0, 3] = False
+    sel_l1 = select_v2_action_lcb_tempo(
+        g_raw, not_all_term, sdw, gdw, sc, is1t, is_free_lead=True, holder_is_enemy=False, holder_cards_rem=0
+    )
+    assert sel_l1["best_k"] == 0 and sel_l1["switched_via_3lock_1t"] is False
+
+    # Lock ② broken (partner leads -> is_free_lead=False, holder_is_enemy=False) -> MUST NEVER trigger!
+    sel_l2_pt = select_v2_action_lcb_tempo(
+        g_raw, all_term, sdw, gdw, sc, is1t, is_free_lead=False, holder_is_enemy=False, holder_cards_rem=2
+    )
+    assert sel_l2_pt["best_k"] == 0 and sel_l2_pt["switched_via_3lock_1t"] is False
+
+    # Lock ② broken (enemy leads with 7 > 6 cards) -> MUST NOT trigger!
+    sel_l2_e7 = select_v2_action_lcb_tempo(
+        g_raw, all_term, sdw, gdw, sc, is1t, is_free_lead=False, holder_is_enemy=True, holder_cards_rem=7
+    )
+    assert sel_l2_e7["best_k"] == 0 and sel_l2_e7["switched_via_3lock_1t"] is False
+
+    # Lock ③ broken (single world raw downside) -> MUST NOT trigger!
+    g_raw_down = g_raw.copy()
+    g_raw_down[1, 0] = 2.0
+    sel_l3 = select_v2_action_lcb_tempo(
+        g_raw_down, all_term, sdw, gdw, sc, is1t, is_free_lead=True, holder_is_enemy=False, holder_cards_rem=0
+    )
+    assert sel_l3["best_k"] == 0 and sel_l3["switched_via_3lock_1t"] is False
+
+
+def test_v2_isolated_table_mult_passthrough_and_zero_public_view_pollution(
+    loaded_s1_advisor: DanksV5Advisor,
+    sampled_real_states,
+    tmp_path: Path,
+) -> None:
+    """Gate (f): CanonicalPublicGameView.v1 zero-pollution, worker opt-in isolation, ModelService strip, and decision_meta."""
+    import io
+    from guance.contracts import PUBLIC_RECOMMENDATION_KIND, PublicRecommendationRequestV2, RequestIdentity
+    from guance.domain.events import (
+        DealEvent,
+        InformationalEvent,
+        OwnSeatCandidateEvent,
+        StartEvent,
+        UNCONFIRMED_SEAT,
+    )
+    from guance.domain.state import GameState
+    from guance.infrastructure.model import worker as model_worker
+    from tests.infrastructure.test_offline_eval_sync import _HeadlessViewModel, _make_paths
+
+    # 1. CanonicalPublicGameView.v1 & state_version are 100% byte-invariant to cmd=3003 live multipliers
+    all_108 = [
+        ((s << 4) | r) | (d << 8)
+        for d in (0, 1)
+        for s in (1, 2, 3, 4)
+        for r in range(1, 14)
+    ] + [0x0E, 0x0F, 0x10E, 0x10F]
+    hand_27 = tuple(sorted(all_108[:27]))
+    st_plain = GameState("g_pollute")
+    st_plain.apply_deal(DealEvent(level=2, hand=hand_27, my_seat=UNCONFIRMED_SEAT))
+    assert st_plain.apply_own_seat_candidate(
+        OwnSeatCandidateEvent(candidate_seat=0, candidate_seat_present=True, referenced_cards=hand_27)
+    ) is True
+    st_plain.apply_start(StartEvent(first_seat=0, first_seat_present=True))
+    obs_plain = st_plain.observation("sess-p", 100.0)
+    assert obs_plain is not None
+    view_plain_bytes = json.dumps(CanonicalPublicGameView.from_observation(obs_plain).to_dict(), sort_keys=True)
+
+    st_mult = GameState("g_pollute")
+    st_mult.apply_deal(DealEvent(level=2, hand=hand_27, my_seat=UNCONFIRMED_SEAT))
+    assert st_mult.apply_own_seat_candidate(
+        OwnSeatCandidateEvent(candidate_seat=0, candidate_seat_present=True, referenced_cards=hand_27)
+    ) is True
+    st_mult.set_room_terms(ticket=600, base_score=4000, cap=70000)
+    st_mult.apply_informational(
+        InformationalEvent(command=3003, reported_actor_seat=3, reported_seat_snapshot=(1, 2, 1, 4))
+    )
+    st_mult.apply_start(StartEvent(first_seat=0, first_seat_present=True))
+    obs_mult = st_mult.observation("sess-p", 100.0)
+    assert obs_mult is not None
+    assert obs_mult.state_version == obs_plain.state_version
+    view_mult_bytes = json.dumps(CanonicalPublicGameView.from_observation(obs_mult).to_dict(), sort_keys=True)
+    assert view_mult_bytes == view_plain_bytes
+    assert st_mult.live_seat_snapshot == (1, 2, 1, 4)
+    assert st_mult.live_room_tag == "classic_middle"
+
+    # 2. Worker forwards table_mult_obs ONLY to opt-in supports_table_mult_obs advisors (zero impact on non-S1)
+    tbl, hist = sampled_real_states["gate_4p"]
+    view, facts, partner_wire = _build_view_and_partner_from_played_table(
+        tbl=tbl, history_records=hist, game_id="s1_v2_ipc_g1", deal_ts=time.time()
+    )
+    mult_wire = TableMultObservationWire(seat_double_mults_wire=(1, 4, 1, 2), room_tag="classic_middle")
+
+    def _run_worker(advisor_obj: Any) -> list[dict[str, Any]]:
+        class _Fac:
+            def create(self, _src: str, requested_device: str = "auto") -> Any:
+                return advisor_obj
+
+        ids = {
+            "request_id": "req-v2-1",
+            "session_id": view.session_id,
+            "game_id": view.game_id,
+            "state_version": view.state_version,
+            "epoch": 0,
+            "generation": 0,
+        }
+        ctrl_ids = {
+            "request_id": "load-v2-1",
+            "session_id": "",
+            "game_id": "",
+            "state_version": 0,
+            "epoch": 0,
+            "generation": 0,
+        }
+        msgs = [
+            model_worker.envelope("load", ctrl_ids, source="dummy"),
+            model_worker.envelope(
+                "recommend",
+                ids,
+                request_kind=PUBLIC_RECOMMENDATION_KIND,
+                observation=view.to_dict(),
+                declared_facts=facts.to_dict(),
+                partner_eval_obs=partner_wire.to_dict(),
+                table_mult_obs=mult_wire.to_dict(),
+            ),
+            model_worker.envelope("stop", {**ctrl_ids, "request_id": "stop-v2-1"}),
+        ]
+        out_s = io.StringIO()
+        rc = model_worker.run(
+            input_stream=io.StringIO("".join(json.dumps(m) + "\n" for m in msgs)),
+            output_stream=out_s,
+            factory=_Fac(),  # type: ignore[arg-type]
+        )
+        assert rc == 0
+        return [json.loads(line) for line in out_s.getvalue().splitlines() if line.strip()]
+
+    # Non-S1 dual advisor (supports_partner_eval_obs=True, supports_table_mult_obs=False) never receives table_mult_obs
+    blade_calls: list[Any] = []
+
+    class _BladeLikeAdvisor:
+        supports_declared_facts = True
+        supports_partner_eval_obs = True
+
+        def load(self) -> ModelMetadata:
+            return ModelMetadata(status="loaded", provider="danks_v5", model_version="v50")
+
+        def recommend(self, v, req_id, declared_facts=None, partner_eval_obs=None):
+            blade_calls.append((req_id, partner_eval_obs))
+            return loaded_s1_advisor.recommend(v, req_id, declared_facts=declared_facts, partner_eval_obs=partner_eval_obs)
+
+        def close(self) -> None:
+            pass
+
+    blade_out = _run_worker(_BladeLikeAdvisor())
+    assert len(blade_calls) == 1
+    assert any(m.get("type") == "result" for m in blade_out)
+
+    # Real S1 advisor via worker JSONL IPC (supports_table_mult_obs=True) receives table_mult_obs & emits whitelisted V2 decision_meta
+    assert loaded_s1_advisor.supports_table_mult_obs is True
+
+    class _KeepAliveS1Proxy:
+        supports_declared_facts = True
+        supports_partner_eval_obs = True
+        supports_table_mult_obs = True
+
+        def load(self) -> ModelMetadata:
+            return loaded_s1_advisor.load()
+
+        def recommend(self, v, req_id, declared_facts=None, partner_eval_obs=None, table_mult_obs=None):
+            return loaded_s1_advisor.recommend(
+                v, req_id, declared_facts=declared_facts,
+                partner_eval_obs=partner_eval_obs, table_mult_obs=table_mult_obs,
+            )
+
+        def close(self) -> None:
+            pass
+
+    s1_worker_out = _run_worker(_KeepAliveS1Proxy())
+    s1_worker_res = next(m for m in s1_worker_out if m.get("type") == "result")["result"]
+    assert s1_worker_res["metadata"]["mult_applied"] is True
+    assert s1_worker_res["metadata"]["human_pass_cal_applied"] is True
+    assert s1_worker_res["metadata"]["v2_engine_tag"] == "v2_pure_search"
+    assert "table_mult_obs" not in json.dumps(s1_worker_out)
+
+    res_s1 = loaded_s1_advisor.recommend(
+        view,
+        "req-v2-real",
+        declared_facts=facts,
+        partner_eval_obs=partner_wire,
+        table_mult_obs=mult_wire,
+    )
+    validate_advice_for_view(view, res_s1, declared_facts=facts)
+    wire_res = res_s1.to_dict()
+    assert wire_res["metadata"]["mult_applied"] is True
+    assert wire_res["metadata"]["human_pass_cal_applied"] is True
+    assert wire_res["metadata"]["switched_via_3lock_1t"] in (True, False)
+    assert wire_res["metadata"]["v2_engine_tag"] == "v2_pure_search"
+    san = sanitize_decision_meta(wire_res["metadata"])
+    assert san["mult_applied"] is True
+    assert san["human_pass_cal_applied"] is True
+    assert san["v2_engine_tag"] == "v2_pure_search"
+    assert "table_mult_obs" not in json.dumps(wire_res)
+
+    # 3. Controller extracts table_mult_obs ONLY for S1 (not Blade/legacy) & ModelService strips it before caching
+    vm = _HeadlessViewModel()
+    vm.demoMode = False
+    ctrl = GuanceController(vm, paths=_make_paths(tmp_path / "ctrl_v2"))
+    try:
+        ctrl.session._state = st_mult
+        captured: list[PublicRecommendationRequestV2] = []
+
+        class _CapClient:
+            selected_provider = "danks_v5"
+            def start(self) -> None: pass
+            def submit(self, req: PublicRecommendationRequestV2, *, timeout_seconds: float | None = None) -> str:
+                captured.append(req)
+                return "req-v2-cap"
+            def invalidate(self) -> None: pass
+            def close(self) -> None: pass
+
+        svc = ModelService()
+        svc._client = _CapClient()  # type: ignore[assignment]
+        ctrl._model = svc
+        v_open = CanonicalPublicGameView.from_observation(obs_mult)
+        f_open = DeclaredFacts(
+            schema="Guandan.DeclaredFacts.v2",
+            current_winning_declaration=CurrentWinningDeclarationFact(status="absent"),
+            history_origin="synthetic_normal_entry",
+            public_history_complete="known",
+            history_complete_value=True,
+            transport_contiguous="known",
+            transport_value=True,
+        )
+
+        # Blade active -> must NOT extract table_mult_obs
+        svc._status = ModelStatusSnapshot(
+            state=ModelLifecycleState.READY,
+            metadata=ModelMetadata(
+                provider="danks_v5",
+                runtime_contract=DANKS_V5_DUAL_SHARED_BLADE_CONTRACT,
+                capabilities={"recommend": True, "search": True},
+            ),
+        )
+        assert ctrl._extract_table_mult_obs_wire(v_open) is None
+
+        # S1 active -> extracts exact live_seat_snapshot & room_tag; ModelService strips before caching!
+        svc._status = ModelStatusSnapshot(
+            state=ModelLifecycleState.READY,
+            metadata=ModelMetadata(
+                provider="danks_v5",
+                runtime_contract=DANKS_V5_DUAL_NATIVE_S1_CONTRACT,
+                capabilities={"recommend": True, "search": True},
+            ),
+        )
+        extracted = ctrl._extract_table_mult_obs_wire(v_open)
+        assert extracted == TableMultObservationWire(seat_double_mults_wire=(1, 2, 1, 4), room_tag="classic_middle")
+        ctrl._submit_danks_advice(obs_mult, (v_open, f_open), 6.0)
+        assert len(captured) == 1
+        assert captured[0].table_mult_obs == extracted
+        assert svc._latest_public_request is not None
+        assert svc._latest_public_request.table_mult_obs is None
+        assert svc._latest_public_request.partner_eval_obs is None
+    finally:
+        ctrl.close()

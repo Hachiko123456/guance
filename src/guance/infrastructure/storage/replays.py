@@ -92,6 +92,10 @@ _SAFE_DECISION_META_KEYS = frozenset({
     "belief_postgate",
     "belief_k_1t",
     "belief_p_1t",
+    "mult_applied",
+    "human_pass_cal_applied",
+    "switched_via_3lock_1t",
+    "v2_engine_tag",
 })
 _BOMB_COMBO_TYPES = frozenset({8, 9, 10, 11})
 

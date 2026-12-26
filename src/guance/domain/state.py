@@ -392,6 +392,16 @@ class GameState:
                 step_entry["reported_values"] = list(event.reported_values)
             self._double_timeline.append(step_entry)
 
+    @property
+    def live_seat_snapshot(self) -> tuple[int, ...] | None:
+        """Read-only wire-seat doubling snapshot from cmd=3003 (never alters CanonicalPublicGameView)."""
+        return self._reported_seat_snapshot
+
+    @property
+    def live_room_tag(self) -> str:
+        """Read-only canonical room tag from fee terms (never alters CanonicalPublicGameView)."""
+        return classify_room_tag(self._room_ticket, self._room_base_score, self._room_cap)
+
     def apply_action(self, event: ActionEvent) -> None:
         candidate = self.clone()
         candidate._apply_action(event)

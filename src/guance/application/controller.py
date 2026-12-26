@@ -24,10 +24,12 @@ from guance.config import (
 from guance.contracts import (
     CanonicalAdviceResult, EngineUpdate, ModelLifecycleState, ModelStatusSnapshot,
     PartnerEvalObservationWire, PublicRecommendationRequestV2, SourceFrame,
+    TableMultObservationWire,
 )
 from guance.domain.cards import CardCodecError, card_label
 from guance.domain.session import AggregateParser, SessionEngine
 from guance.domain.state import OfflineEvalPeerObservation, StateError
+from guance.domain.table_economics import parse_four_ints
 from guance.domain.win_stats import MatchRecord
 from guance.diagnostics import DiagnosticLog
 from guance.application.debug_capture import DebugCaptureError, DebugFrameRecorder
@@ -3686,6 +3688,41 @@ class GuanceController:
             except Exception:
                 return None
 
+    def _extract_table_mult_obs_wire(self, view) -> TableMultObservationWire | None:
+        """Extract ephemeral cmd=3003 live doubling snapshot + room_tag for S1 V2_PureSearch ONLY.
+
+        Never alters CanonicalPublicGameView.v1, DeclaredFacts, or non-S1 providers.
+        """
+        if getattr(self.viewmodel, "demoMode", False):
+            return None
+        model = self._model
+        if not isinstance(model, ModelService) or model.status.get("model_status") != "ready":
+            return None
+        if model.status.metadata.runtime_contract != "danks.v5.dual_native_s1.v1":
+            return None
+        with self._lock:
+            state = self.session.state
+            if state is None or state.game_id != view.game_id:
+                return None
+            raw_snap = parse_four_ints(state.live_seat_snapshot)
+            snap = (
+                raw_snap
+                if (raw_snap is not None and all(0 <= v <= 1024 for v in raw_snap))
+                else None
+            )
+            room_tag = str(state.live_room_tag or "").strip()[:40]
+        if snap is None and not room_tag:
+            return None
+        try:
+            wire = TableMultObservationWire(
+                seat_double_mults_wire=snap,
+                room_tag=room_tag,
+            )
+            wire.validate()
+            return wire
+        except Exception:
+            return None
+
     def _submit_public_advice(self, observation) -> None:
         """Public-view submission with verified facts when trusted replay confirms.
 
@@ -3736,6 +3773,7 @@ class GuanceController:
         view, facts = verified
         _trace_hand_model(self.viewmodel, observation, "submitted", verified=verified)
         partner_eval_obs = self._extract_partner_eval_obs_wire(view)
+        table_mult_obs = self._extract_table_mult_obs_wire(view)
         self.log.write(
             "advice_submitted",
             game_id=observation.game_id,
@@ -3744,15 +3782,15 @@ class GuanceController:
             partner_card_count=(len(partner_eval_obs.cards) if partner_eval_obs is not None else 0),
             partner_rev=(int(partner_eval_obs.rev) if (partner_eval_obs is not None and partner_eval_obs.rev is not None) else 0),
         )
+        submit_kwargs: dict[str, Any] = {
+            "declared_facts": facts,
+            "budget_seconds": budget,
+        }
         if partner_eval_obs is not None:
-            self._model.submit(
-                view,
-                declared_facts=facts,
-                partner_eval_obs=partner_eval_obs,
-                budget_seconds=budget,
-            )
-        else:
-            self._model.submit(view, declared_facts=facts, budget_seconds=budget)
+            submit_kwargs["partner_eval_obs"] = partner_eval_obs
+        if table_mult_obs is not None:
+            submit_kwargs["table_mult_obs"] = table_mult_obs
+        self._model.submit(view, **submit_kwargs)
 
     def _record_advice_deferred(self, observation) -> None:
         """Clear the displayed advice and record why it was withheld."""

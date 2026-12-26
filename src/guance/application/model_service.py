@@ -11,7 +11,7 @@ from guance.contracts import (
     GameObservation, ModelContractError, ModelLifecycleState, ModelRecommendationRequest,
     DeclaredFacts, ModelStatusSnapshot, PartnerEvalObservationWire,
     PublicRecommendationRequest, PublicRecommendationRequestV2, RequestIdentity,
-    decode_canonical_advice,
+    TableMultObservationWire, decode_canonical_advice,
 )
 from guance.ports.model import (
     DANKS_PROVIDERS, DANKS_REQUEST_FAILURES, MODEL_MESSAGES, ModelBackendError, ModelClient, ModelClientFactory, ModelSource,
@@ -307,6 +307,7 @@ class ModelService:
     def submit(self, observation: GameObservation | CanonicalPublicGameView,
                *, declared_facts: 'DeclaredFacts | None' = None,
                partner_eval_obs: 'PartnerEvalObservationWire | None' = None,
+               table_mult_obs: 'TableMultObservationWire | None' = None,
                metrics_sample_id: str | None = None,
                budget_seconds: float | None = None) -> None:
         try:
@@ -332,6 +333,7 @@ class ModelService:
                 view,
                 declared_facts,
                 partner_eval_obs=partner_eval_obs,
+                table_mult_obs=table_mult_obs,
             )
             request.validate()
         self._submit_request(request, timeout_seconds=budget_seconds,
@@ -383,7 +385,7 @@ class ModelService:
                 self._early_result = None
                 self._latest_key = request.identity.key
                 self._latest_request_id = None
-                # Strip ephemeral partner_eval_obs before caching for public result/review callbacks.
+                # Strip ephemeral partner_eval_obs and table_mult_obs before caching for public result/review callbacks.
                 self._latest_public_request = (
                     PublicRecommendationRequestV2(
                         request.identity, request.view, request.declared_facts

@@ -524,9 +524,46 @@ def test_pack_release_bat_launcher_contract() -> None:
     assert "PYTHONUTF8=1" in content
     assert "GUANCE_PAUSE_IF_STANDALONE_CONSOLE=1" in content
     assert "pack_pt_release.py" in content
-    assert "--use-active" in content
+    assert 'set "DEFAULT_ARGS=--no-bundled-models"' in content
+    assert 'set "DEFAULT_ARGS=--no-bundled-models --open-output"' in content
     assert "py -3.12" in content
     assert "%*" in content
+
+    if sys.platform == "win32":
+        env = {"GUANCE_NO_PAUSE": "1", **__import__("os").environ}
+        proc_default = subprocess.run(
+            ["cmd.exe", "/c", str(bat), "--dry-run", "--exclude-capture-runtime"],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        assert proc_default.returncode == 0, proc_default.stderr or proc_default.stdout
+        plan_default = pack._parse_trailing_json(proc_default.stdout)
+        assert plan_default is not None
+        assert plan_default["mode"] == "thin_no_bundled_models"
+        assert plan_default["no_bundled_models"] is True
+        assert plan_default["bundle_dir"] is None
+        assert "--no-bundled-models" in plan_default["build_command"]
+        assert "--catalog-bundle" not in plan_default["build_command"]
+
+        if pack.DEFAULT_ACTIVE_MODEL_FILE.is_file():
+            proc_full = subprocess.run(
+                ["cmd.exe", "/c", str(bat), "--use-active", "--dry-run", "--exclude-capture-runtime"],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            assert proc_full.returncode == 0, proc_full.stderr or proc_full.stdout
+            plan_full = pack._parse_trailing_json(proc_full.stdout)
+            assert plan_full is not None
+            assert plan_full["mode"] == "active_onnx"
+            assert plan_full["no_bundled_models"] is False
 
 
 def test_run_frozen_smoke_checks_verifies_capture_helper_and_rejects_local_data_pollution(

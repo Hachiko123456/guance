@@ -48,17 +48,22 @@ from guance.infrastructure.model.danks_v5.vendor.features import (
     encode_dual_shared_v1_step,
 )
 from guance.infrastructure.model.danks_v5.vendor.s1_guard import (
+    OpeningDoublingPriorModel,
     PublicPassEvent,
     PublicRootContext,
+    _extract_trick_holder_info,
     check_4p_selective_guard_trigger,
     compute_actor_signed_g_from_finish_order,
     compute_legal_actions_hash64,
     is_3p_perfect_info,
     normalize_finish_order,
+    sample_w_m2_struct_human_worlds,
     sample_w_m2_struct_worlds,
     select_4p_guard_k4_candidates,
     select_action_paired_diff_lcb,
     select_structured_wide_candidates,
+    select_v2_action_lcb_tempo,
+    select_v2_pruned_candidates,
 )
 from guance.infrastructure.model.danks_v5.vendor.schema import (
     ACTION_DIM,
@@ -404,10 +409,14 @@ class S1ProdDecision:
     fast_table_ok: bool | None = None
     fast_table_fail_code: str = ""
     backend: str = "cpu"
+    mult_applied: bool = False
+    human_pass_cal_applied: bool = False
+    switched_via_3lock_1t: bool = False
+    v2_engine_tag: str = "v2_pure_search"
 
 
 class OrtDualNativeS1Engine:
-    """Zero-PyTorch CPU ONNX Runtime + dual C++20 native engine for `danks.v5.dual_native_s1.v1`."""
+    """Zero-PyTorch CPU ONNX Runtime + dual C++20 native engine for `danks.v5.dual_native_s1.v1` (`V2_PureSearch`)."""
 
     def __init__(
         self,
@@ -417,11 +426,14 @@ class OrtDualNativeS1Engine:
         q15m_mod: Any | None = None,
         encode_threads: int = 2,
         m_worlds_4p: int = 6,
-        k_root_4p: int = 4,
+        k_root_4p: int = 5,
         pool_m2_struct: int = 384,
         alpha_diff_4p: float = 1.0,
         tau_diff_4p: float = 0.15,
-        max_rollout_nn_waves_4p: int = 36,
+        max_rollout_nn_waves_4p: int = 22,
+        beta_mult_4p: float = 1.0,
+        human_pass_calibration_4p: bool = True,
+        doubling_prior: OpeningDoublingPriorModel | None = None,
         k_root_3p: int = 8,
         max_rollout_nn_waves_3p: int = 32,
         wave_batch_size: int = 16,
@@ -442,6 +454,13 @@ class OrtDualNativeS1Engine:
         self.alpha_diff_4p = float(alpha_diff_4p)
         self.tau_diff_4p = float(tau_diff_4p)
         self.max_rollout_nn_waves_4p = int(max_rollout_nn_waves_4p)
+        self.beta_mult_4p = float(beta_mult_4p)
+        self.human_pass_calibration_4p = bool(human_pass_calibration_4p)
+        self.doubling_prior = (
+            doubling_prior
+            if doubling_prior is not None
+            else OpeningDoublingPriorModel.locked_default()
+        )
 
         self.k_root_3p = int(k_root_3p)
         self.max_rollout_nn_waves_3p = int(max_rollout_nn_waves_3p)
@@ -830,6 +849,7 @@ class OrtDualNativeS1Engine:
                 "payoffs": [],
                 "raw_payoffs": [],
                 "tempo_payoffs": [],
+                "is_terminal": [],
                 "self_done_waves": [],
                 "game_done_waves": [],
                 "all_evaluated": True,
@@ -841,13 +861,13 @@ class OrtDualNativeS1Engine:
                 "wave_cap_tripped": False,
             }
 
-        undone_wave = int(max_waves) + 1
+        cap_wave = int(max_waves)
         self_done_wave: list[int] = [
-            0 if int(branch_tbls[bi].public_counts[actor_seat]) == 0 else undone_wave
+            0 if int(branch_tbls[bi].public_counts[actor_seat]) == 0 else -1
             for bi in range(n_br)
         ]
         game_done_wave: list[int] = [
-            0 if bool(branch_tbls[bi].done) else undone_wave
+            0 if bool(branch_tbls[bi].done) else -1
             for bi in range(n_br)
         ]
         leaf_q_est: dict[int, float] = {}
@@ -860,6 +880,7 @@ class OrtDualNativeS1Engine:
         last_chunk_ms = 0.0
         last_complete_raw_payoffs: list[float] | None = None
         last_complete_tempo_payoffs: list[float] | None = None
+        last_complete_is_terminal: list[bool] | None = None
         last_complete_self_waves: list[int] | None = None
         last_complete_game_waves: list[int] | None = None
         last_complete_truncated: int = n_br
@@ -867,14 +888,17 @@ class OrtDualNativeS1Engine:
         def _record_done_waves(idxs: Sequence[int], cur_wave: int) -> None:
             for bi in idxs:
                 t = branch_tbls[bi]
-                if self_done_wave[bi] > cur_wave and int(t.public_counts[actor_seat]) == 0:
+                if self_done_wave[bi] < 0 and int(t.public_counts[actor_seat]) == 0:
                     self_done_wave[bi] = cur_wave
-                if game_done_wave[bi] > cur_wave and bool(t.done):
+                if game_done_wave[bi] < 0 and bool(t.done):
                     game_done_wave[bi] = cur_wave
 
-        def _snapshot_payoffs() -> tuple[list[float], list[float], int, bool]:
+        def _snapshot_payoffs() -> tuple[list[float], list[float], list[bool], list[int], list[int], int, bool]:
             raw_vals: list[float] = [0.0] * n_br
             tempo_vals: list[float] = [0.0] * n_br
+            term_vals: list[bool] = [False] * n_br
+            sdw_vals: list[int] = [cap_wave] * n_br
+            gdw_vals: list[int] = [cap_wave] * n_br
             trunc = 0
             all_ok = True
             for bi in range(n_br):
@@ -882,20 +906,31 @@ class OrtDualNativeS1Engine:
                 if t.done:
                     fo = normalize_finish_order(t.finish_order)
                     g_raw = float(compute_actor_signed_g_from_finish_order(fo, actor_seat))
+                    sdw_i = self_done_wave[bi] if self_done_wave[bi] >= 0 else waves
+                    gdw_i = game_done_wave[bi] if game_done_wave[bi] >= 0 else waves
                     raw_vals[bi] = g_raw
-                    disc = min(0.249, 0.004 * float(self_done_wave[bi]) + 0.002 * float(game_done_wave[bi]))
+                    term_vals[bi] = True
+                    sdw_vals[bi] = sdw_i
+                    gdw_vals[bi] = gdw_i
+                    disc = min(0.249, 0.004 * float(sdw_i) + 0.002 * float(gdw_i))
                     tempo_vals[bi] = g_raw - disc
                 elif bi in leaf_q_est:
                     g_est = float(leaf_q_est[bi])
                     raw_vals[bi] = g_est
                     tempo_vals[bi] = g_est
+                    term_vals[bi] = False
+                    sdw_vals[bi] = self_done_wave[bi] if self_done_wave[bi] >= 0 else cap_wave
+                    gdw_vals[bi] = cap_wave
                     trunc += 1
                 else:
                     all_ok = False
                     trunc += 1
                     raw_vals[bi] = 0.0
                     tempo_vals[bi] = 0.0
-            return raw_vals, tempo_vals, trunc, all_ok
+                    term_vals[bi] = False
+                    sdw_vals[bi] = self_done_wave[bi] if self_done_wave[bi] >= 0 else cap_wave
+                    gdw_vals[bi] = cap_wave
+            return raw_vals, tempo_vals, term_vals, sdw_vals, gdw_vals, trunc, all_ok
 
         while active_idxs:
             elapsed_ms = (time.perf_counter() - t_start) * 1000.0
@@ -910,7 +945,7 @@ class OrtDualNativeS1Engine:
                 break
 
             self.cpp.batch_advance_forced([branch_tbls[bi] for bi in active_idxs], num_threads=self.encode_threads)
-            _record_done_waves(active_idxs, waves + 1)
+            _record_done_waves(active_idxs, waves)
             need_nn = [bi for bi in active_idxs if not branch_tbls[bi].done]
             if not need_nn:
                 break
@@ -966,12 +1001,13 @@ class OrtDualNativeS1Engine:
                 num_threads=self.encode_threads,
             )
             _record_done_waves(need_nn, waves)
-            snap_raw, snap_tempo, snap_trunc, snap_ok = _snapshot_payoffs()
+            snap_raw, snap_tempo, snap_term, snap_sdw, snap_gdw, snap_trunc, snap_ok = _snapshot_payoffs()
             if snap_ok:
                 last_complete_raw_payoffs = snap_raw
                 last_complete_tempo_payoffs = snap_tempo
-                last_complete_self_waves = list(self_done_wave)
-                last_complete_game_waves = list(game_done_wave)
+                last_complete_is_terminal = snap_term
+                last_complete_self_waves = snap_sdw
+                last_complete_game_waves = snap_gdw
                 last_complete_truncated = snap_trunc
 
             active_idxs = [bi for bi in need_nn if not branch_tbls[bi].done]
@@ -988,22 +1024,29 @@ class OrtDualNativeS1Engine:
                     wave_cap_tripped = True
                     break
 
-        if hard_tripped and last_complete_raw_payoffs is not None and last_complete_tempo_payoffs is not None:
+        if (
+            hard_tripped
+            and last_complete_raw_payoffs is not None
+            and last_complete_tempo_payoffs is not None
+            and last_complete_is_terminal is not None
+        ):
             raw_payoffs = last_complete_raw_payoffs
             tempo_payoffs = last_complete_tempo_payoffs
-            out_self_waves = last_complete_self_waves or list(self_done_wave)
-            out_game_waves = last_complete_game_waves or list(game_done_wave)
+            out_is_terminal = last_complete_is_terminal
+            out_self_waves = last_complete_self_waves or [cap_wave] * n_br
+            out_game_waves = last_complete_game_waves or [cap_wave] * n_br
             truncated_count = last_complete_truncated
             all_evaluated = True
         else:
-            raw_payoffs, tempo_payoffs, truncated_count, all_evaluated = _snapshot_payoffs()
-            out_self_waves = list(self_done_wave)
-            out_game_waves = list(game_done_wave)
+            raw_payoffs, tempo_payoffs, out_is_terminal, out_self_waves, out_game_waves, truncated_count, all_evaluated = (
+                _snapshot_payoffs()
+            )
 
         return {
             "payoffs": raw_payoffs,
             "raw_payoffs": raw_payoffs,
             "tempo_payoffs": tempo_payoffs,
+            "is_terminal": out_is_terminal,
             "self_done_waves": out_self_waves,
             "game_done_waves": out_game_waves,
             "all_evaluated": all_evaluated,
@@ -1028,6 +1071,10 @@ class OrtDualNativeS1Engine:
         partner_reason: str = "ok",
         partner_reconciled: bool = False,
         fast_table_ok: bool | None = True,
+        seat_double_mults_cw: tuple[int, int, int, int] | Sequence[int] | None = None,
+        room_tag: str = "",
+        beta_mult: float | None = None,
+        human_pass_calibration: bool | None = None,
     ) -> S1ProdDecision:
         t0 = time.perf_counter() if t0_override is None else float(t0_override)
         hf_ms = max(0.0, float(hard_fuse_ms))
@@ -1294,8 +1341,10 @@ class OrtDualNativeS1Engine:
                     fast_table_fail_code=f"3p_search_error:{type(ex).__name__}",
                 )
 
-        # === Route B: 4P Life-or-Death Gate -> W_m2_struct (pool=384, M=6, K=4) + Paired-Diff LCB ===
+        # === Route B: 4P Life-or-Death Gate -> V2_PureSearch (K=5, W=22, W_m2_struct_human, 3-Lock 1T) ===
         t_samp0 = time.perf_counter()
+        mult_applied = False
+        human_pass_cal_applied = False
         try:
             if pub_ctx is not None:
                 ctx = pub_ctx
@@ -1331,8 +1380,8 @@ class OrtDualNativeS1Engine:
             else:
                 ctx = build_public_root_context_from_table_safe(tbl)
 
-            cands = select_4p_guard_k4_candidates(
-                b05_scores, meta, pv3_a, k_max=self.k_root_4p, my_cards_rem=rel_pc[0]
+            cands, _cand_tags = select_v2_pruned_candidates(
+                tbl, b05_scores, pv3_a, k_max=self.k_root_4p
             )
             if len(cands) <= 1:
                 return S1ProdDecision(
@@ -1363,18 +1412,31 @@ class OrtDualNativeS1Engine:
                     fast_table_ok=fast_table_ok,
                 )
 
+            beta_use = self.beta_mult_4p if beta_mult is None else float(beta_mult)
+            pass_cal_use = (
+                self.human_pass_calibration_4p
+                if human_pass_calibration is None
+                else bool(human_pass_calibration)
+            )
             w_seed = _derive_public_world_seed(ctx, sbase)
-            ws = sample_w_m2_struct_worlds(
+            ws = sample_w_m2_struct_human_worlds(
                 self.cpp,
                 ctx,
                 m2_owner_probs_54=m2_own_54,
                 m2_threat_probs_14=m2_th_14,
+                doubling_prior=self.doubling_prior,
+                seat_double_mults_cw=seat_double_mults_cw,
+                room_tag=str(room_tag or ""),
+                beta_mult=beta_use,
+                human_pass_calibration=pass_cal_use,
                 m_small=min(4, self.m_worlds_4p),
                 m_large=self.m_worlds_4p,
                 pool_size=self.pool_m2_struct,
                 seed=w_seed,
             )
             world_tbls = ws["tables"]
+            mult_applied = bool(ws.get("mult_applied", False))
+            human_pass_cal_applied = bool(ws.get("human_pass_calibration", False))
             sample_ms = (time.perf_counter() - t_samp0) * 1000.0
         except Exception as ex:
             return S1ProdDecision(
@@ -1433,6 +1495,8 @@ class OrtDualNativeS1Engine:
                 b05_scores=b05_scores,
                 q_ev=q_ev,
                 fast_table_ok=fast_table_ok,
+                mult_applied=mult_applied,
+                human_pass_cal_applied=human_pass_cal_applied,
             )
 
         t_roll0 = time.perf_counter()
@@ -1456,36 +1520,50 @@ class OrtDualNativeS1Engine:
             )
             rollout_ms = (time.perf_counter() - t_roll0) * 1000.0
 
+            switched_via_3lock_1t = False
             if r_res["all_evaluated"]:
                 g_raw_mat = np.asarray(r_res["raw_payoffs"], dtype=np.float64).reshape(k_len, m_len)
-                g_tempo_mat = np.asarray(r_res["tempo_payoffs"], dtype=np.float64).reshape(k_len, m_len)
-                cand_scores = np.asarray([float(b05_scores[c]) for c in cands], dtype=np.float64)
-                lcb = select_action_paired_diff_lcb(
-                    g_raw_mat, cand_scores, alpha_diff=self.alpha_diff_4p, tau_diff=self.tau_diff_4p
-                )
-                best_k = int(lcb["best_k"])
-                if best_k == 0 and (not holder_is_partner) and k_len > 1 and m_len > 0:
-                    lcb_tempo_res = select_action_paired_diff_lcb(
-                        g_tempo_mat, cand_scores, alpha_diff=self.alpha_diff_4p, tau_diff=0.0
+                if "is_terminal" in r_res:
+                    is_term_mat = np.asarray(r_res["is_terminal"], dtype=bool).reshape(k_len, m_len)
+                else:
+                    is_term_mat = np.full(
+                        (k_len, m_len),
+                        bool(int(r_res.get("truncated_count", 0)) == 0),
+                        dtype=bool,
                     )
-                    lcb_tempo = lcb_tempo_res["lcb_diff"]
-                    dom_cands: list[int] = []
-                    for k in range(1, k_len):
-                        ca = int(cands[k])
-                        is_finish_1t = (int(meta[ca, 0]) != KIND_PASS_IDX) and (
-                            (float(pv3_a[ca, 12]) > 0.5) or (int(meta[ca, 2]) == rel_pc[0])
-                        )
-                        if not is_finish_1t:
-                            continue
-                        if float(np.min(g_raw_mat[k] - g_raw_mat[0])) < -1e-9:
-                            continue
-                        if float(lcb_tempo[k]) > 1e-6:
-                            dom_cands.append(k)
-                    if dom_cands:
-                        best_k = max(
-                            dom_cands,
-                            key=lambda k: (float(lcb_tempo[k]), float(cand_scores[k])),
-                        )
+                if "self_done_waves" in r_res and "game_done_waves" in r_res:
+                    sdw_mat = np.asarray(r_res["self_done_waves"], dtype=np.float64).reshape(k_len, m_len)
+                    gdw_mat = np.asarray(r_res["game_done_waves"], dtype=np.float64).reshape(k_len, m_len)
+                else:
+                    g_tempo_fb = np.asarray(r_res["tempo_payoffs"], dtype=np.float64).reshape(k_len, m_len)
+                    sdw_mat = np.maximum(0.0, (g_raw_mat - g_tempo_fb) / 0.004)
+                    gdw_mat = np.zeros((k_len, m_len), dtype=np.float64)
+                cand_scores = np.asarray([float(b05_scores[c]) for c in cands], dtype=np.float64)
+                cand_is_1t = np.asarray(
+                    [
+                        (int(meta[int(ca), 0]) != KIND_PASS_IDX)
+                        and ((int(meta[int(ca), 2]) == rel_pc[0]) or (float(pv3_a[int(ca), 12]) > 0.5))
+                        for ca in cands
+                    ],
+                    dtype=bool,
+                )
+                is_fl, holder_is_enemy, _holder_is_partner, holder_c = _extract_trick_holder_info(tbl, seat)
+                sel = select_v2_action_lcb_tempo(
+                    g_raw_mat,
+                    is_term_mat,
+                    sdw_mat,
+                    gdw_mat,
+                    cand_scores,
+                    cand_is_1t,
+                    alpha_diff=self.alpha_diff_4p,
+                    tau_diff=self.tau_diff_4p,
+                    enable_tempo_and_3lock_1t=True,
+                    is_free_lead=is_fl,
+                    holder_is_enemy=holder_is_enemy,
+                    holder_cards_rem=holder_c,
+                )
+                best_k = int(sel["best_k"])
+                switched_via_3lock_1t = bool(sel.get("switched_via_3lock_1t", False))
                 chosen_act = int(cands[best_k])
             else:
                 chosen_act = b05_top1
@@ -1516,6 +1594,9 @@ class OrtDualNativeS1Engine:
                 b05_scores=b05_scores,
                 q_ev=q_ev,
                 fast_table_ok=fast_table_ok,
+                mult_applied=mult_applied,
+                human_pass_cal_applied=human_pass_cal_applied,
+                switched_via_3lock_1t=switched_via_3lock_1t,
             )
         except Exception as ex:
             return S1ProdDecision(
@@ -1545,6 +1626,8 @@ class OrtDualNativeS1Engine:
                 q_ev=q_ev,
                 fast_table_ok=False,
                 fast_table_fail_code=f"4p_rollout_error:{type(ex).__name__}",
+                mult_applied=mult_applied,
+                human_pass_cal_applied=human_pass_cal_applied,
             )
 
     def decide_turn(
@@ -1571,6 +1654,8 @@ class OrtDualNativeS1Engine:
         hard_fuse_ms: float = 2800.0,
         enable_search: bool = True,
         seed_base: int | None = None,
+        seat_double_mults_cw: tuple[int, int, int, int] | Sequence[int] | None = None,
+        room_tag: str = "",
     ) -> S1ProdDecision:
         """Execute full S1 turn decision with Defect A and Defect B fixes guaranteed."""
         t0 = time.perf_counter()
@@ -1808,6 +1893,8 @@ class OrtDualNativeS1Engine:
             partner_reason=step.partner_reason,
             partner_reconciled=step.partner_reconciled,
             fast_table_ok=ft_ok,
+            seat_double_mults_cw=seat_double_mults_cw,
+            room_tag=room_tag,
         )
 
         mapped_chosen = map_fast_table_action_to_canonical_idx(active_tbl, dec_raw.action_idx, canonical_actions)
@@ -1893,6 +1980,10 @@ class OrtDualNativeS1Engine:
             q_ev=inv_q,
             fast_table_ok=dec_raw.fast_table_ok,
             fast_table_fail_code=dec_raw.fast_table_fail_code or ("" if ft_ok else fail_code),
+            mult_applied=dec_raw.mult_applied,
+            human_pass_cal_applied=dec_raw.human_pass_cal_applied,
+            switched_via_3lock_1t=dec_raw.switched_via_3lock_1t,
+            v2_engine_tag=dec_raw.v2_engine_tag,
         )
 
 
