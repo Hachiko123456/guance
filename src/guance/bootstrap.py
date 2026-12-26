@@ -406,6 +406,7 @@ def create_live_controller(vm: GuanceViewModel, paths: dict[str, Path], *, model
         DataTransferService,
         PublicReplayRecorder,
         SqliteWinStatsStore,
+        StorageLifecycleService,
         load_or_create_device_identity,
     )
     from .infrastructure.model.package_assets import (
@@ -492,6 +493,10 @@ def create_live_controller(vm: GuanceViewModel, paths: dict[str, Path], *, model
         store=win_stats_store,
         app_version=str(_guance_version),
     )
+    storage_lifecycle_service = StorageLifecycleService(
+        paths=paths,
+        catalog=catalog,
+    )
     offline_eval_host = _resolve_offline_eval_host()
     accepted_host = offline_eval_host if offline_eval_host is not None else GAME_HOST
     return GuanceController(
@@ -510,6 +515,7 @@ def create_live_controller(vm: GuanceViewModel, paths: dict[str, Path], *, model
         catalog=catalog,
         win_stats_store=win_stats_store,
         data_transfer_service=data_transfer_service,
+        storage_lifecycle_service=storage_lifecycle_service,
         replay_recorder=replay_recorder,
         initial_packaged_model=initial_packaged_model,
         recover_paused_on_next_deal=True,
@@ -531,6 +537,7 @@ def _install_peer_sync(
     import threading
     from .application.offline_eval_sync import OfflineEvalSyncCoordinator
     from .application.peer_sync_service import PeerSyncService
+    from .application.peer_win_stats_sync import PeerWinStatsSyncCoordinator
     from .infrastructure.storage.device import load_or_create_device_identity
     from .infrastructure.sync.emqx_mqtt import EmqxMqttTransport
     from .infrastructure.sync.preset_store import load_peer_sync_preset, redact_peer_sync_config
@@ -722,6 +729,21 @@ def _install_peer_sync(
     attach_peer_fn = getattr(controller, "attach_peer_sync", None)
     if callable(attach_peer_fn):
         attach_peer_fn(service)
+    win_stats_store = getattr(controller, "win_stats_store", None)
+    attach_win_sync_fn = getattr(controller, "attach_peer_win_stats_sync", None)
+    if (
+        win_stats_store is not None
+        and callable(getattr(win_stats_store, "export_local_settled_matches", None))
+        and callable(getattr(win_stats_store, "merge_peer_settled_matches", None))
+        and callable(attach_win_sync_fn)
+    ):
+        win_stats_sync = PeerWinStatsSyncCoordinator(
+            service,
+            win_stats_store,
+            on_remote_merged=getattr(controller, "on_peer_win_stats_merged", None),
+            log=getattr(controller, "log", None),
+        )
+        attach_win_sync_fn(win_stats_sync)
     if offline_eval_enabled:
         coordinator = OfflineEvalSyncCoordinator(service)
         attach_fn = getattr(controller, "attach_offline_eval_sync", None)
@@ -949,21 +971,25 @@ def run_gui(args: Any, extra: list[str] | None = None) -> int:
         instance.leave()
         return 1
     game_window = None
+    shared_hand_reader = None
     hand_session = None
     rematch = None
     autoplay = None
     try:
         from .infrastructure.hand_cases import HandCaseStore
         from .infrastructure.model.package_assets import DANKS_BUNDLE_DIR_NAME
+        from .infrastructure.vision.hand import HandReader
         from .infrastructure.vision.window import GameWindowSource
         from .presentation.hand_session import install_hand_review
         game_window = GameWindowSource(vm)
+        shared_hand_reader = HandReader()
         hand_session = install_hand_review(
             vm,
             paths,
             source_factory=lambda _owner: game_window,
             store_factory=HandCaseStore,
             bundle_dir_name=DANKS_BUNDLE_DIR_NAME,
+            hand_reader=shared_hand_reader,
         )
     except (ImportError, OSError) as exc:
         # The assistant and recovery UI are still usable in a minimal package.
@@ -971,28 +997,9 @@ def run_gui(args: Any, extra: list[str] | None = None) -> int:
         controller.log.write("hand_preview_unavailable", level="ERROR", message=type(exc).__name__)
     else:
         if sys.platform == "win32" and not getattr(args, "demo", False):
-            try:
-                from .infrastructure.vision.rematch import (
-                    RematchDetector,
-                    diagnose_settlement_unverified,
-                )
-                from .infrastructure.windows.rematch_input import (
-                    WindowsRematchInput,
-                    capture_window_ref,
-                )
-                from .presentation.rematch_session import install_rematch
-                rematch_detector = RematchDetector()
-                rematch = install_rematch(
-                    vm,
-                    controller,
-                    paths,
-                    game_window,
-                    detector=rematch_detector,
-                    window_ref=capture_window_ref,
-                    dispatch=WindowsRematchInput(rematch_detector).click_again,
-                )
-            except (ImportError, OSError, ValueError) as exc:
-                controller.log.write("rematch_unavailable", level="ERROR", message=type(exc).__name__)
+            # Default desktop launch relies on AutoPlay's unified settlement flow;
+            # standalone RematchSession ("Guance settlement observer" + rematch.sqlite)
+            # is intentionally not mounted to avoid redundant background frame contention.
             try:
                 from .infrastructure.vision.hand import HandReader, diagnose_hand_failure
                 from .infrastructure.vision.incident_snapshots import IncidentSnapshotStore
@@ -1027,7 +1034,7 @@ def run_gui(args: Any, extra: list[str] | None = None) -> int:
                     game_window,
                     event_callback=controller.record_autoplay_event,
                     incident_dir=incident_dir,
-                    hand_reader=HandReader(),
+                    hand_reader=shared_hand_reader or HandReader(),
                     button_detector=PlayButtonDetector(),
                     settlement_detector=RematchDetector(),
                     window_ref=capture_window_ref_tolerant,
@@ -1098,6 +1105,7 @@ def run_gui(args: Any, extra: list[str] | None = None) -> int:
         QTimer.singleShot(200, controller.preload_model)
         if model_hub is not None:
             QTimer.singleShot(350, model_hub.start_initial_sync)
+        QTimer.singleShot(1200, controller.start_background_storage_maintenance)
     try:
         return int(app.exec())
     finally:

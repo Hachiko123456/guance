@@ -17,7 +17,7 @@ Rectangle {
     radius: Theme.radiusLg
     color: Theme.panel
     border.width: 1
-    border.color: accentBorder ? Theme.accent : Theme.line
+    border.color: accentBorder ? Theme.accent : Theme.lineSubtle
 
     ColumnLayout {
         id: mainColumn

@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from guance.domain.hand_matching import check_candidate
-from guance.ports.vision import HandReading
+from guance.ports.vision import HandReaderPort, HandReading
 from guance.contracts import AdviceCandidate, CanonicalPublicGameView
 
 if TYPE_CHECKING:
@@ -72,8 +72,14 @@ def _read_verified(reader: HandReader, job: FrameJob) -> FrameResult:
 
 
 class LatestHandWorker:
-    def __init__(self, notify: Callable[[], None]) -> None:
+    def __init__(
+        self,
+        notify: Callable[[], None],
+        *,
+        hand_reader: HandReaderPort | None = None,
+    ) -> None:
         self._notify = notify
+        self._hand_reader = hand_reader
         self._condition = Condition()
         self._next: FrameJob | None = None
         self._completed: FrameResult | None = None
@@ -115,7 +121,7 @@ class LatestHandWorker:
         self._thread.join(timeout=0.15)
 
     def _run(self) -> None:
-        reader = None
+        reader = self._hand_reader
         while True:
             with self._condition:
                 self._condition.wait_for(

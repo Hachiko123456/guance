@@ -32,6 +32,45 @@ from .rules import (
 )
 
 
+_HEALTHY_PARTNER_REASONS: frozenset[str] = frozenset({"ok", "partner_finished", "reconciled_ok"})
+_SOLO_OR_ABSENT_PARTNER_REASONS: frozenset[str] = frozenset({"", "missing", "disabled", "none", "solo", "not_paired"})
+
+
+def classify_partner_obs_mode(
+    dec_meta: Mapping[str, Any] | None,
+    *,
+    game_is_paired: bool = False,
+) -> tuple[str, bool]:
+    """Classify partner observation sync status using ``vendor/features.py`` semantics.
+
+    In ``features.py::validate_partner_hand_snapshot``, ``use_shared_model=True`` with
+    ``partner_reason in ("ok", "partner_finished")`` and ``partner_reconciled=False``
+    indicates exact zero-lag alignment (no suffix reconciliation needed) — strictly
+    healthy (``shared_active``), NOT an unreconciled sync error.
+
+    Returns ``(partner_obs_mode, is_sync_failure)``.
+    """
+    if not dec_meta or "use_shared_model" not in dec_meta:
+        return ("unknown", False)
+
+    use_shared = bool(dec_meta.get("use_shared_model"))
+    raw_reason = dec_meta.get("partner_reason")
+    reason = str(raw_reason).strip().lower() if raw_reason is not None else ""
+
+    if use_shared:
+        if reason in _HEALTHY_PARTNER_REASONS or reason == "":
+            return ("shared_active", False)
+        return ("shared_unreconciled", True)
+
+    # use_shared_model is False: flag D12 only on explicit alignment/degradation failure
+    # or when a paired/synced game unexpectedly drops back to single-view.
+    if reason and reason not in _SOLO_OR_ABSENT_PARTNER_REASONS and reason not in _HEALTHY_PARTNER_REASONS:
+        return ("shared_unreconciled", True)
+    if game_is_paired:
+        return ("shared_unreconciled", True)
+    return ("single_view", False)
+
+
 def _seat_rel_name(my_seat: int, seat: int) -> str:
     if seat == my_seat:
         return "self"
@@ -422,6 +461,16 @@ def analyze_game(loaded: LoadedReplay) -> GameAnalysis:
 
     # Align decisions to own turns
     aligned_decisions = _align_decisions(own_step_metas, raw_decisions)
+    double_reason_pre = str((doc.get("double") or {}).get("reason") or "")
+    game_is_paired = bool(
+        double_reason_pre.startswith("dual_team")
+        or any(
+            isinstance(d, Mapping)
+            and isinstance(d.get("decision_meta"), Mapping)
+            and bool((d.get("decision_meta") or {}).get("use_shared_model"))
+            for d in raw_decisions
+        )
+    )
 
     # Evaluate each own decision in full detail
     decision_rows: list[dict[str, Any]] = []
@@ -532,15 +581,10 @@ def analyze_game(loaded: LoadedReplay) -> GameAnalysis:
             exec_status = "matched_top1"
 
         # Inference route / partner observation transparency
-        if "use_shared_model" in dec_meta:
-            if dec_meta.get("use_shared_model") and dec_meta.get("partner_reconciled", True):
-                partner_obs_mode = "shared_active"
-            elif dec_meta.get("use_shared_model"):
-                partner_obs_mode = "shared_unreconciled"
-            else:
-                partner_obs_mode = "single_view"
-        else:
-            partner_obs_mode = "unknown"
+        partner_obs_mode, partner_sync_failed = classify_partner_obs_mode(
+            dec_meta,
+            game_is_paired=game_is_paired,
+        )
         partner_obs_modes_seen.add(partner_obs_mode)
 
         if dec_meta.get("blade_triggered"):
@@ -782,13 +826,13 @@ def analyze_game(loaded: LoadedReplay) -> GameAnalysis:
         if rj_exhausted or all_non_wild_levels_seen:
             dims.append("D11")
 
-        if exec_status != "matched_top1" or dec_meta.get("fuse_tripped") or partner_obs_mode == "shared_unreconciled":
+        if exec_status != "matched_top1" or dec_meta.get("fuse_tripped") or partner_sync_failed:
             dims.append("D12")
             if exec_status != "matched_top1":
                 flags.append(f"D12_{exec_status}")
             if dec_meta.get("fuse_tripped"):
                 flags.append("D12_blade_fuse_tripped")
-            if partner_obs_mode == "shared_unreconciled":
+            if partner_sync_failed:
                 flags.append("D12_partner_unreconciled")
 
         # Priority risk score (used for Model A focus & Model B stratified sampling)

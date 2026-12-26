@@ -22,6 +22,17 @@ ScrollView {
             deviceNameInput.text = syncedDeviceName
     }
 
+    component GroupHeader: Text {
+        Layout.fillWidth: true
+        Layout.topMargin: 4
+        Layout.leftMargin: 4
+        color: Theme.faint
+        font.family: Theme.family
+        font.pixelSize: 11
+        font.weight: Font.DemiBold
+        textFormat: Text.PlainText
+    }
+
     Dialogs.FileDialog {
         id: modelDialog
         objectName: "modelFileDialog"
@@ -177,7 +188,12 @@ ScrollView {
             Layout.fillWidth: true
             spacing: 8
             Text { text: "设置"; color: Theme.ink; font.family: Theme.family; font.pixelSize: 18; font.weight: Font.DemiBold }
-            Text { text: "模型切换、续局、主题与网络配置"; color: Theme.muted; font.family: Theme.family; font.pixelSize: 12; Layout.fillWidth: true; elide: Text.ElideRight }
+            Text { text: "模型切换、双机、主题与网络配置"; color: Theme.muted; font.family: Theme.family; font.pixelSize: 12; Layout.fillWidth: true; elide: Text.ElideRight }
+        }
+
+        GroupHeader {
+            text: "核心与联机"
+            Layout.topMargin: 0
         }
 
         // MODEL CENTER CARD
@@ -187,7 +203,7 @@ ScrollView {
             implicitHeight: modelCardContent.implicitHeight + 22
             radius: Theme.radiusLg
             color: Theme.panel
-            border.color: Theme.line
+            border.color: Theme.lineSubtle
 
             ColumnLayout {
                 id: modelCardContent
@@ -332,40 +348,6 @@ ScrollView {
                     elide: Text.ElideRight
                 }
 
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 6
-                    Text {
-                        objectName: "activeModelField"
-                        text: "当前选择：" + ((viewModel && viewModel.activeModelSummary !== "") ? viewModel.activeModelSummary : "未选择（推荐保持不可用）")
-                        color: Theme.muted
-                        font.family: Theme.family
-                        font.pixelSize: 12
-                        Layout.fillWidth: true
-                        elide: Text.ElideRight
-                    }
-                    ActionButton {
-                        objectName: "modelDetailsToggleButton"
-                        text: page.modelDetailsExpanded ? "收起参数" : "展开参数"
-                        subtle: true
-                        implicitHeight: 26
-                        horizontalPadding: 8
-                        font.pixelSize: 11
-                        onClicked: page.modelDetailsExpanded = !page.modelDetailsExpanded
-                    }
-                }
-
-                Text {
-                    objectName: "catalogDirectoryField"
-                    visible: viewModel ? (viewModel.catalogDirectory !== "") : false
-                    text: "统一目录：" + (viewModel ? viewModel.catalogDirectory : "") + "（默认最新）"
-                    color: Theme.faint
-                    font.family: Theme.family
-                    font.pixelSize: 11
-                    Layout.fillWidth: true
-                    elide: Text.ElideMiddle
-                }
-
                 Rectangle {
                     id: modelHubSyncBar
                     objectName: "modelHubSyncBar"
@@ -432,79 +414,6 @@ ScrollView {
                 }
 
                 Text {
-                    objectName: "catalogEmptyField"
-                    visible: viewModel ? (viewModel.catalogEntries.length === 0) : true
-                    text: "未发现模型包：把完整模型包复制到本机统一模型目录后点击「刷新」。"
-                    color: Theme.faint
-                    font.family: Theme.family
-                    font.pixelSize: 11
-                    Layout.fillWidth: true
-                    elide: Text.ElideRight
-                }
-
-                ListView {
-                    objectName: "catalogList"
-                    Layout.fillWidth: true
-                    Layout.preferredHeight: (viewModel && viewModel.catalogEntries.length > 0)
-                        ? Math.min(118, Math.max(40, viewModel.catalogEntries.length * 42))
-                        : 0
-                    clip: true
-                    spacing: 4
-                    visible: viewModel ? (viewModel.catalogEntries.length > 0) : false
-                    model: viewModel ? viewModel.catalogEntries : []
-                    delegate: Rectangle {
-                        width: ListView.view ? ListView.view.width : 0
-                        height: 38
-                        radius: Theme.radiusSm
-                        readonly property bool isSelected: viewModel && viewModel.activeModelId === modelData.model_id
-                        color: isSelected ? Theme.accentSoft : Theme.inset
-                        border.color: isSelected ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.45) : Theme.lineSubtle
-                        RowLayout {
-                            anchors.fill: parent
-                            anchors.leftMargin: 8
-                            anchors.rightMargin: 6
-                            spacing: 6
-                            ColumnLayout {
-                                Layout.fillWidth: true
-                                spacing: 0
-                                Text {
-                                    text: modelData.model_id
-                                          + (viewModel && viewModel.latestCatalogModelId === modelData.model_id ? " · 最新" : "")
-                                          + (modelData.directory && modelData.directory !== modelData.model_id ? " [" + modelData.directory + "]" : "")
-                                    color: isSelected ? Theme.accent : Theme.ink
-                                    font.family: Theme.family
-                                    font.pixelSize: 12
-                                    font.weight: isSelected ? Font.DemiBold : Font.Normal
-                                    elide: Text.ElideRight
-                                    Layout.fillWidth: true
-                                }
-                                Text {
-                                    text: modelData.provider + " / " + modelData.classification
-                                          + (modelData.experimental ? " · 实验性" : "")
-                                          + (modelData.fingerprint !== "" ? " · " + modelData.fingerprint : "")
-                                    color: Theme.faint
-                                    font.family: Theme.family
-                                    font.pixelSize: 10
-                                    elide: Text.ElideRight
-                                    Layout.fillWidth: true
-                                }
-                            }
-                            ActionButton {
-                                objectName: "catalogSelectButton-" + modelData.model_id
-                                text: isSelected ? "已选" : "选择"
-                                subtle: !isSelected
-                                primary: isSelected
-                                implicitHeight: 26
-                                horizontalPadding: 10
-                                font.pixelSize: 11
-                                enabled: viewModel ? (!viewModel.demoMode && !viewModel.running && !viewModel.busy) : false
-                                onClicked: if (viewModel) viewModel.request_catalog_model(modelData.model_id)
-                            }
-                        }
-                    }
-                }
-
-                Text {
                     objectName: "catalogProblemsField"
                     visible: viewModel ? (viewModel.catalogProblems.length > 0) : false
                     text: "发现 " + (viewModel ? viewModel.catalogProblems.length : 0) + " 个不可用条目：" + catalogProblemsText()
@@ -515,32 +424,306 @@ ScrollView {
                     elide: Text.ElideRight
                 }
 
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 6
+                    Text {
+                        objectName: "activeModelField"
+                        text: "当前选择：" + ((viewModel && viewModel.activeModelSummary !== "") ? viewModel.activeModelSummary : "未选择（推荐保持不可用）")
+                        color: Theme.muted
+                        font.family: Theme.family
+                        font.pixelSize: 12
+                        Layout.fillWidth: true
+                        elide: Text.ElideRight
+                    }
+                    ActionButton {
+                        objectName: "modelDetailsToggleButton"
+                        text: page.modelDetailsExpanded ? "收起列表与参数" : "高级列表与参数"
+                        subtle: true
+                        implicitHeight: 26
+                        horizontalPadding: 9
+                        font.pixelSize: 11
+                        onClicked: page.modelDetailsExpanded = !page.modelDetailsExpanded
+                    }
+                }
+
                 ColumnLayout {
-                    id: modelTechDetails
-                    objectName: "modelTechDetails"
+                    id: modelAdvancedDrawer
                     Layout.fillWidth: true
                     visible: page.modelDetailsExpanded
-                    spacing: 4
+                    spacing: 6
+
                     Rectangle { Layout.fillWidth: true; height: 1; color: Theme.lineSubtle }
-                    Text { text: viewModel ? viewModel.modelSummary : ""; color: Theme.muted; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
-                    Text { objectName: "modelStatusField"; text: "状态：" + modelMetadataValue("status", viewModel ? viewModel.modelState : ""); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
-                    Text { objectName: "modelProviderField"; text: "提供方：" + modelMetadataValue("provider", "未声明") + "    后端：" + modelMetadataValue("backend", "未声明"); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
-                    Text { objectName: "modelRuntimeField"; text: "运行时：" + modelMetadataValue("runtime", "未声明") + " " + modelMetadataValue("runtime_version", "") + "    契约：" + modelMetadataValue("runtime_contract", "未声明") + "    版本：" + modelMetadataValue("model_version", "未声明") + "    迭代：" + modelMetadataValue("iteration", "未声明"); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
-                    Text { objectName: "modelDeviceField"; visible: text.length > 0; text: modelMetadataValue("device_summary", ""); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
-                    Text { objectName: "modelCapabilitiesField"; text: "能力：" + modelCapabilitiesText(); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
-                    Text { objectName: "modelExperimentalField"; text: "类型：" + modelBooleanLabel("experimental", "实验性", "常规") + " / " + modelMetadataValue("classification", "未声明") + "    生产就绪：" + modelBooleanLabel("production_ready", "是", "否") + "    强度声明：" + modelBooleanLabel("strength_claim", "是", "否"); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
-                    Text { objectName: "modelEvaluationField"; text: "正式评估：" + modelMetadataValue("formal_evaluation_status", "未声明") + "    Champion：" + modelMetadataValue("champion_status", "未声明"); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
-                    Text { objectName: "modelScoreField"; text: "分数：" + (modelMetadataValue("score_kind", "未声明").indexOf("policy_path") >= 0 ? "策略/路径分数（非胜率）" : modelMetadataValue("score_kind", "未声明")); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
-                    Text { objectName: "modelFingerprintField"; text: "模型指纹：" + modelMetadataValue("fingerprint", "未声明") + "    制品/包指纹：" + modelMetadataValue("bundle_fingerprint", "未声明"); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
-                    Text { objectName: "modelDeploymentFingerprintField"; text: "部署指纹：" + modelMetadataValue("deployment_fingerprint", "未声明"); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
+
+                    Text {
+                        objectName: "catalogDirectoryField"
+                        visible: page.modelDetailsExpanded && (viewModel ? (viewModel.catalogDirectory !== "") : false)
+                        text: "统一目录：" + (viewModel ? viewModel.catalogDirectory : "") + "（默认最新）"
+                        color: Theme.faint
+                        font.family: Theme.family
+                        font.pixelSize: 11
+                        Layout.fillWidth: true
+                        elide: Text.ElideMiddle
+                    }
+
+                    Text {
+                        objectName: "catalogEmptyField"
+                        visible: page.modelDetailsExpanded && (viewModel ? (viewModel.catalogEntries.length === 0) : true)
+                        text: "未发现模型包：把完整模型包复制到本机统一模型目录后点击「刷新」。"
+                        color: Theme.faint
+                        font.family: Theme.family
+                        font.pixelSize: 11
+                        Layout.fillWidth: true
+                        elide: Text.ElideRight
+                    }
+
+                    ListView {
+                        objectName: "catalogList"
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: (viewModel && viewModel.catalogEntries.length > 0)
+                            ? Math.min(118, Math.max(40, viewModel.catalogEntries.length * 42))
+                            : 0
+                        clip: true
+                        spacing: 4
+                        visible: page.modelDetailsExpanded && (viewModel ? (viewModel.catalogEntries.length > 0) : false)
+                        model: viewModel ? viewModel.catalogEntries : []
+                        delegate: Rectangle {
+                            width: ListView.view ? ListView.view.width : 0
+                            height: 38
+                            radius: Theme.radiusSm
+                            readonly property bool isSelected: viewModel && viewModel.activeModelId === modelData.model_id
+                            color: isSelected ? Theme.accentSoft : Theme.inset
+                            border.color: isSelected ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.45) : Theme.lineSubtle
+                            RowLayout {
+                                anchors.fill: parent
+                                anchors.leftMargin: 8
+                                anchors.rightMargin: 6
+                                spacing: 6
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 0
+                                    Text {
+                                        text: modelData.model_id
+                                              + (viewModel && viewModel.latestCatalogModelId === modelData.model_id ? " · 最新" : "")
+                                              + (modelData.directory && modelData.directory !== modelData.model_id ? " [" + modelData.directory + "]" : "")
+                                        color: isSelected ? Theme.accent : Theme.ink
+                                        font.family: Theme.family
+                                        font.pixelSize: 12
+                                        font.weight: isSelected ? Font.DemiBold : Font.Normal
+                                        elide: Text.ElideRight
+                                        Layout.fillWidth: true
+                                    }
+                                    Text {
+                                        text: modelData.provider + " / " + modelData.classification
+                                              + (modelData.experimental ? " · 实验性" : "")
+                                              + (modelData.fingerprint !== "" ? " · " + modelData.fingerprint : "")
+                                        color: Theme.faint
+                                        font.family: Theme.family
+                                        font.pixelSize: 10
+                                        elide: Text.ElideRight
+                                        Layout.fillWidth: true
+                                    }
+                                }
+                                ActionButton {
+                                    objectName: "catalogSelectButton-" + modelData.model_id
+                                    text: isSelected ? "已选" : "选择"
+                                    subtle: !isSelected
+                                    primary: isSelected
+                                    implicitHeight: 26
+                                    horizontalPadding: 10
+                                    font.pixelSize: 11
+                                    enabled: viewModel ? (!viewModel.demoMode && !viewModel.running && !viewModel.busy) : false
+                                    onClicked: if (viewModel) viewModel.request_catalog_model(modelData.model_id)
+                                }
+                            }
+                        }
+                    }
+
+                    ColumnLayout {
+                        id: modelTechDetails
+                        objectName: "modelTechDetails"
+                        Layout.fillWidth: true
+                        visible: page.modelDetailsExpanded
+                        spacing: 4
+                        Rectangle { Layout.fillWidth: true; height: 1; color: Theme.lineSubtle }
+                        Text { text: viewModel ? viewModel.modelSummary : ""; color: Theme.muted; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
+                        Text { objectName: "modelStatusField"; text: "状态：" + modelMetadataValue("status", viewModel ? viewModel.modelState : ""); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
+                        Text { objectName: "modelProviderField"; text: "提供方：" + modelMetadataValue("provider", "未声明") + "    后端：" + modelMetadataValue("backend", "未声明"); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
+                        Text { objectName: "modelRuntimeField"; text: "运行时：" + modelMetadataValue("runtime", "未声明") + " " + modelMetadataValue("runtime_version", "") + "    契约：" + modelMetadataValue("runtime_contract", "未声明") + "    版本：" + modelMetadataValue("model_version", "未声明") + "    迭代：" + modelMetadataValue("iteration", "未声明"); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
+                        Text { objectName: "modelDeviceField"; visible: text.length > 0; text: modelMetadataValue("device_summary", ""); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
+                        Text { objectName: "modelCapabilitiesField"; text: "能力：" + modelCapabilitiesText(); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
+                        Text { objectName: "modelExperimentalField"; text: "类型：" + modelBooleanLabel("experimental", "实验性", "常规") + " / " + modelMetadataValue("classification", "未声明") + "    生产就绪：" + modelBooleanLabel("production_ready", "是", "否") + "    强度声明：" + modelBooleanLabel("strength_claim", "是", "否"); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
+                        Text { objectName: "modelEvaluationField"; text: "正式评估：" + modelMetadataValue("formal_evaluation_status", "未声明") + "    Champion：" + modelMetadataValue("champion_status", "未声明"); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
+                        Text { objectName: "modelScoreField"; text: "分数：" + (modelMetadataValue("score_kind", "未声明").indexOf("policy_path") >= 0 ? "策略/路径分数（非胜率）" : modelMetadataValue("score_kind", "未声明")); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
+                        Text { objectName: "modelFingerprintField"; text: "模型指纹：" + modelMetadataValue("fingerprint", "未声明") + "    制品/包指纹：" + modelMetadataValue("bundle_fingerprint", "未声明"); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
+                        Text { objectName: "modelDeploymentFingerprintField"; text: "部署指纹：" + modelMetadataValue("deployment_fingerprint", "未声明"); color: Theme.faint; font.family: Theme.family; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
+                    }
                 }
             }
         }
 
-        RematchSettings {
-            Layout.fillWidth: true
-            session: viewModel ? (viewModel.rematch || null) : null
-            liveMode: viewModel ? (!viewModel.demoMode && !viewModel.busy) : false
+        SectionCard {
+            id: peerSyncCardSection
+            objectName: "peerSyncCard"
+            visible: !!(page.peerSyncData && page.peerSyncData.configured)
+            title: "双机加密通道（EMQX）"
+            subtitle: "2 台默认同在 1 房免配；3 台及以上请按组切房"
+            contentPadding: 14
+            readonly property string activeRoomChoice: {
+                var r = String((page.peerSyncData && page.peerSyncData.room_choice) ? page.peerSyncData.room_choice : "1").trim()
+                return r !== "" ? r : "1"
+            }
+            readonly property string activeRoomLabel: {
+                var lbl = String((page.peerSyncData && page.peerSyncData.room_label) ? page.peerSyncData.room_label : "").trim()
+                if (lbl !== "") return lbl
+                if (activeRoomChoice === "off") return "单机"
+                return /^\d+$/.test(activeRoomChoice) ? (activeRoomChoice + "房") : activeRoomChoice.slice(0, 12)
+            }
+            function applyRoomChoice(code) {
+                var clean = String(code || "").trim()
+                if (clean === "") return
+                if (viewModel && typeof viewModel.request_peer_sync_room === "function")
+                    viewModel.request_peer_sync_room(clean)
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                Rectangle {
+                    width: 8
+                    height: 8
+                    radius: 4
+                    color: {
+                        var t = String((page.peerSyncData && page.peerSyncData.tone) ? page.peerSyncData.tone : "neutral")
+                        if (t === "success") return Theme.accent
+                        if (t === "warning") return Theme.amber
+                        if (t === "danger") return Theme.danger
+                        if (t === "info") return Theme.info
+                        return Theme.faint
+                    }
+                }
+                Text {
+                    objectName: "peerSyncStatusText"
+                    Layout.fillWidth: true
+                    text: String((page.peerSyncData && page.peerSyncData.status_text) ? page.peerSyncData.status_text : "未连接")
+                    color: Theme.ink
+                    font.family: Theme.family
+                    font.pixelSize: 12
+                    elide: Text.ElideRight
+                    textFormat: Text.PlainText
+                }
+                ActionButton {
+                    objectName: "peerSyncPingButton"
+                    text: "测延迟"
+                    subtle: true
+                    implicitHeight: 26
+                    horizontalPadding: 10
+                    font.pixelSize: 11
+                    enabled: viewModel ? (!viewModel.demoMode && String(page.peerSyncData.state || "") === "connected") : false
+                    onClicked: if (viewModel && typeof viewModel.request_peer_sync_ping === "function") viewModel.request_peer_sync_ping()
+                }
+            }
+
+            Flow {
+                Layout.fillWidth: true
+                spacing: 6
+
+                Repeater {
+                    model: [
+                        { code: "1", label: "1房（默认）" },
+                        { code: "2", label: "2房" },
+                        { code: "3", label: "3房" },
+                        { code: "4", label: "4房" },
+                        { code: "off", label: "单机关闭" }
+                    ]
+                    delegate: ActionButton {
+                        required property var modelData
+                        objectName: "peerSyncRoomBtn_" + modelData.code
+                        text: modelData.label
+                        primary: peerSyncCardSection.activeRoomChoice === modelData.code
+                        subtle: false
+                        implicitHeight: 26
+                        horizontalPadding: 10
+                        font.pixelSize: 11
+                        enabled: viewModel ? !viewModel.demoMode : false
+                        onClicked: peerSyncCardSection.applyRoomChoice(modelData.code)
+                    }
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                TextField {
+                    id: peerSyncCustomRoomField
+                    objectName: "peerSyncCustomRoomField"
+                    Layout.fillWidth: true
+                    implicitHeight: 30
+                    placeholderText: "自定义组队房号（字母/数字，如 team2）"
+                    placeholderTextColor: Theme.faint
+                    color: Theme.ink
+                    font.family: Theme.family
+                    font.pixelSize: 12
+                    leftPadding: 10
+                    rightPadding: 10
+                    enabled: viewModel ? !viewModel.demoMode : false
+                    background: Rectangle {
+                        radius: Theme.radiusMd
+                        color: Theme.inset
+                        border.width: 1
+                        border.color: peerSyncCustomRoomField.activeFocus ? Theme.accent : Theme.line
+                    }
+                    onAccepted: {
+                        var trimmed = text.trim()
+                        if (trimmed !== "") peerSyncCardSection.applyRoomChoice(trimmed)
+                    }
+                }
+
+                ActionButton {
+                    objectName: "peerSyncCustomRoomApplyButton"
+                    text: "切换房间"
+                    subtle: true
+                    implicitHeight: 30
+                    horizontalPadding: 10
+                    font.pixelSize: 12
+                    enabled: viewModel ? (!viewModel.demoMode && peerSyncCustomRoomField.text.trim() !== "") : false
+                    onClicked: peerSyncCardSection.applyRoomChoice(peerSyncCustomRoomField.text.trim())
+                }
+            }
+
+            Text {
+                objectName: "peerSyncRoomErrorText"
+                visible: String((page.peerSyncData && page.peerSyncData.room_error) ? page.peerSyncData.room_error : "") !== ""
+                Layout.fillWidth: true
+                text: String((page.peerSyncData && page.peerSyncData.room_error) ? page.peerSyncData.room_error : "")
+                color: Theme.danger
+                font.family: Theme.family
+                font.pixelSize: 11
+                wrapMode: Text.WordWrap
+                textFormat: Text.PlainText
+            }
+
+            Text {
+                visible: String((page.peerSyncData && page.peerSyncData.room_id) ? page.peerSyncData.room_id : "") !== ""
+                    || peerSyncCardSection.activeRoomChoice === "off"
+                Layout.fillWidth: true
+                text: peerSyncCardSection.activeRoomChoice === "off"
+                    ? ("当前：单机模式 · 本机：" + String(page.peerSyncData.self_short_id || ""))
+                    : ("房间：" + peerSyncCardSection.activeRoomLabel
+                       + (String(page.peerSyncData.room_id || "") !== "" ? ("（" + String(page.peerSyncData.room_id || "") + "）") : "")
+                       + " · 本机：" + String(page.peerSyncData.self_short_id || "")
+                       + (String(page.peerSyncData.peer_short_id || "") !== "" ? (" · 队友：" + String(page.peerSyncData.peer_short_id)) : ""))
+                color: Theme.faint
+                font.family: Theme.family
+                font.pixelSize: 11
+                elide: Text.ElideRight
+                textFormat: Text.PlainText
+            }
+        }
+
+        GroupHeader {
+            text: "外观与显示"
         }
 
         // APPEARANCE & THEME CARD (unlocking Theme.qml + viewModel.set_theme)
@@ -573,46 +756,8 @@ ScrollView {
             }
         }
 
-        // DEBUG CAPTURE & NETWORK CARD
-        SectionCard {
-            title: "调试报文保存"
-            subtitle: "仅用于本地离线调试，单次上限 256 MB，不进入普通诊断包"
-            contentPadding: 14
-            headerAccessory: Switch {
-                id: debugCaptureSwitch
-                objectName: "debugCaptureSwitch"
-                checked: viewModel ? viewModel.debugCaptureEnabled : false
-                enabled: viewModel ? (!viewModel.running && !viewModel.busy) : false
-                onToggled: if (viewModel) viewModel.set_debug_capture_enabled(checked)
-                indicator: Rectangle {
-                    implicitWidth: 40
-                    implicitHeight: 22
-                    x: debugCaptureSwitch.leftPadding
-                    y: parent.height / 2 - height / 2
-                    radius: 11
-                    color: debugCaptureSwitch.checked ? Theme.accent : Theme.inset
-                    border.width: 1
-                    border.color: debugCaptureSwitch.checked ? Theme.accent : Theme.line
-                    Behavior on color { ColorAnimation { duration: 120 } }
-                    Rectangle {
-                        x: debugCaptureSwitch.checked ? parent.width - width - 3 : 3
-                        anchors.verticalCenter: parent.verticalCenter
-                        width: 16
-                        height: 16
-                        radius: 8
-                        color: debugCaptureSwitch.checked ? Theme.accentText : Theme.muted
-                        Behavior on x { NumberAnimation { duration: 120; easing.type: Easing.OutQuad } }
-                    }
-                }
-            }
-            Text {
-                text: "保存白名单 WebSocket 报文到 local_data/debug/captures；下次开始使用时生效。"
-                color: Theme.muted
-                font.family: Theme.family
-                font.pixelSize: 12
-                wrapMode: Text.WordWrap
-                Layout.fillWidth: true
-            }
+        GroupHeader {
+            text: "数据与网络维护"
         }
 
         // MULTI-MACHINE DATASET EXPORT & IMPORT CARD
@@ -874,166 +1019,6 @@ ScrollView {
                 font.family: Theme.family
                 font.pixelSize: 11
                 wrapMode: Text.WordWrap
-                textFormat: Text.PlainText
-            }
-        }
-
-        SectionCard {
-            id: peerSyncCardSection
-            objectName: "peerSyncCard"
-            visible: !!(page.peerSyncData && page.peerSyncData.configured)
-            title: "双机加密通道（EMQX）"
-            subtitle: "2 台默认同在 1 房免配；3 台及以上请按组切房"
-            contentPadding: 14
-            readonly property string activeRoomChoice: {
-                var r = String((page.peerSyncData && page.peerSyncData.room_choice) ? page.peerSyncData.room_choice : "1").trim()
-                return r !== "" ? r : "1"
-            }
-            readonly property string activeRoomLabel: {
-                var lbl = String((page.peerSyncData && page.peerSyncData.room_label) ? page.peerSyncData.room_label : "").trim()
-                if (lbl !== "") return lbl
-                if (activeRoomChoice === "off") return "单机"
-                return /^\d+$/.test(activeRoomChoice) ? (activeRoomChoice + "房") : activeRoomChoice.slice(0, 12)
-            }
-            function applyRoomChoice(code) {
-                var clean = String(code || "").trim()
-                if (clean === "") return
-                if (viewModel && typeof viewModel.request_peer_sync_room === "function")
-                    viewModel.request_peer_sync_room(clean)
-            }
-
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 8
-                Rectangle {
-                    width: 8
-                    height: 8
-                    radius: 4
-                    color: {
-                        var t = String((page.peerSyncData && page.peerSyncData.tone) ? page.peerSyncData.tone : "neutral")
-                        if (t === "success") return Theme.accent
-                        if (t === "warning") return Theme.amber
-                        if (t === "danger") return Theme.danger
-                        if (t === "info") return Theme.info
-                        return Theme.faint
-                    }
-                }
-                Text {
-                    objectName: "peerSyncStatusText"
-                    Layout.fillWidth: true
-                    text: String((page.peerSyncData && page.peerSyncData.status_text) ? page.peerSyncData.status_text : "未连接")
-                    color: Theme.ink
-                    font.family: Theme.family
-                    font.pixelSize: 12
-                    elide: Text.ElideRight
-                    textFormat: Text.PlainText
-                }
-                ActionButton {
-                    objectName: "peerSyncPingButton"
-                    text: "测延迟"
-                    subtle: true
-                    implicitHeight: 26
-                    horizontalPadding: 10
-                    font.pixelSize: 11
-                    enabled: viewModel ? (!viewModel.demoMode && String(page.peerSyncData.state || "") === "connected") : false
-                    onClicked: if (viewModel && typeof viewModel.request_peer_sync_ping === "function") viewModel.request_peer_sync_ping()
-                }
-            }
-
-            Flow {
-                Layout.fillWidth: true
-                spacing: 6
-
-                Repeater {
-                    model: [
-                        { code: "1", label: "1房（默认）" },
-                        { code: "2", label: "2房" },
-                        { code: "3", label: "3房" },
-                        { code: "4", label: "4房" },
-                        { code: "off", label: "单机关闭" }
-                    ]
-                    delegate: ActionButton {
-                        required property var modelData
-                        objectName: "peerSyncRoomBtn_" + modelData.code
-                        text: modelData.label
-                        primary: peerSyncCardSection.activeRoomChoice === modelData.code
-                        subtle: false
-                        implicitHeight: 26
-                        horizontalPadding: 10
-                        font.pixelSize: 11
-                        enabled: viewModel ? !viewModel.demoMode : false
-                        onClicked: peerSyncCardSection.applyRoomChoice(modelData.code)
-                    }
-                }
-            }
-
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 8
-
-                TextField {
-                    id: peerSyncCustomRoomField
-                    objectName: "peerSyncCustomRoomField"
-                    Layout.fillWidth: true
-                    implicitHeight: 30
-                    placeholderText: "自定义组队房号（字母/数字，如 team2）"
-                    placeholderTextColor: Theme.faint
-                    color: Theme.ink
-                    font.family: Theme.family
-                    font.pixelSize: 12
-                    leftPadding: 10
-                    rightPadding: 10
-                    enabled: viewModel ? !viewModel.demoMode : false
-                    background: Rectangle {
-                        radius: Theme.radiusMd
-                        color: Theme.inset
-                        border.width: 1
-                        border.color: peerSyncCustomRoomField.activeFocus ? Theme.accent : Theme.line
-                    }
-                    onAccepted: {
-                        var trimmed = text.trim()
-                        if (trimmed !== "") peerSyncCardSection.applyRoomChoice(trimmed)
-                    }
-                }
-
-                ActionButton {
-                    objectName: "peerSyncCustomRoomApplyButton"
-                    text: "切换房间"
-                    subtle: true
-                    implicitHeight: 30
-                    horizontalPadding: 10
-                    font.pixelSize: 12
-                    enabled: viewModel ? (!viewModel.demoMode && peerSyncCustomRoomField.text.trim() !== "") : false
-                    onClicked: peerSyncCardSection.applyRoomChoice(peerSyncCustomRoomField.text.trim())
-                }
-            }
-
-            Text {
-                objectName: "peerSyncRoomErrorText"
-                visible: String((page.peerSyncData && page.peerSyncData.room_error) ? page.peerSyncData.room_error : "") !== ""
-                Layout.fillWidth: true
-                text: String((page.peerSyncData && page.peerSyncData.room_error) ? page.peerSyncData.room_error : "")
-                color: Theme.danger
-                font.family: Theme.family
-                font.pixelSize: 11
-                wrapMode: Text.WordWrap
-                textFormat: Text.PlainText
-            }
-
-            Text {
-                visible: String((page.peerSyncData && page.peerSyncData.room_id) ? page.peerSyncData.room_id : "") !== ""
-                    || peerSyncCardSection.activeRoomChoice === "off"
-                Layout.fillWidth: true
-                text: peerSyncCardSection.activeRoomChoice === "off"
-                    ? ("当前：单机模式 · 本机：" + String(page.peerSyncData.self_short_id || ""))
-                    : ("房间：" + peerSyncCardSection.activeRoomLabel
-                       + (String(page.peerSyncData.room_id || "") !== "" ? ("（" + String(page.peerSyncData.room_id || "") + "）") : "")
-                       + " · 本机：" + String(page.peerSyncData.self_short_id || "")
-                       + (String(page.peerSyncData.peer_short_id || "") !== "" ? (" · 队友：" + String(page.peerSyncData.peer_short_id)) : ""))
-                color: Theme.faint
-                font.family: Theme.family
-                font.pixelSize: 11
-                elide: Text.ElideRight
                 textFormat: Text.PlainText
             }
         }

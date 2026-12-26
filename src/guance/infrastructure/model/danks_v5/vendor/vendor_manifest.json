@@ -34,7 +34,7 @@
       "source_path": "versions/v5/DanKS_v5/core/blade_math.py",
       "vendored_path": "src/guance/infrastructure/model/danks_v5/vendor/blade_math.py",
       "original_sha256": "6770935f51820030a24ac89a3f04c721f82fdbd3d7bfde5ff7b599824147dc9e",
-      "vendored_sha256": "4086adacef4010809f27e1be7e7e1b646ac4519cedb14733f67025d03b26a8eb"
+      "vendored_sha256": "0141fbcf3801ef1bd9f50e9e809a22c881893d2d2946362b5a32c0b53a6cf6a0"
     },
     {
       "source_path": "versions/v5/DanKS_v5/core/belief_sir.py",
@@ -60,13 +60,13 @@
       "source_path": "versions/v5/DanKS_v5/joint_selective_guard/gate_and_lcb.py",
       "vendored_path": "src/guance/infrastructure/model/danks_v5/vendor/s1_guard.py",
       "original_sha256": "c97a0ebc438663083f8170a29702a9b92d9e7d2eacb54ff94d69c857c7a037ff",
-      "vendored_sha256": "c09aca284b10e32192bee7a4091ae54b0ec96da8d50e509f149105a75623b6b8"
+      "vendored_sha256": "502306fa85a9e0db2c5bda88d82456640d8a03f4910671420cfe3c426dfc840d"
     },
     {
       "source_path": "versions/v5/DanKS_v5/s1_prod_provider/provider.py",
       "vendored_path": "src/guance/infrastructure/model/danks_v5/vendor/s1_engine.py",
       "original_sha256": "dfb36d4eee47d5e9af7fa17a8f1b2eeba23ebabcb4e31bbceca8975c303afb7d",
-      "vendored_sha256": "964a4573c25608a0d7213de7627370f7269eee53bed0e29fdd5cbb9186ef1467"
+      "vendored_sha256": "94d6f44ee0abff7bd953dcf3dfedb86b85f6615ea87a6afe9d3ebec766629112"
     }
   ],
   "optional_native_binaries": {

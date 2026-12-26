@@ -35,8 +35,13 @@ def install_hand_review(
     source_factory=None,
     store_factory=None,
     bundle_dir_name: str | None = None,
+    hand_reader=None,
 ):
-    presenter = LiveHandPresenter(vm, source_factory=source_factory or _default_window_source)
+    presenter = LiveHandPresenter(
+        vm,
+        source_factory=source_factory or _default_window_source,
+        hand_reader=hand_reader,
+    )
     return HandSession(
         vm,
         presenter,
@@ -173,15 +178,21 @@ class HandSession(QObject):
                 self._invalidate("hand_changed")
             return
         try:
-            view = CanonicalPublicGameView.from_dict(source["view"])
-            result = decode_canonical_advice(source["result"])
-            raw_facts = source.get("declared_facts")
-            facts = DeclaredFacts.from_dict(raw_facts) if raw_facts is not None else None
+            if hasattr(vm, "parse_hand_source"):
+                view, result, facts = vm.parse_hand_source(source)
+            else:
+                view = CanonicalPublicGameView.from_dict(source["view"])
+                result = decode_canonical_advice(source["result"])
+                raw_facts = source.get("declared_facts")
+                facts = DeclaredFacts.from_dict(raw_facts) if raw_facts is not None else None
             if (result.key != turn or not vm.matches_hand_view(view) or result.status != "ready"
                     or result.provider not in DANKS_PROVIDERS or not result.candidates):
                 self._invalidate("hand_changed")
                 return
-            validate_advice_for_view(view, result, declared_facts=facts)
+            if hasattr(vm, "validate_hand_source"):
+                vm.validate_hand_source(source, view, result, facts)
+            else:
+                validate_advice_for_view(view, result, declared_facts=facts)
         except (ValueError, KeyError, TypeError, OverflowError):
             self._invalidate("invalid_advice")
             return
@@ -190,7 +201,7 @@ class HandSession(QObject):
         self._applied_view = view
         self._last_clear = ""
         self._record(self._turn_event("model_ready", elapsed_ms=result.elapsed_ms), source)
-        self.presenter.set_context(view, result, facts)
+        self.presenter.set_context(view, result, facts, _validated=True)
 
     @Slot()
     def _page(self):

@@ -6,15 +6,16 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
-from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPointF, Property, Qt, Signal, Slot
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPointF, Property, Qt, QUrl, Signal, Slot
 from PySide6.QtGui import QFontDatabase
+from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickItem
 from PySide6.QtTest import QTest
 
 from guance.application.rematch import RematchEngine
 from guance.application.rematch_types import DispatchResult, FrameObservation, Scene, Venue, WindowRef
 from guance.domain.cards import full_deck
-from guance.presentation.app import create_ui
+from guance.presentation.app import _qml_root, create_ui
 from guance.presentation.rematch_session import RematchSession
 from guance.presentation.viewmodel import GuanceViewModel
 
@@ -81,17 +82,59 @@ def ui_fonts(qapp):
             QFontDatabase.removeApplicationFont(font_id)
 
 
+_STANDALONE_REMATCH_HARNESS_QML = b"""
+import QtQuick
+import QtQuick.Controls.Basic
+import QtQuick.Layouts
+import "."
+
+ApplicationWindow {
+    id: window
+    visible: true
+    width: 440
+    height: 600
+    color: Theme.canvas
+
+    Binding {
+        target: Theme
+        property: "dark"
+        value: viewModel.themeMode === "dark"
+            || (viewModel.themeMode === "system" && Qt.styleHints.colorScheme === Qt.Dark)
+    }
+
+    ScrollView {
+        id: settings
+        objectName: "settingsPage"
+        anchors.fill: parent
+        anchors.margins: 12
+        clip: true
+        contentWidth: availableWidth
+
+        RematchSettings {
+            width: Math.max(0, settings.availableWidth - 6)
+            session: viewModel ? (viewModel.rematch || null) : null
+            liveMode: viewModel ? (!viewModel.demoMode && !viewModel.busy) : false
+        }
+    }
+}
+"""
+
+
 @pytest.fixture
 def ui(qapp, ui_fonts):
+    """Mount standalone `RematchSettings.qml` directly to verify its safety contract in full."""
     vm = GuanceViewModel()
     session = OfflineSession()
     vm.attach_rematch(session)
-    engine = create_ui(qapp, vm)
-    root = engine.rootObjects()[0]
+    engine = QQmlApplicationEngine(qapp)
     warnings = []
     engine.warnings.connect(lambda items: warnings.extend(item.toString() for item in items))
+    engine.rootContext().setContextProperty("viewModel", vm)
+    base_url = QUrl.fromLocalFile(str(_qml_root() / "RematchSettingsHarness.qml"))
+    engine.loadData(_STANDALONE_REMATCH_HARNESS_QML, base_url)
+    assert engine.rootObjects(), warnings
+    root = engine.rootObjects()[0]
     root.resize(440, 600)
-    vm.navigate("settings")
     QTest.qWait(20)
     try:
         yield vm, root, session
@@ -100,6 +143,43 @@ def ui(qapp, ui_fonts):
         engine.deleteLater()
         QCoreApplication.sendPostedEvents(engine, QEvent.Type.DeferredDelete)
         assert not warnings, warnings
+
+
+@pytest.fixture
+def main_ui(qapp, ui_fonts):
+    """Mount full shipped `Main.qml` for Settings removal & conditional Assistant header checks."""
+    vm = GuanceViewModel()
+    session = OfflineSession()
+    engine = create_ui(qapp, vm)
+    root = engine.rootObjects()[0]
+    warnings = []
+    engine.warnings.connect(lambda items: warnings.extend(item.toString() for item in items))
+    root.resize(440, 600)
+    QTest.qWait(20)
+    try:
+        yield vm, root, session
+    finally:
+        root.hide()
+        engine.deleteLater()
+        QCoreApplication.sendPostedEvents(engine, QEvent.Type.DeferredDelete)
+        assert not warnings, warnings
+
+
+def test_settings_page_omits_rematch_settings_and_default_assistant_has_no_rematch_header(main_ui):
+    vm, root, session = main_ui
+    # Default startup without attached RematchSession hides showRematchHeader cleanly.
+    vm.navigate("assistant")
+    QTest.qWait(20)
+    status = root.findChild(QQuickItem, "rematchStatusText")
+    assert status is None or not status.isVisible()
+
+    # SettingsPage no longer embeds RematchSettings even if a session is explicitly attached.
+    vm.navigate("settings")
+    QTest.qWait(20)
+    assert root.findChild(QQuickItem, "rematchSettings") is None
+    vm.attach_rematch(session)
+    QTest.qWait(20)
+    assert root.findChild(QQuickItem, "rematchSettings") is None
 
 
 def item(root, name):
@@ -344,9 +424,10 @@ def test_invalid_plan_cannot_be_reviewed(ui, control, value):
 
 
 @pytest.mark.parametrize(("width", "height"), [(360, 260), (440, 438), (900, 295)])
-def test_assistant_progress_stop_and_pending_survive_capture_loss(ui, width, height):
-    vm, root, session = ui
-    ready(ui)
+def test_assistant_progress_stop_and_pending_survive_capture_loss(main_ui, width, height):
+    vm, root, session = main_ui
+    vm.attach_rematch(session)
+    ready(main_ui)
     vm.navigate("assistant")
     root.resize(width, height)
     session.publish(enabled=True, confirmed=1, mode="count", limit=3, message="对局中")
@@ -369,9 +450,10 @@ def test_assistant_progress_stop_and_pending_survive_capture_loss(ui, width, hei
     assert "已续 2/3 局" in status.property("text") and not stop.isEnabled()
 
 
-def test_dense_hand_remains_reachable_and_stop_stays_pinned(ui):
-    vm, root, session = ui
-    ready(ui)
+def test_dense_hand_remains_reachable_and_stop_stays_pinned(main_ui):
+    vm, root, session = main_ui
+    vm.attach_rematch(session)
+    ready(main_ui)
     vm.navigate("assistant")
     session.publish(enabled=True, mode="count", limit=3)
     hand = list(full_deck()[:27])

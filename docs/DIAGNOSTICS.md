@@ -2,51 +2,51 @@
 
 ## 本地诊断资产与目录
 
-运行时诊断资产默认收敛在应用根目录下的 `local_data/`（源码环境为 `<repo>/local_data/`，打包环境为 `<Guance.exe 同级>/local_data/`；可通过 `GUANCE_DATA_DIR` 重定向，详见 `src/guance/config.py`）：
+运行时诊断与存储资产默认收敛在应用根目录下的 `local_data/`（源码环境为 `<repo>/local_data/`，打包环境为 `<Guance.exe 同级>/local_data/`；可通过 `GUANCE_DATA_DIR` 重定向，详见 `src/guance/config.py`）：
 
-| 子路径 | 内容与容量边界 | 隐私约束 |
+| 子路径 | 内容与容量边界 | 隐私与保护级别 |
 |---|---|---|
-| `local_data/logs/` | 有界轮转 JSON Lines 日志（`guance.jsonl`，单文件上限 8 MiB、保留 4 份轮转、内存近期队列 300 条） | 禁止写入 Cookie、Authorization、私钥、原始 payload、权重与隐藏手牌 |
-| `local_data/exports/` | 用户主动导出的脱敏诊断 ZIP 与战绩 CSV | 不自动上传；仅打包受限清单与近期脱敏记录 |
-| `local_data/data/guance.db` | SQLite（Schema v2）对局名次、时长、模式、开局加倍对账与高频暂停计数 | 零手牌明文、零账号信息 |
-| `local_data/hand-cases/` | 单回合观察证据与 HMAC 认证快照（最多保留 8 例、单库上限 32 MiB、保留期 7 天） | 仅保留清洗掉元数据块的授权牌角区域裁剪图与公开/本人局面 |
-| `local_data/diagnostics/autoplay_incidents/` | 受控自动出牌暂停现场留证图（如 `pause_ack_timeout-*.jpg` 等有界快照） | 仅本地排障留存，不随通用诊断 ZIP 外发 |
+| `local_data/data/guance.db` | SQLite（**Schema v7**，WAL + 复合覆盖索引）会话、对局名次、场次净豆、相对加倍风险、多设备来源（`imported_from`）与回合遥测 | **永久受保护**；零手牌明文、零账号信息 |
+| `local_data/replays/` | 脱敏公开牌谱 JSON（不含隐藏暗牌与凭据），供多机合并与 `.\ops.ps1 review` 离线复盘 | **永久受保护** |
+| `local_data/training_data/` | 本地授权录制的规范化训练轨迹样本 | **永久受保护** |
+| `local_data/hand-cases/` | 单回合手牌核对证据与 HMAC 认证快照（上限 8 例 / 32 MiB） | **永久受保护**；仅含剥离元数据的授权牌角裁剪图 |
+| `local_data/config/` | `preferences.json`、`device.json`、`mitmproxy/` CA 证书及可选 `emqx_preset.json` / `model_hub.json` | **永久受保护**；私钥与联机预设严禁外发或提交 Git |
+| `local_data/exports/` | 用户主动导出的脱敏诊断 ZIP、多机战绩数据包 ZIP 与战绩 CSV | **永久受保护**；不自动上传 |
+| `local_data/models/` | `active_model.json` 激活选择记录、`catalog/` 本地模型包与 `.hub_staging/` 临时下载暂存 | **当前激活模型 + 至少 1 套最新可运行备用模型受保护** |
+| `local_data/logs/` | 有界轮转 JSON Lines 日志（活跃 `guance.jsonl` + 历史滚动备份 `guance.jsonl.1..4`） | 活跃 `guance.jsonl` 永久受保护；历史滚动备份超 `32 MiB` 可自动轮转裁剪 |
+| `local_data/diagnostics/autoplay_incidents/` | 受控自动出牌暂停现场留证图（多机数据包导出时自动重绘遮盖四家头像与昵称区域） | 保留近 14 天且 `<= 32 MiB`；超龄/超额旧图可治理释放 |
+| `local_data/debug/captures/` | 开发者显式开启「调试报文保存」后的本地离线白名单帧录制（单次上限 256 MiB） | 当前活跃会话与最近 15 分钟内抓包受保护；非活跃历史抓包可清理 |
 
-`DiagnosticLog` 自动截断过长字典/列表（最多 100 项）与字符串（1,600 字符），`bytes` 仅记录字节长度，`Path` 仅保留文件名；时间字段采用 UTC ISO-8601。正则脱敏（`redact()`）属于纵深防御，调用方仍须在源头避免传入敏感材料。
+`DiagnosticLog` 自动截断过长字典/列表（最多 100 项）与字符串（1,600 字符），`bytes` 仅记录字节长度，`Path` 仅保留文件名；时间字段采用 UTC ISO-8601。
 
-## 主动诊断导出包
+## 本地存储空间治理（`storageGovernanceCard`）
 
-用户在「诊断」页点击导出后，在 `local_data/exports/` 生成 ZIP，包含：
+1. **启动后台静默温和维护（`run_startup_maintenance`）**：
+   - 界面渲染完成后由后台守护线程静默执行一次温和配额裁剪：仅回收超过 7 天或超出 `128 MiB` 配额的非活跃 `debug/captures`、超出 `32 MiB` 的非活跃历史滚动日志、超过 14 天或超出 `32 MiB` 的旧事故快照，以及超过 24 小时的 `.hub_staging` 残余。
+   - **启动自动维护绝不删除 `model_hub_repos` 或任何模型包**，也绝不触碰任何硬保护目录或符号链接/Windows 重解析点。
+2. **诊断页可视化扫描与手动清理**：
+   - 切换至「诊断」页时后台自动扫描并展示本地总占用、「核心战绩与回放（受保护）」「保留模型（当前+备用）」「可释放空间」三项指标。
+   - **清理调试与临时缓存**：一键释放非活跃 `debug/captures`、遗留 `model_hub_repos`、超 24h `.hub_staging`、非活跃历史滚动日志及超额旧事故图。
+   - **清理退役旧模型**：在确保本地保留「当前激活模型 + 至少 1 套最新可运行备用模型」（本地可运行模型 `<= 2` 套时自动置灰、0 删除）的前提下清理退役旧模型，并自动刷新模型目录列表。采集中或系统忙碌时破坏性清理按钮自动锁定禁用。
 
-- `manifest.json`：应用版本、Python/平台摘要、当前阶段、组件预检状态与隐私声明；
-- `recent.jsonl`：近期有界脱敏结构化日志。
+## 主动诊断包、多机数据包与离线牌谱复盘
 
-导出功能绝不扫描或压缩用户个人目录、原始 `.mitm`、`debug/captures/`、证书私钥或模型权重。对外分享前仍建议用户自行复核。
+- **脱敏诊断包**（「诊断」页 →「导出诊断包」）：在 `local_data/exports/` 生成含 `manifest.json` 与 `recent.jsonl` 的轻量脱敏 ZIP，绝不打包原始抓包、私钥或权重。
+- **多机战绩数据包**（「设置」页数据同步区或 `.\ops.ps1 data export`）：导出带 SHA-256 清单校验的增量/全量战绩与牌谱 ZIP（可选附带二次头像/昵称遮罩脱敏后的现场图），支持跨电脑幂等无损合并。
+- **实战牌谱离线复盘**（`.\ops.ps1 review --latest`）：调用 `tools/match_review` 只读分析 `local_data/replays/` 新增牌谱，输出 L1 关键指标体检报告与分片复盘摘要。
 
 ## 常用状态与错误码速查
 
 | 错误码 / 事件名 | 所属层级 | 含义 | 优先排障动作 |
 |---|---|---|---|
 | `CERTIFICATE_OPERATION` | Windows 证书 | 证书查询、安装或移除抛出异常 | 核对当前用户权限与证书状态，绝不跳过授权 |
-| `HELPER_NOT_FOUND` / `ADDON_NOT_FOUND` | 采集进程 | 缺少 `mitmdump.exe` 或 `addon.py`（如 `no-capture` 评估包） | 确认当前包身份是否包含采集组件 |
-| `HELPER_START_FAILED` | 采集进程 | 采集 helper 未在超时内监听就绪 | 检查本地端口占用、杀软拦截与 runtime 完整性 |
+| `HELPER_NOT_FOUND` / `HELPER_START_FAILED` | 采集进程 | 缺少采集 helper（如 `no-capture` 包）或端口监听超时 | 确认包身份、检查端口占用或杀软拦截 |
 | `PROXY_RECOVERY_CONFLICT` / `PROXY_RESTORE_FAILED` | 代理租约 | 运行期间外部软件改动了系统代理或恢复受阻 | 使用「诊断」页「修复网络」，核查外部代理客户端冲突 |
-| `PROXY_LEASE_INVALID` | 代理租约 | 遗留代理租约文件损坏或不匹配 | 执行安全清理，不盲目覆盖未知系统代理 |
-| `frame_dropped` | 采集管道 | 单帧超过字节上限（1 MiB）或格式非法 | 查看脱敏长度摘要，不外发原始帧 |
-| `unknown_protocol_field`（INFO 事件） | 协议解析 | 常规命令（`3004/3005/3006/3019`）出现未知外围扩展字段并已被安全忽略 | 无需人工干预；按局去重留作后续协议演进参考 |
-| `protocol_rejected` | 协议解析 | 核心字段形状、范围不合法或遇到未建模强状态变体 | 单局自动进入琥珀色 `game_paused`，等待下一局发牌恢复 |
-| `state_invalid` / `state_out_of_order` | 领域状态 | 牌局动作顺序、实体牌或余牌无法一致重建 | 停止使用本局建议；桌面会话将在下一局发牌自动复位 |
-| `LIVE_DECLARATION_AMBIGUOUS` / `LIVE_EXCHANGE_VARIANT_UNSUPPORTED` | LiveSubset | 逢人配声明存在多重解释或遇到抗贡等不支持变体 | 本局推荐 fail-closed 暂停，等待新局 |
-| `MODEL_NOT_SELECTED` / `ACTIVE_SELECTION_INVALID` | 模型目录 | 尚未选择模型包，或 `active_model.json` / 校验和失效 | 在「设置」页刷新模型目录并显式重新选择模型 |
-| `MODEL_UNAVAILABLE` / `MODEL_LOAD_FAILED` / `MODEL_TIMEOUT` | 模型推理 | 运行时（如强制 CUDA）不可用、模型校验失败或推理超时 | 核对设备策略（`auto`/`cpu`/`cuda`）与模型包完整性 |
-| `MODEL_OUTPUT_NOT_BEATING` / `MODEL_OUTPUT_INVALID` | 模型输出校验 | 推荐候选未压过当前桌面声明或包含非本人手牌 | 已被安全拦截拒绝展示，可标记手牌案例做离线复算 |
-| `stale_advice_dropped` | 控制器围栏 | 返回结果对应的 `(session_id, game_id, state_version)` 已过期 | 正常防串局丢弃，等待最新回合结果 |
-| `sync_error` / `ack_timeout` | 受控自动出牌 | 因单局协议失步联动暂停，或提交后未在时限内观察到落牌事件 | 自动暂停交还人工；`ack_timeout` 可在事故目录查看现场快照 |
-
-## 推荐排障顺序
-
-1. 查看主界面或悬浮窗顶部横幅颜色（琥珀色「本局同步异常」无需重启，等待下一局发牌即可自动恢复；红色「需要处理」需按提示修复组件或网络）；
-2. 打开「诊断」页查看最新错误码、`protocol_detail` 与近期日志；
-3. 若涉及特定回合推荐疑问，可在「诊断」页标记或导入手牌案例并运行离线复算对账；
-4. 网络分流异常时使用应用内「修复网络」，无需手改系统注册表；
-5. 退出应用前确认状态已停止、系统代理已恢复。
+| `unknown_protocol_field`（INFO） | 协议解析 | 常规命令出现未知外围扩展字段并已被安全忽略 | 无需人工干预；按局去重留作协议演进参考 |
+| `protocol_rejected` / `state_invalid` | 协议/状态 | 核心字段不合法、未建模强状态变体或漏包失步 | 单局自动进入琥珀色 `game_paused`，下一局发牌自动恢复 |
+| `ACTIVE_SELECTION_INVALID` / `MODEL_UNAVAILABLE` | 模型服务 | 模型选择记录损坏、运行时缺失或推理超时 | 在「设置」页刷新模型目录并重新显式选择，或运行 `--self-test-model` |
+| `peer_sync_clock_skew_suspected` | 双机联机 | 对端系统时钟偏差超出 E2EE 防重放时间窗（±60s） | 在两台电脑开启 Windows 自动同步互联网时间 |
+| `peer_sync_session_taken_over` | 双机联机 | 同一设备 ID 或客户端会话触发 Broker 互踢（142） | 检查是否复制了同一 `local_data/config/device.json` 到多台电脑 |
+| `peer_win_stats_merged` / `peer_win_stats_rejected` | 双机战绩同步 | 成功幂等合入对端脱敏结算战绩，或拦截异常/违禁同步包 | 正常自动刷新战绩页「全部设备」；被拒包保持本地库零写入 |
+| `storage_startup_maintenance` / `storage_temp_cleaned` | 存储治理 | 启动配额轮转或手动清理成功释放冗余字节 | 可在「诊断」页「本地存储空间治理」卡片查看最新占用明细 |
+| `sync_error` / `ack_timeout` / `window_not_foreground` | 受控自动出牌 | 协议失步暂停、落牌确认超时或前台焦点离开游戏窗口 | 自动安全暂停或挂起等待焦点归还；`ack_timeout` 可查看事故快照 |

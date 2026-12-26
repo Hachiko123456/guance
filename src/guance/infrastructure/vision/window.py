@@ -19,7 +19,9 @@ def image_rgb(image: QImage) -> np.ndarray:
     if not h or not w:
         raise ValueError("empty frame")
     padded = np.frombuffer(image.constBits(), dtype=np.uint8, count=image.sizeInBytes())
-    return padded.reshape(h, image.bytesPerLine())[:, : 3 * w].reshape(h, w, 3).copy()
+    rgb = padded.reshape(h, image.bytesPerLine())[:, : 3 * w].reshape(h, w, 3).copy()
+    rgb.setflags(write=False)
+    return rgb
 
 
 def game_title(title: str) -> bool:

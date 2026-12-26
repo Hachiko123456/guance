@@ -63,7 +63,7 @@ Rectangle {
     radius: split ? Theme.radiusLg : 0
     color: Theme.panel
     border.width: split ? 1 : 0
-    border.color: activeTurn && split ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.45) : Theme.line
+    border.color: activeTurn && split ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.38) : Theme.lineSubtle
 
     ColumnLayout {
         id: counterColumn
@@ -237,29 +237,26 @@ Rectangle {
                     property int remainingValue: Number(cellData.remaining !== undefined ? cellData.remaining : cellData.unseen)
                     readonly property bool jokerGroup: Number(cellData.rank) >= 14
                     readonly property bool redJoker: Number(cellData.rank) === 15
+                    readonly property bool highBombThreat: !jokerGroup && remainingValue >= 5
+                    readonly property bool fourBombHint: !jokerGroup && remainingValue === 4
                     readonly property bool bombRisk: !!cellData.bombRisk || (!jokerGroup && remainingValue >= 4)
-                    readonly property int quantityTier: remainingValue <= 0 ? 0 : remainingValue <= 2 ? 1 : remainingValue <= 4 ? 2 : 3
                     readonly property int totalCount: Math.max(1, Number(cellData.total || (jokerGroup ? 2 : 8)))
                     readonly property int playedCount: Math.max(0, Number(cellData.played || 0))
                     readonly property int inHandCount: Math.max(0, Number(cellData.inHand || 0))
                     readonly property bool showMicroBar: counterRoot.split && !counterRoot.compact && remainingValue >= 0
 
                     // Played-out ranks auto-dim so remaining live ranks pop forward immediately
-                    opacity: remainingValue === 0 ? 0.30 : 1.0
+                    opacity: remainingValue === 0 ? 0.28 : 1.0
 
-                    color: quantityTier === 0 ? Theme.inset
-                         : bombRisk ? Theme.amberSoft
-                         : quantityTier === 1 ? Theme.dangerSoft
-                         : quantityTier === 3 ? Theme.accentSoft
-                         : Theme.inset
+                    // Calm by default, bright only on >=5 latent big-bomb danger (eliminates opening Christmas-tree clutter)
+                    color: highBombThreat
+                        ? (Theme.dark ? "#20272F" : "#F7F3E8")
+                        : Theme.inset
                     radius: counterRoot.compact ? 4 : Theme.radiusSm
                     border.width: cellData.isLevel ? 1.5 : 1
-                    border.color: cellData.isLevel ? Theme.amber
-                        : (bombRisk ? Qt.rgba(Theme.amber.r, Theme.amber.g, Theme.amber.b, 0.65)
-                           : quantityTier === 0 ? Theme.lineSubtle
-                           : quantityTier === 1 ? Qt.rgba(Theme.danger.r, Theme.danger.g, Theme.danger.b, 0.28)
-                           : quantityTier === 3 ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.30)
-                           : Theme.lineSubtle)
+                    border.color: cellData.isLevel
+                        ? Qt.rgba(Theme.amber.r, Theme.amber.g, Theme.amber.b, 0.75)
+                        : Theme.lineSubtle
 
                     // Top Zone: Prominent Poker-Rank Header Cap
                     Rectangle {
@@ -269,9 +266,9 @@ Rectangle {
                         anchors.top: parent.top
                         height: counterRoot.compact ? 11 : 19
                         color: cellData.isLevel ? Theme.amber
-                             : counterCell.redJoker ? (Theme.dark ? "#3A1E24" : "#FEEBEB")
-                             : counterCell.jokerGroup ? (Theme.dark ? "#1E2F3F" : "#EAF3FB")
-                             : (Theme.dark ? "#223241" : "#FFFFFF")
+                             : counterCell.redJoker ? (Theme.dark ? "#361D22" : "#FEEBEB")
+                             : counterCell.jokerGroup ? (Theme.dark ? "#1B2A38" : "#EAF3FB")
+                             : (Theme.dark ? "#202C39" : "#FFFFFF")
 
                         Rectangle {
                             anchors.left: parent.left
@@ -301,20 +298,21 @@ Rectangle {
                         }
                     }
 
-                    // Bomb-risk corner dot when >=4 copies remain unseen outside hand
+                    // Corner bomb indicator: prominent warm gold for >=5 big bomb, restrained 4px micro-dot for 4-bomb
                     Rectangle {
-                        visible: counterCell.bombRisk && counterCell.remainingValue >= 4 && !counterRoot.compact
+                        visible: !counterRoot.compact && (counterCell.highBombThreat || counterCell.fourBombHint)
                         anchors.top: rankHeader.bottom
                         anchors.right: parent.right
                         anchors.topMargin: 2
                         anchors.rightMargin: 2
-                        width: 4
-                        height: 4
-                        radius: 2
+                        width: counterCell.highBombThreat ? 5 : 4
+                        height: counterCell.highBombThreat ? 5 : 4
+                        radius: width / 2
                         color: Theme.amber
+                        opacity: counterCell.highBombThreat ? 1.0 : 0.46
                     }
 
-                    // Bottom Zone: Remaining Count
+                    // Bottom Zone: Remaining Count (crisp silver-white ink for 1..4; warm gold alert only on >=5 big bomb)
                     Text {
                         objectName: "cardCounterValue-" + cellData.rank
                         anchors.left: parent.left
@@ -323,12 +321,9 @@ Rectangle {
                         anchors.bottom: parent.bottom
                         anchors.bottomMargin: counterCell.showMicroBar ? 3 : 0
                         text: counterCell.remainingValue < 0 ? "—" : String(counterCell.remainingValue)
-                        color: !counterRoot.split
-                            ? (counterCell.remainingValue === 0 ? Theme.faint : counterCell.remainingValue <= 2 ? Theme.danger : Theme.ink)
-                            : counterCell.quantityTier === 0 ? Theme.faint
-                            : counterCell.quantityTier === 1 ? Theme.danger
-                            : counterCell.quantityTier === 2 ? Theme.amber
-                            : Theme.accent
+                        color: counterCell.remainingValue <= 0 ? Theme.faint
+                             : counterCell.highBombThreat ? Theme.amber
+                             : Theme.ink
                         font.family: "Segoe UI"
                         font.pixelSize: counterRoot.compact ? 11 : 17
                         font.bold: true

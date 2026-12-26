@@ -13,6 +13,12 @@ ScrollView {
     readonly property var summary: viewModel.handCaseSummary || ({})
     readonly property var batch: viewModel.handBatchResult || ({})
     readonly property var eventLogs: (viewModel && viewModel.logs) ? viewModel.logs : []
+    readonly property var storageInfo: (viewModel && viewModel.storageSummary) ? viewModel.storageSummary : ({})
+    readonly property bool storageBusy: Boolean(storageInfo.busy)
+    readonly property bool runtimeLocked: Boolean(viewModel && (viewModel.running || viewModel.busy))
+    readonly property real reclaimableTempBytes: Number(storageInfo.reclaimable_temp_bytes || 0)
+    readonly property real reclaimableModelsBytes: Number(storageInfo.reclaimable_models_bytes || 0)
+    readonly property real reclaimableTotalBytes: Number(storageInfo.reclaimable_total_bytes || 0)
 
     component BodyText: Text {
         Layout.fillWidth: true
@@ -77,7 +83,7 @@ ScrollView {
             implicitHeight: diagnosticContent.implicitHeight + 24
             radius: Theme.radiusLg
             color: viewModel.lastError ? Theme.dangerSoft : Theme.panel
-            border.color: viewModel.lastError ? Theme.danger : Theme.line
+            border.color: viewModel.lastError ? Theme.danger : Theme.lineSubtle
 
             ColumnLayout {
                 id: diagnosticContent
@@ -443,6 +449,291 @@ ScrollView {
                         }
                     }
                 }
+            }
+        }
+
+        // LOCAL STORAGE LIFECYCLE GOVERNANCE CARD
+        SectionCard {
+            objectName: "storageGovernanceCard"
+            title: "本地存储空间治理"
+            subtitle: "战绩库、牌谱与证书配置永久受保护，仅清理非活跃缓存与退役旧模型"
+            contentPadding: 12
+            headerAccessory: ActionButton {
+                objectName: "refreshStorageSummaryButton"
+                text: page.storageBusy ? "扫描中…" : "刷新"
+                subtle: true
+                implicitHeight: 26
+                font.pixelSize: 11
+                enabled: !page.storageBusy && !(viewModel && viewModel.demoMode)
+                onClicked: {
+                    if (viewModel && typeof viewModel.request_refresh_storage_summary === "function")
+                        viewModel.request_refresh_storage_summary()
+                }
+            }
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 10
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    Text {
+                        text: "本地存储总占用"
+                        textFormat: Text.PlainText
+                        color: Theme.muted
+                        font.family: Theme.family
+                        font.pixelSize: 12
+                    }
+                    Text {
+                        objectName: "storageTotalText"
+                        text: String(page.storageInfo.total_text || "—")
+                        textFormat: Text.PlainText
+                        color: Theme.ink
+                        font.family: Theme.family
+                        font.pixelSize: 15
+                        font.weight: Font.DemiBold
+                    }
+                    Item { Layout.fillWidth: true }
+                    Badge {
+                        text: page.reclaimableTotalBytes > 0
+                              ? ("可释放 " + String(page.storageInfo.reclaimable_total_text || "0 B"))
+                              : "空间整洁"
+                        tone: page.reclaimableTotalBytes > 0 ? "warning" : "success"
+                    }
+                }
+
+                GridLayout {
+                    Layout.fillWidth: true
+                    columns: page.availableWidth < 430 ? 1 : 3
+                    columnSpacing: 8
+                    rowSpacing: 8
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        Layout.preferredWidth: 1
+                        implicitHeight: protCol.implicitHeight + 16
+                        radius: Theme.radiusMd
+                        color: Theme.inset
+                        border.color: Theme.lineSubtle
+                        ColumnLayout {
+                            id: protCol
+                            anchors.fill: parent
+                            anchors.margins: 8
+                            spacing: 2
+                            Text {
+                                text: "核心战绩与回放（受保护）"
+                                textFormat: Text.PlainText
+                                color: Theme.muted
+                                font.family: Theme.family
+                                font.pixelSize: 11
+                                elide: Text.ElideRight
+                                Layout.fillWidth: true
+                            }
+                            Text {
+                                objectName: "storageProtectedText"
+                                text: String(page.storageInfo.protected_text || "—")
+                                textFormat: Text.PlainText
+                                color: Theme.ink
+                                font.family: Theme.family
+                                font.pixelSize: 14
+                                font.weight: Font.DemiBold
+                            }
+                            Text {
+                                text: "战绩库 · 牌谱 · 证书配置"
+                                textFormat: Text.PlainText
+                                color: Theme.faint
+                                font.family: Theme.family
+                                font.pixelSize: 11
+                                elide: Text.ElideRight
+                                Layout.fillWidth: true
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        Layout.preferredWidth: 1
+                        implicitHeight: keptCol.implicitHeight + 16
+                        radius: Theme.radiusMd
+                        color: Theme.inset
+                        border.color: Theme.lineSubtle
+                        ColumnLayout {
+                            id: keptCol
+                            anchors.fill: parent
+                            anchors.margins: 8
+                            spacing: 2
+                            Text {
+                                text: "保留模型（当前+备用）"
+                                textFormat: Text.PlainText
+                                color: Theme.muted
+                                font.family: Theme.family
+                                font.pixelSize: 11
+                                elide: Text.ElideRight
+                                Layout.fillWidth: true
+                            }
+                            Text {
+                                objectName: "storageKeptModelsText"
+                                text: String(page.storageInfo.kept_models_text || "—")
+                                textFormat: Text.PlainText
+                                color: Theme.ink
+                                font.family: Theme.family
+                                font.pixelSize: 14
+                                font.weight: Font.DemiBold
+                            }
+                            Text {
+                                text: String(page.storageInfo.kept_models_label || "至少保留 2 套可用模型")
+                                textFormat: Text.PlainText
+                                color: Theme.faint
+                                font.family: Theme.family
+                                font.pixelSize: 11
+                                elide: Text.ElideRight
+                                Layout.fillWidth: true
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        Layout.preferredWidth: 1
+                        implicitHeight: reclaimCol.implicitHeight + 16
+                        radius: Theme.radiusMd
+                        color: Theme.inset
+                        border.color: Theme.lineSubtle
+                        ColumnLayout {
+                            id: reclaimCol
+                            anchors.fill: parent
+                            anchors.margins: 8
+                            spacing: 2
+                            Text {
+                                text: "可释放空间"
+                                textFormat: Text.PlainText
+                                color: Theme.muted
+                                font.family: Theme.family
+                                font.pixelSize: 11
+                                elide: Text.ElideRight
+                                Layout.fillWidth: true
+                            }
+                            Text {
+                                objectName: "storageReclaimableText"
+                                text: String(page.storageInfo.reclaimable_total_text || "0 B")
+                                textFormat: Text.PlainText
+                                color: page.reclaimableTotalBytes > 0 ? Theme.amber : Theme.ink
+                                font.family: Theme.family
+                                font.pixelSize: 14
+                                font.weight: Font.DemiBold
+                            }
+                            Text {
+                                text: "缓存 " + String(page.storageInfo.reclaimable_temp_text || "0 B")
+                                      + " / 模型 " + String(page.storageInfo.reclaimable_models_text || "0 B")
+                                textFormat: Text.PlainText
+                                color: Theme.faint
+                                font.family: Theme.family
+                                font.pixelSize: 10
+                                elide: Text.ElideRight
+                                Layout.fillWidth: true
+                            }
+                        }
+                    }
+                }
+
+                Flow {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    ActionButton {
+                        objectName: "cleanTempStorageButton"
+                        text: "清理调试与临时缓存"
+                        subtle: false
+                        implicitHeight: 28
+                        font.pixelSize: 12
+                        enabled: !page.storageBusy
+                                 && !page.runtimeLocked
+                                 && !(viewModel && viewModel.demoMode)
+                                 && page.reclaimableTempBytes > 0
+                        onClicked: {
+                            if (viewModel && typeof viewModel.request_clean_temp_storage === "function")
+                                viewModel.request_clean_temp_storage()
+                        }
+                    }
+                    ActionButton {
+                        objectName: "pruneOldModelsButton"
+                        text: "清理退役旧模型"
+                        subtle: true
+                        implicitHeight: 28
+                        font.pixelSize: 12
+                        enabled: !page.storageBusy
+                                 && !page.runtimeLocked
+                                 && !(viewModel && viewModel.demoMode)
+                                 && page.reclaimableModelsBytes > 0
+                        onClicked: {
+                            if (viewModel && typeof viewModel.request_prune_retired_models === "function")
+                                viewModel.request_prune_retired_models()
+                        }
+                    }
+                }
+
+                Text {
+                    objectName: "storageGovernanceFeedback"
+                    visible: String(page.storageInfo.feedback || "") !== "" || page.runtimeLocked
+                    text: String(page.storageInfo.feedback || "") !== ""
+                          ? String(page.storageInfo.feedback)
+                          : "采集中已自动锁定空间清理按钮，停止采集后可手动释放冗余空间。"
+                    textFormat: Text.PlainText
+                    color: page.storageInfo.feedback_tone === "danger" ? Theme.danger
+                         : page.storageInfo.feedback_tone === "warning" ? Theme.amber
+                         : page.storageInfo.feedback_tone === "success" ? Theme.accent
+                         : Theme.muted
+                    font.family: Theme.family
+                    font.pixelSize: 11
+                    wrapMode: Text.WordWrap
+                    Layout.fillWidth: true
+                }
+            }
+        }
+
+        // DEVELOPER DEBUG PACKET CAPTURE CARD (migrated from SettingsPage to keep Settings focused)
+        SectionCard {
+            objectName: "debugCaptureCard"
+            title: "调试报文保存"
+            subtitle: "仅用于本地离线调试，单次上限 256 MB，不进入普通诊断包"
+            contentPadding: 12
+            headerAccessory: Switch {
+                id: debugCaptureSwitch
+                objectName: "debugCaptureSwitch"
+                checked: viewModel ? viewModel.debugCaptureEnabled : false
+                enabled: viewModel ? (!viewModel.running && !viewModel.busy) : false
+                onToggled: if (viewModel) viewModel.set_debug_capture_enabled(checked)
+                indicator: Rectangle {
+                    implicitWidth: 40
+                    implicitHeight: 22
+                    x: debugCaptureSwitch.leftPadding
+                    y: parent.height / 2 - height / 2
+                    radius: 11
+                    color: debugCaptureSwitch.checked ? Theme.accent : Theme.inset
+                    border.width: 1
+                    border.color: debugCaptureSwitch.checked ? Theme.accent : Theme.line
+                    Behavior on color { ColorAnimation { duration: 120 } }
+                    Rectangle {
+                        x: debugCaptureSwitch.checked ? parent.width - width - 3 : 3
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 16
+                        height: 16
+                        radius: 8
+                        color: debugCaptureSwitch.checked ? Theme.accentText : Theme.muted
+                        Behavior on x { NumberAnimation { duration: 120; easing.type: Easing.OutQuad } }
+                    }
+                }
+            }
+            Text {
+                text: "保存白名单 WebSocket 报文到 local_data/debug/captures；下次开始使用时生效。"
+                color: Theme.muted
+                font.family: Theme.family
+                font.pixelSize: 12
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
             }
         }
 

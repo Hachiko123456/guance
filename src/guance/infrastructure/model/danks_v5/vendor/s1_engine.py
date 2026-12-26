@@ -284,31 +284,53 @@ def build_public_root_context_from_reconstructed_table(
         raise RuntimeError("probe_post_seat_mismatch")
     if tuple(int(x) for x in probe.public_counts) != tuple(int(x) for x in active_tbl.public_counts):
         raise RuntimeError("probe_post_counts_mismatch")
+    return build_public_root_context_from_replay_diag(active_tbl, norm_steps, pass_events_raw)
 
-    actor_seat = int(active_tbl.current_seat)
-    e1 = (actor_seat + 1) % 4
-    e2 = (actor_seat + 3) % 4
-    our_parity = actor_seat % 2
+
+def _enemy_pass_events_from_raw(
+    actor_seat: int,
+    pass_events_raw: Sequence[tuple[int, int, int, int, int, int, int]],
+) -> list[PublicPassEvent]:
+    e1 = (int(actor_seat) + 1) % 4
+    e2 = (int(actor_seat) + 3) % 4
+    our_parity = int(actor_seat) % 2
     enemy_pass_events: list[PublicPassEvent] = []
     for st, tk, tr, ts, gp, gp_c, st_c in pass_events_raw:
-        if st == e1:
+        st_i = int(st)
+        if st_i == e1:
             e_rel = 0
-        elif st == e2:
+        elif st_i == e2:
             e_rel = 1
         else:
             continue
+        gp_i = int(gp)
         enemy_pass_events.append(
             PublicPassEvent(
                 enemy_rel=e_rel,
-                trick_kind=tk,
-                trick_rank=tr,
-                trick_size=ts,
-                holder_is_our_team=((gp % 2) == our_parity),
-                holder_cards_rem=gp_c,
-                enemy_cards_rem=st_c,
+                trick_kind=int(tk),
+                trick_rank=int(tr),
+                trick_size=int(ts),
+                holder_is_our_team=((gp_i % 2) == our_parity),
+                holder_cards_rem=int(gp_c),
+                enemy_cards_rem=int(st_c),
             )
         )
+    return enemy_pass_events
 
+
+def build_public_root_context_from_replay_diag(
+    active_tbl: Any,
+    history_steps: Sequence[tuple[int, int, Sequence[int]]],
+    pass_events_raw: Sequence[tuple[int, int, int, int, int, int, int]],
+) -> PublicRootContext:
+    """O(1) zero-replay construction of `PublicRootContext` from single-pass replay diagnostics."""
+    if active_tbl.done:
+        raise RuntimeError("cannot_build_public_root_context_on_done_table")
+    norm_steps: list[tuple[int, int, list[int]]] = [
+        (int(k), int(r), [int(c) for c in cids]) for (k, r, cids) in history_steps
+    ]
+    actor_seat = int(active_tbl.current_seat)
+    enemy_pass_events = _enemy_pass_events_from_raw(actor_seat, pass_events_raw)
     return build_public_root_context_from_table_safe(
         active_tbl,
         history_steps=norm_steps,
@@ -399,7 +421,7 @@ class OrtDualNativeS1Engine:
         pool_m2_struct: int = 384,
         alpha_diff_4p: float = 1.0,
         tau_diff_4p: float = 0.15,
-        max_rollout_nn_waves_4p: int = 22,
+        max_rollout_nn_waves_4p: int = 36,
         k_root_3p: int = 8,
         max_rollout_nn_waves_3p: int = 32,
         wave_batch_size: int = 16,
@@ -806,6 +828,10 @@ class OrtDualNativeS1Engine:
         if n_br == 0:
             return {
                 "payoffs": [],
+                "raw_payoffs": [],
+                "tempo_payoffs": [],
+                "self_done_waves": [],
+                "game_done_waves": [],
                 "all_evaluated": True,
                 "ort_calls": 0,
                 "waves": 0,
@@ -815,6 +841,15 @@ class OrtDualNativeS1Engine:
                 "wave_cap_tripped": False,
             }
 
+        undone_wave = int(max_waves) + 1
+        self_done_wave: list[int] = [
+            0 if int(branch_tbls[bi].public_counts[actor_seat]) == 0 else undone_wave
+            for bi in range(n_br)
+        ]
+        game_done_wave: list[int] = [
+            0 if bool(branch_tbls[bi].done) else undone_wave
+            for bi in range(n_br)
+        ]
         leaf_q_est: dict[int, float] = {}
         active_idxs = [bi for bi in range(n_br) if not branch_tbls[bi].done]
         ort_calls = 0
@@ -823,26 +858,44 @@ class OrtDualNativeS1Engine:
         hard_tripped = False
         wave_cap_tripped = False
         last_chunk_ms = 0.0
-        last_complete_payoffs: list[float] | None = None
+        last_complete_raw_payoffs: list[float] | None = None
+        last_complete_tempo_payoffs: list[float] | None = None
+        last_complete_self_waves: list[int] | None = None
+        last_complete_game_waves: list[int] | None = None
         last_complete_truncated: int = n_br
 
-        def _snapshot_payoffs() -> tuple[list[float], int, bool]:
-            vals: list[float] = [0.0] * n_br
+        def _record_done_waves(idxs: Sequence[int], cur_wave: int) -> None:
+            for bi in idxs:
+                t = branch_tbls[bi]
+                if self_done_wave[bi] > cur_wave and int(t.public_counts[actor_seat]) == 0:
+                    self_done_wave[bi] = cur_wave
+                if game_done_wave[bi] > cur_wave and bool(t.done):
+                    game_done_wave[bi] = cur_wave
+
+        def _snapshot_payoffs() -> tuple[list[float], list[float], int, bool]:
+            raw_vals: list[float] = [0.0] * n_br
+            tempo_vals: list[float] = [0.0] * n_br
             trunc = 0
             all_ok = True
             for bi in range(n_br):
                 t = branch_tbls[bi]
                 if t.done:
                     fo = normalize_finish_order(t.finish_order)
-                    vals[bi] = float(compute_actor_signed_g_from_finish_order(fo, actor_seat))
+                    g_raw = float(compute_actor_signed_g_from_finish_order(fo, actor_seat))
+                    raw_vals[bi] = g_raw
+                    disc = min(0.249, 0.004 * float(self_done_wave[bi]) + 0.002 * float(game_done_wave[bi]))
+                    tempo_vals[bi] = g_raw - disc
                 elif bi in leaf_q_est:
-                    vals[bi] = float(leaf_q_est[bi])
+                    g_est = float(leaf_q_est[bi])
+                    raw_vals[bi] = g_est
+                    tempo_vals[bi] = g_est
                     trunc += 1
                 else:
                     all_ok = False
                     trunc += 1
-                    vals[bi] = 0.0
-            return vals, trunc, all_ok
+                    raw_vals[bi] = 0.0
+                    tempo_vals[bi] = 0.0
+            return raw_vals, tempo_vals, trunc, all_ok
 
         while active_idxs:
             elapsed_ms = (time.perf_counter() - t_start) * 1000.0
@@ -857,6 +910,7 @@ class OrtDualNativeS1Engine:
                 break
 
             self.cpp.batch_advance_forced([branch_tbls[bi] for bi in active_idxs], num_threads=self.encode_threads)
+            _record_done_waves(active_idxs, waves + 1)
             need_nn = [bi for bi in active_idxs if not branch_tbls[bi].done]
             if not need_nn:
                 break
@@ -911,9 +965,13 @@ class OrtDualNativeS1Engine:
                 advance_forced=True,
                 num_threads=self.encode_threads,
             )
-            snap_vals, snap_trunc, snap_ok = _snapshot_payoffs()
+            _record_done_waves(need_nn, waves)
+            snap_raw, snap_tempo, snap_trunc, snap_ok = _snapshot_payoffs()
             if snap_ok:
-                last_complete_payoffs = snap_vals
+                last_complete_raw_payoffs = snap_raw
+                last_complete_tempo_payoffs = snap_tempo
+                last_complete_self_waves = list(self_done_wave)
+                last_complete_game_waves = list(game_done_wave)
                 last_complete_truncated = snap_trunc
 
             active_idxs = [bi for bi in need_nn if not branch_tbls[bi].done]
@@ -930,15 +988,24 @@ class OrtDualNativeS1Engine:
                     wave_cap_tripped = True
                     break
 
-        if hard_tripped and last_complete_payoffs is not None:
-            payoffs = last_complete_payoffs
+        if hard_tripped and last_complete_raw_payoffs is not None and last_complete_tempo_payoffs is not None:
+            raw_payoffs = last_complete_raw_payoffs
+            tempo_payoffs = last_complete_tempo_payoffs
+            out_self_waves = last_complete_self_waves or list(self_done_wave)
+            out_game_waves = last_complete_game_waves or list(game_done_wave)
             truncated_count = last_complete_truncated
             all_evaluated = True
         else:
-            payoffs, truncated_count, all_evaluated = _snapshot_payoffs()
+            raw_payoffs, tempo_payoffs, truncated_count, all_evaluated = _snapshot_payoffs()
+            out_self_waves = list(self_done_wave)
+            out_game_waves = list(game_done_wave)
 
         return {
-            "payoffs": payoffs,
+            "payoffs": raw_payoffs,
+            "raw_payoffs": raw_payoffs,
+            "tempo_payoffs": tempo_payoffs,
+            "self_done_waves": out_self_waves,
+            "game_done_waves": out_game_waves,
             "all_evaluated": all_evaluated,
             "ort_calls": ort_calls,
             "waves": waves,
@@ -1105,11 +1172,19 @@ class OrtDualNativeS1Engine:
             )
 
         meta = tbl.legal_actions_arrays()[0]
+        is_free_lead = bool(tbl.is_free_lead) or int(tbl.trick_kind) == 0 or int(tbl.trick_size) == 0
+        holder_is_partner = (
+            (not is_free_lead)
+            and int(tbl.trick_greater_pos) >= 0
+            and (((int(tbl.trick_greater_pos) - seat) % 4) == 2)
+        )
 
         # === Route A: 3P Perfect-Info Endgame -> Rolling 1-Ply (K=8, 100% B05 self-play) ===
         if exact_3p:
             try:
-                cands = select_structured_wide_candidates(b05_scores, meta, pv3_a, k_target=self.k_root_3p)
+                cands = select_structured_wide_candidates(
+                    b05_scores, meta, pv3_a, k_target=self.k_root_3p, my_cards_rem=rel_pc[0]
+                )
                 if b05_top1 in cands:
                     cands = [b05_top1] + [int(c) for c in cands if int(c) != b05_top1]
                 else:
@@ -1133,10 +1208,32 @@ class OrtDualNativeS1Engine:
                 rollout_ms = (time.perf_counter() - t_roll0) * 1000.0
 
                 if r_res["all_evaluated"]:
-                    evs = r_res["payoffs"]
+                    raw_evs = r_res["raw_payoffs"]
+                    tempo_evs = r_res["tempo_payoffs"]
                     mx_sc = float(np.max(b05_scores[cands]))
-                    eff = [float(evs[k]) + 1e-5 * float(b05_scores[cands[k]] - mx_sc) for k in range(len(cands))]
-                    chosen_act = int(cands[int(np.argmax(eff))])
+                    protect_partner_pass = holder_is_partner and (int(meta[b05_top1, 0]) == KIND_PASS_IDX)
+                    if not protect_partner_pass:
+                        eff = [
+                            float(tempo_evs[k]) + 1e-5 * float(b05_scores[cands[k]] - mx_sc)
+                            for k in range(len(cands))
+                        ]
+                        chosen_act = int(cands[int(np.argmax(eff))])
+                    else:
+                        raw_pass = float(raw_evs[0])
+                        strictly_better = [
+                            k for k in range(1, len(cands)) if float(raw_evs[k]) > raw_pass + 1e-9
+                        ]
+                        if strictly_better:
+                            best_k = max(
+                                strictly_better,
+                                key=lambda k: (
+                                    float(raw_evs[k]),
+                                    float(tempo_evs[k]) + 1e-5 * float(b05_scores[cands[k]] - mx_sc),
+                                ),
+                            )
+                            chosen_act = int(cands[best_k])
+                        else:
+                            chosen_act = b05_top1
                 else:
                     chosen_act = b05_top1
 
@@ -1234,7 +1331,9 @@ class OrtDualNativeS1Engine:
             else:
                 ctx = build_public_root_context_from_table_safe(tbl)
 
-            cands = select_4p_guard_k4_candidates(b05_scores, meta, pv3_a, k_max=self.k_root_4p)
+            cands = select_4p_guard_k4_candidates(
+                b05_scores, meta, pv3_a, k_max=self.k_root_4p, my_cards_rem=rel_pc[0]
+            )
             if len(cands) <= 1:
                 return S1ProdDecision(
                     action_idx=b05_top1,
@@ -1358,12 +1457,36 @@ class OrtDualNativeS1Engine:
             rollout_ms = (time.perf_counter() - t_roll0) * 1000.0
 
             if r_res["all_evaluated"]:
-                g_mat = np.asarray(r_res["payoffs"], dtype=np.float64).reshape(k_len, m_len)
+                g_raw_mat = np.asarray(r_res["raw_payoffs"], dtype=np.float64).reshape(k_len, m_len)
+                g_tempo_mat = np.asarray(r_res["tempo_payoffs"], dtype=np.float64).reshape(k_len, m_len)
                 cand_scores = np.asarray([float(b05_scores[c]) for c in cands], dtype=np.float64)
                 lcb = select_action_paired_diff_lcb(
-                    g_mat, cand_scores, alpha_diff=self.alpha_diff_4p, tau_diff=self.tau_diff_4p
+                    g_raw_mat, cand_scores, alpha_diff=self.alpha_diff_4p, tau_diff=self.tau_diff_4p
                 )
-                chosen_act = int(cands[int(lcb["best_k"])])
+                best_k = int(lcb["best_k"])
+                if best_k == 0 and (not holder_is_partner) and k_len > 1 and m_len > 0:
+                    lcb_tempo_res = select_action_paired_diff_lcb(
+                        g_tempo_mat, cand_scores, alpha_diff=self.alpha_diff_4p, tau_diff=0.0
+                    )
+                    lcb_tempo = lcb_tempo_res["lcb_diff"]
+                    dom_cands: list[int] = []
+                    for k in range(1, k_len):
+                        ca = int(cands[k])
+                        is_finish_1t = (int(meta[ca, 0]) != KIND_PASS_IDX) and (
+                            (float(pv3_a[ca, 12]) > 0.5) or (int(meta[ca, 2]) == rel_pc[0])
+                        )
+                        if not is_finish_1t:
+                            continue
+                        if float(np.min(g_raw_mat[k] - g_raw_mat[0])) < -1e-9:
+                            continue
+                        if float(lcb_tempo[k]) > 1e-6:
+                            dom_cands.append(k)
+                    if dom_cands:
+                        best_k = max(
+                            dom_cands,
+                            key=lambda k: (float(lcb_tempo[k]), float(cand_scores[k])),
+                        )
+                chosen_act = int(cands[best_k])
             else:
                 chosen_act = b05_top1
 
@@ -1604,11 +1727,19 @@ class OrtDualNativeS1Engine:
                     fail_code = "empty_history_steps"
                 else:
                     try:
-                        reconstructed_pub_ctx = build_public_root_context_from_reconstructed_table(
-                            self.cpp,
-                            active_tbl,
-                            hist_steps,
-                        )
+                        raw_pass_evs = ft_diag.get("pass_events_raw")
+                        if raw_pass_evs is not None:
+                            reconstructed_pub_ctx = build_public_root_context_from_replay_diag(
+                                active_tbl,
+                                hist_steps,
+                                raw_pass_evs,
+                            )
+                        else:
+                            reconstructed_pub_ctx = build_public_root_context_from_reconstructed_table(
+                                self.cpp,
+                                active_tbl,
+                                hist_steps,
+                            )
                     except Exception as ctx_ex:
                         self.warning_counts[f"pub_ctx_reconstruct_failed:{type(ctx_ex).__name__}"] += 1
                         reconstructed_pub_ctx = None
@@ -1774,5 +1905,6 @@ __all__ = [
     "PHYS_V3_STATE_DIM",
     "S1ProdDecision",
     "build_public_root_context_from_reconstructed_table",
+    "build_public_root_context_from_replay_diag",
     "build_public_root_context_from_table_safe",
 ]

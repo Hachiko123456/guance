@@ -244,9 +244,94 @@ def _remove_quietly(target: Path) -> None:
         pass
 
 
+# Windows PySide6 6.11.1 loads this backend for QWindowCapture. Its PE imports
+# name all five FFmpeg DLLs. Keep their wheel layout for the Qt runtime hook.
+HAND_REVIEW_QT_DLLS = (
+    "Qt6Multimedia.dll", "avcodec-61.dll", "avformat-61.dll", "avutil-59.dll",
+    "swresample-5.dll", "swscale-8.dll",
+)
+HAND_REVIEW_PLUGIN = "PySide6/plugins/multimedia/ffmpegmediaplugin.dll"
+_FFMPEG_PREFIXES = (
+    "avcodec-", "avdevice-", "avfilter-", "avformat-", "avutil-",
+    "postproc-", "swresample-", "swscale-",
+)
+_ALLOWED_QT_TRANSLATION_SUFFIXES = ("_zh_cn.qm", "_zh_tw.qm", "_en.qm")
+_EXCLUDED_NON_RUNTIME_DLLS = {
+    "libcrypto-3-x64.dll", "libssl-3-x64.dll",
+    "mfc140u.dll", "pythoncom312.dll", "win32ui.pyd",
+}
+_EXCLUDED_DEAD_QT_BINDINGS = {
+    "qtopengl.pyd", "qtnetwork.pyd", "qtwidgets.pyd",
+}
+QT_ROOT_DLLS = {
+    "Qt6Core.dll", "Qt6Gui.dll", "Qt6Network.dll", "Qt6OpenGL.dll",
+    "Qt6Qml.dll", "Qt6QmlMeta.dll", "Qt6QmlModels.dll", "Qt6QmlWorkerScript.dll",
+    "Qt6Quick.dll", "Qt6QuickControls2.dll", "Qt6QuickControls2Basic.dll",
+    "Qt6QuickControls2BasicStyleImpl.dll", "Qt6QuickControls2Impl.dll",
+    "Qt6QuickDialogs2.dll", "Qt6QuickDialogs2QuickImpl.dll", "Qt6QuickDialogs2Utils.dll",
+    "Qt6QuickLayouts.dll", "Qt6QuickTemplates2.dll",
+}
+QT_PLUGINS = {
+    "PySide6/plugins/platforms/qwindows.dll", "PySide6/plugins/platforms/qoffscreen.dll",
+    "PySide6/plugins/imageformats/qgif.dll",
+    "PySide6/plugins/imageformats/qico.dll", "PySide6/plugins/imageformats/qjpeg.dll",
+    "PySide6/plugins/networkinformation/qnetworklistmanager.dll",
+    "PySide6/plugins/tls/qcertonlybackend.dll", "PySide6/plugins/tls/qschannelbackend.dll",
+}
+
+
+def allowed_qt_or_media_file(
+    path: PurePosixPath | Path | str,
+    *,
+    hand_review: bool = True,
+) -> bool:
+    """Apply the strict Qt/media destination policy to PyInstaller Analysis and onedir outputs."""
+    if isinstance(path, PurePosixPath):
+        posix_path = path
+    elif isinstance(path, Path):
+        posix_path = PurePosixPath(path.as_posix())
+    else:
+        posix_path = PurePosixPath(str(path).replace("\\", "/"))
+    relative = posix_path.as_posix()
+    name = posix_path.name.lower()
+    if posix_path.parts[:2] == ("PySide6", "plugins"):
+        return relative in QT_PLUGINS or (hand_review and relative == HAND_REVIEW_PLUGIN)
+    if posix_path.parts[:2] == ("PySide6", "translations"):
+        return name.endswith(_ALLOWED_QT_TRANSLATION_SUFFIXES)
+    if posix_path.parts[:2] == ("PySide6", "qml") and (
+        name.endswith(".qmltypes") or name.endswith(".metainfo")
+    ):
+        return False
+    if name in _EXCLUDED_DEAD_QT_BINDINGS:
+        return False
+    if posix_path.parent.parts == ("PySide6",) and name == "opengl32sw.dll":
+        return False
+    if posix_path.parts[:1] in {("Pythonwin",), ("win32com",)} or name in _EXCLUDED_NON_RUNTIME_DLLS:
+        return False
+    if name.endswith(".dll") and (
+        name.startswith(_FFMPEG_PREFIXES) or name == "qt6multimedia.dll"
+    ):
+        return (
+            hand_review
+            and posix_path.parent.parts == ("PySide6",)
+            and posix_path.name in HAND_REVIEW_QT_DLLS
+        )
+    if posix_path.parent.parts == ("PySide6",) and name.startswith("qt6") and name.endswith(".dll"):
+        return posix_path.name in QT_ROOT_DLLS
+    if name.startswith("qtmultimedia") and name.endswith(".pyd"):
+        return hand_review and relative == "PySide6/QtMultimedia.pyd"
+    if posix_path.parts[:1] == ("cv2",) and posix_path.suffix.lower() in {".pyd", ".dll"}:
+        return hand_review and relative == "cv2/cv2.pyd"
+    if name == "cv2.pyd" or name.endswith("mediaplugin.dll") or name.startswith("opencv_videoio_"):
+        return False
+    return True
+
+
 __all__ = [
     "BUNDLE_DIR_NAME", "CHECKPOINT_ENV", "CHECKPOINT_FILENAME", "MARVEL_ROOT_NAME",
     "DANKS_BUNDLE_DIR_NAME", "DANKS_RULES_DIR_NAME", "DANKS_RUNTIME_DIR_NAME",
-    "SOURCE_ENV", "PackagedMarvelPaths", "apply_packaged_marvel_defaults",
+    "HAND_REVIEW_PLUGIN", "HAND_REVIEW_QT_DLLS", "QT_PLUGINS", "QT_ROOT_DLLS",
+    "SOURCE_ENV", "PackagedMarvelPaths", "allowed_qt_or_media_file",
+    "apply_packaged_marvel_defaults",
     "frozen_runtime_root", "packaged_marvel_paths", "seed_packaged_catalog_bundles",
 ]

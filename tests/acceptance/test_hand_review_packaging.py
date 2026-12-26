@@ -895,22 +895,28 @@ def test_qtwidgets_trim_and_dist_archive_7z_and_zip_roundtrip(tmp_path, monkeypa
     import zipfile
     from pathlib import PurePosixPath
 
-    # QtWidgets & deprecated Qt.labs.platform are excluded; QtQuick.Dialogs + QtOpenGL stay allowed
+    # QtWidgets, deprecated Qt.labs.platform, and zero-referenced QtOpenGL/QtNetwork Python bindings
+    # are excluded; underlying C++ Qt6OpenGL.dll / Qt6Network.dll + QtQuick.Dialogs stay allowed.
     assert not build.allowed_qt_or_media_file(PurePosixPath("PySide6/QtWidgets.pyd"), hand_review=True)
+    assert not build.allowed_qt_or_media_file(PurePosixPath("PySide6/QtOpenGL.pyd"), hand_review=True)
+    assert not build.allowed_qt_or_media_file(PurePosixPath("PySide6/QtNetwork.pyd"), hand_review=True)
     assert not build.allowed_qt_or_media_file(PurePosixPath("PySide6/Qt6Widgets.dll"), hand_review=True)
     assert not build.allowed_qt_or_media_file(PurePosixPath("PySide6/Qt6LabsPlatform.dll"), hand_review=True)
     assert not build.allowed_qt_or_media_file(
         PurePosixPath("PySide6/plugins/styles/qmodernwindowsstyle.dll"), hand_review=True,
     )
-    assert build.allowed_qt_or_media_file(PurePosixPath("PySide6/QtOpenGL.pyd"), hand_review=True)
+    assert build.allowed_qt_or_media_file(PurePosixPath("PySide6/Qt6OpenGL.dll"), hand_review=True)
+    assert build.allowed_qt_or_media_file(PurePosixPath("PySide6/Qt6Network.dll"), hand_review=True)
     assert build.allowed_qt_or_media_file(PurePosixPath("PySide6/Qt6QuickDialogs2.dll"), hand_review=True)
     assert build.allowed_qt_or_media_file(PurePosixPath("PySide6/Qt6QuickDialogs2QuickImpl.dll"), hand_review=True)
 
     if sys.platform == "win32":
         options = _spec_options(tmp_path, monkeypatch, "danks-onnx", True)
-        assert "PySide6.QtWidgets" in options["excludes"]
-        assert "py7zr" in options["excludes"]
-        assert "PySide6.QtOpenGL" in options["hiddenimports"]
+        assert {"PySide6.QtWidgets", "PySide6.QtOpenGL", "PySide6.QtNetwork", "py7zr"} <= set(options["excludes"])
+        assert "PySide6.QtOpenGL" not in options["hiddenimports"]
+        assert "PySide6.QtNetwork" not in options["hiddenimports"]
+        packaged_bins = {(Path(dest) / Path(src).name).as_posix() for src, dest in options["binaries"]}
+        assert {"PySide6/Qt6OpenGL.dll", "PySide6/Qt6Network.dll"} <= packaged_bins
 
     # Distribution archive (.7z LZMA2 solid + .zip) round-trip and .sha256 sidecar verification
     pkg = tmp_path / "Guance"

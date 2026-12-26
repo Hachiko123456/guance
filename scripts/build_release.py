@@ -28,7 +28,14 @@ from guance.infrastructure.model.danks_v5.native_loader import (
 from guance.infrastructure.model.danks_v3.source_identity import CHECKPOINT_BYTES, CHECKPOINT_SHA256
 from guance.infrastructure.model.marvel_v2.rules_oracle import verified_rules_files
 from guance.infrastructure.model.package_assets import (
-    DANKS_BUNDLE_DIR_NAME, DANKS_RULES_DIR_NAME, DANKS_RUNTIME_DIR_NAME,
+    DANKS_BUNDLE_DIR_NAME,
+    DANKS_RULES_DIR_NAME,
+    DANKS_RUNTIME_DIR_NAME,
+    HAND_REVIEW_PLUGIN,
+    HAND_REVIEW_QT_DLLS,
+    QT_PLUGINS,
+    QT_ROOT_DLLS,
+    allowed_qt_or_media_file,
 )
 
 
@@ -94,13 +101,6 @@ _ORT_SKIP_DIRS = frozenset({"__pycache__", "test", "tests"})
 _ORT_SKIP_SUFFIXES = frozenset({".exp", ".lib", ".pdb", ".pyc", ".pyo"})
 _ORT_DIST_INFO_KEEP_NAMES = frozenset({"METADATA", "top_level.txt"})
 _DANKS_KNOWN_RUNTIMES = frozenset({"torch", "onnx"})
-# Windows PySide6 6.11.1 loads this backend for QWindowCapture. Its PE imports
-# name all five FFmpeg DLLs. Keep their wheel layout for the Qt runtime hook.
-HAND_REVIEW_QT_DLLS = (
-    "Qt6Multimedia.dll", "avcodec-61.dll", "avformat-61.dll", "avutil-59.dll",
-    "swresample-5.dll", "swscale-8.dll",
-)
-HAND_REVIEW_PLUGIN = "PySide6/plugins/multimedia/ffmpegmediaplugin.dll"
 HAND_REVIEW_GLYPHS = "guance/infrastructure/vision/hand_glyphs.json"
 REMATCH_TEMPLATES = "guance/infrastructure/vision/rematch_templates.json"
 PLAY_BUTTON_TEMPLATES = "guance/infrastructure/vision/play_button_templates.json"
@@ -108,28 +108,6 @@ PLAY_BUTTON_TEMPLATES = "guance/infrastructure/vision/play_button_templates.json
 # win32timezone when converting FILETIME in GetFileInformationByHandle).
 HAND_REVIEW_PYZ_MODULES = ("win32timezone",)
 _CV2_LOADER_FILES = ("__init__.py", "cv2.pyd", "config.py", "config-3.py", "load_config_py3.py")
-_FFMPEG_PREFIXES = ("avcodec-", "avdevice-", "avfilter-", "avformat-", "avutil-",
-                    "postproc-", "swresample-", "swscale-")
-_ALLOWED_QT_TRANSLATION_SUFFIXES = ("_zh_cn.qm", "_zh_tw.qm", "_en.qm")
-_EXCLUDED_NON_RUNTIME_DLLS = {
-    "libcrypto-3-x64.dll", "libssl-3-x64.dll",
-    "mfc140u.dll", "pythoncom312.dll", "win32ui.pyd",
-}
-QT_ROOT_DLLS = {
-    "Qt6Core.dll", "Qt6Gui.dll", "Qt6Network.dll", "Qt6OpenGL.dll",
-    "Qt6Qml.dll", "Qt6QmlMeta.dll", "Qt6QmlModels.dll", "Qt6QmlWorkerScript.dll",
-    "Qt6Quick.dll", "Qt6QuickControls2.dll", "Qt6QuickControls2Basic.dll",
-    "Qt6QuickControls2BasicStyleImpl.dll", "Qt6QuickControls2Impl.dll",
-    "Qt6QuickDialogs2.dll", "Qt6QuickDialogs2QuickImpl.dll", "Qt6QuickDialogs2Utils.dll",
-    "Qt6QuickLayouts.dll", "Qt6QuickTemplates2.dll",
-}
-QT_PLUGINS = {
-    "PySide6/plugins/platforms/qwindows.dll", "PySide6/plugins/platforms/qoffscreen.dll",
-    "PySide6/plugins/imageformats/qgif.dll",
-    "PySide6/plugins/imageformats/qico.dll", "PySide6/plugins/imageformats/qjpeg.dll",
-    "PySide6/plugins/networkinformation/qnetworklistmanager.dll",
-    "PySide6/plugins/tls/qcertonlybackend.dll", "PySide6/plugins/tls/qschannelbackend.dll",
-}
 MARVEL_SITE_ENV = "GUANCE_MARVEL_SITE_PACKAGES"
 MARVEL_SOURCE_ENV = "GUANCE_MARVEL_SOURCE"
 MARVEL_CHECKPOINT_ENV = "GUANCE_MARVEL_CHECKPOINT"
@@ -281,34 +259,6 @@ def hand_review_sources(root: Path) -> dict[str, Path]:
     if missing:
         raise RuntimeError(f"missing hand-review build inputs: {missing}")
     return sources
-
-
-def allowed_qt_or_media_file(path: PurePosixPath, *, hand_review: bool) -> bool:
-    """Apply the same destination policy to Analysis output and the onedir."""
-    relative = path.as_posix()
-    name = path.name.lower()
-    if path.parts[:2] == ("PySide6", "plugins"):
-        return relative in QT_PLUGINS or (hand_review and relative == HAND_REVIEW_PLUGIN)
-    if path.parts[:2] == ("PySide6", "translations"):
-        return name.endswith(_ALLOWED_QT_TRANSLATION_SUFFIXES)
-    if path.parts[:2] == ("PySide6", "qml") and (name.endswith(".qmltypes") or name.endswith(".metainfo")):
-        return False
-    if path.parent.parts == ("PySide6",) and name in {"opengl32sw.dll", "qtwidgets.pyd"}:
-        return False
-    if path.parts[:1] in {("Pythonwin",), ("win32com",)} or name in _EXCLUDED_NON_RUNTIME_DLLS:
-        return False
-    if name.endswith(".dll") and (name.startswith(_FFMPEG_PREFIXES)
-                                  or name == "qt6multimedia.dll"):
-        return hand_review and path.parent.parts == ("PySide6",) and path.name in HAND_REVIEW_QT_DLLS
-    if path.parent.parts == ("PySide6",) and name.startswith("qt6") and name.endswith(".dll"):
-        return path.name in QT_ROOT_DLLS
-    if name.startswith("qtmultimedia") and name.endswith(".pyd"):
-        return hand_review and relative == "PySide6/QtMultimedia.pyd"
-    if path.parts[:1] == ("cv2",) and path.suffix.lower() in {".pyd", ".dll"}:
-        return hand_review and relative == "cv2/cv2.pyd"
-    if name == "cv2.pyd" or name.endswith("mediaplugin.dll") or name.startswith("opencv_videoio_"):
-        return False
-    return True
 
 
 def validate_hand_review_package(root: Path, internal: Path, *, enabled: bool) -> None:

@@ -206,6 +206,12 @@ def _default_settlement_diagnoser(rgb, *, require_clock: bool = False, cursor_po
     return diagnose_settlement_unverified(rgb, require_clock=require_clock, cursor_pos=cursor_pos)
 
 
+def _retain_watch_frame(rgb):
+    if rgb.flags.c_contiguous and not rgb.flags.writeable:
+        return rgb
+    return rgb.copy()
+
+
 class AutoPlaySession(QObject):
     changed = Signal()
     _seatConfirmRequested = Signal(str, int, bool)
@@ -337,6 +343,7 @@ class AutoPlaySession(QObject):
                 vm.request_visual_turn_seat_confirm,
                 Qt.ConnectionType.QueuedConnection,
             )
+        self._enforce_unified_autoplay_preset()
         self._bind_rematch()
 
         self._worker = Thread(target=self._work, name="Guance autoplay worker", daemon=True)
@@ -344,6 +351,13 @@ class AutoPlaySession(QObject):
         self.sync()
         self._publish()
         self._timer.start()
+
+    def _enforce_unified_autoplay_preset(self) -> None:
+        """Lock AutoPlay to the unified preset: continuous play + selective 2x + auto captain."""
+        self._engine.set_continue_mode("continuous", 0)
+        self._engine.set_double_mode("selective_2x")
+        if hasattr(self._engine, "set_team_settlement_role"):
+            self._engine.set_team_settlement_role("auto")
 
     @Property("QVariantMap", notify=changed)
     def snapshot(self) -> dict[str, object]:
@@ -386,6 +400,8 @@ class AutoPlaySession(QObject):
         if self._closed or self._vm.demoMode:
             return
         self._pending_arm_after_capture = False
+        if enabled:
+            self._enforce_unified_autoplay_preset()
         self._sync_rematch_conflict()
         if enabled and self._hotkey_poll is not None:
             # Drain any prior F9 tap before arming so an old keypress does not immediately stop it.
@@ -476,6 +492,7 @@ class AutoPlaySession(QObject):
         """Queue a one-shot auto-play arm once capture startup finishes (or arm immediately if running)."""
         if self._closed or self._vm.demoMode:
             return False
+        self._enforce_unified_autoplay_preset()
         self._sync_rematch_conflict()
         if self._running:
             self.set_enabled(True)
@@ -1050,10 +1067,13 @@ class AutoPlaySession(QObject):
             return
 
         try:
-            view = CanonicalPublicGameView.from_dict(source["view"])
-            result = decode_canonical_advice(source["result"])
-            raw_facts = source.get("declared_facts")
-            facts = DeclaredFacts.from_dict(raw_facts) if raw_facts is not None else None
+            if hasattr(vm, "parse_hand_source"):
+                view, result, facts = vm.parse_hand_source(source)
+            else:
+                view = CanonicalPublicGameView.from_dict(source["view"])
+                result = decode_canonical_advice(source["result"])
+                raw_facts = source.get("declared_facts")
+                facts = DeclaredFacts.from_dict(raw_facts) if raw_facts is not None else None
             if (
                 result.key != turn
                 or not vm.matches_hand_view(view)
@@ -1062,7 +1082,10 @@ class AutoPlaySession(QObject):
                 or not result.candidates
             ):
                 raise ValueError("stale or ineligible advice")
-            validate_advice_for_view(view, result, declared_facts=facts)
+            if hasattr(vm, "validate_hand_source"):
+                vm.validate_hand_source(source, view, result, facts)
+            else:
+                validate_advice_for_view(view, result, declared_facts=facts)
             candidate = result.candidates[0]
         except (ValueError, KeyError, TypeError, OverflowError):
             with self._gate:
@@ -1163,9 +1186,10 @@ class AutoPlaySession(QObject):
                     if need_ack_watch:
                         ack_key = self._engine.awaiting_turn_key()
                         if ack_key is not None:
+                            retained_ack = _retain_watch_frame(rgb)
                             with self._gate:
                                 self._last_ack_watch_frame = (
-                                    rgb.copy(),
+                                    retained_ack,
                                     (rgb.shape[1], rgb.shape[0]),
                                     str(ack_key[1]),
                                     int(ack_key[2]),
@@ -1339,8 +1363,9 @@ class AutoPlaySession(QObject):
                                 size=size,
                             )
                     else:
+                        retained_watch = _retain_watch_frame(rgb)
                         with self._gate:
-                            self._last_rematch_watch_frame = (rgb.copy(), size, gid)
+                            self._last_rematch_watch_frame = (retained_watch, size, gid)
                 if plan is None and need_seat_confirm:
                     confirm_req = self._engine.observe_seat_confirm(obs)
                     if confirm_req is not None:

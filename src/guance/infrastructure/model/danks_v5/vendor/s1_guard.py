@@ -113,6 +113,7 @@ class GateCheckResult:
     is_urgent_gate: bool
     gate_kind: str
     use_partner_k2: bool
+    is_sprint_gate: bool = False
 
 
 def check_4p_selective_guard_trigger(
@@ -122,28 +123,52 @@ def check_4p_selective_guard_trigger(
     *,
     feed_partner_max_cards: int = 4,
 ) -> GateCheckResult:
-    """Trigger ONLY on 4P `safe_vs_risky_feed` or `opp_urgent_defense`."""
+    """Trigger on 4P `safe_vs_risky_feed`, `opp_urgent_defense`, or `self_sprint`."""
     my_c, nx_c, pt_c, pv_c = (int(x) for x in public_counts)
     is_4p = (nx_c > 0) and (pv_c > 0)
     if (not is_4p) or int(num_legal) < 2 or my_c <= 0:
-        return GateCheckResult(False, is_4p, False, False, "none", False)
+        return GateCheckResult(False, is_4p, False, False, "none", False, False)
 
     has_feed_or_relay = bool(np.any(pv3_a[:, 16] > 0.5) or np.any(pv3_a[:, 14] > 0.5))
     is_feed_gate = bool(0 < pt_c <= 6 and has_feed_or_relay)
     is_urgent_gate = bool((0 < nx_c <= 6) or (0 < pv_c <= 6))
+    is_sprint_gate = bool(0 < my_c <= 6)
 
-    if is_feed_gate and is_urgent_gate:
-        gkind = "feed_and_urgent"
-    elif is_feed_gate:
-        gkind = "safe_vs_risky_feed"
-    elif is_urgent_gate:
-        gkind = "opp_urgent_defense"
+    if is_sprint_gate:
+        if is_feed_gate and is_urgent_gate:
+            gkind = "feed_urgent_and_sprint"
+        elif is_feed_gate:
+            gkind = "feed_and_sprint"
+        elif is_urgent_gate:
+            gkind = "urgent_and_sprint"
+        else:
+            gkind = "self_sprint"
     else:
-        gkind = "none"
+        if is_feed_gate and is_urgent_gate:
+            gkind = "feed_and_urgent"
+        elif is_feed_gate:
+            gkind = "safe_vs_risky_feed"
+        elif is_urgent_gate:
+            gkind = "opp_urgent_defense"
+        else:
+            gkind = "none"
 
-    triggered = is_feed_gate or is_urgent_gate
+    triggered = is_feed_gate or is_urgent_gate or is_sprint_gate
     use_k2 = bool(is_feed_gate and (0 < pt_c <= int(feed_partner_max_cards)))
-    return GateCheckResult(triggered, True, is_feed_gate, is_urgent_gate, gkind, use_k2)
+    return GateCheckResult(triggered, True, is_feed_gate, is_urgent_gate, gkind, use_k2, is_sprint_gate)
+
+
+def _one_turn_finish_mask(
+    meta: np.ndarray,
+    pv3_a: np.ndarray,
+    my_cards_rem: int | None = None,
+) -> np.ndarray:
+    """Boolean mask for legal non-PASS 1-turn finish actions."""
+    non_pass = meta[:, 0] != KIND_PASS_IDX
+    mask = non_pass & (pv3_a[:, 12] > 0.5)
+    if my_cards_rem is not None and int(my_cards_rem) > 0:
+        mask = mask | (non_pass & (meta[:, 2] == int(my_cards_rem)))
+    return mask
 
 
 def select_4p_guard_k4_candidates(
@@ -152,6 +177,7 @@ def select_4p_guard_k4_candidates(
     pv3_a: np.ndarray,
     *,
     k_max: int = 4,
+    my_cards_rem: int | None = None,
 ) -> list[int]:
     """Select structured diverse `K=4` root candidates (`index 0 == B05 top-1`)."""
     sc = np.asarray(b05_scores, dtype=np.float64)
@@ -174,6 +200,16 @@ def select_4p_guard_k4_candidates(
                 chosen.append(ii)
                 return True
         return False
+
+    # Guarantee the highest-scoring legal non-PASS 1-turn finish action enters the pool
+    # while keeping `index 0` strictly at B05 top-1.
+    finish_mask = _one_turn_finish_mask(meta, pv3_a, my_cards_rem)
+    for idx in order:
+        ii = int(idx)
+        if bool(finish_mask[ii]):
+            if ii not in chosen and len(chosen) < int(k_max):
+                chosen.append(ii)
+            break
 
     if not _add_best(pv3_a[:, 16] > 0.5):
         if not _add_best(pv3_a[:, 14] > 0.5):
@@ -198,13 +234,16 @@ def select_structured_wide_candidates(
     *,
     k_target: int = 8,
     rng: np.random.Generator | None = None,
+    my_cards_rem: int | None = None,
 ) -> list[int]:
     """Select up to `k_target` (default 8) diverse cooperative candidates for 3P Rolling 1-Ply."""
     n = int(prior_scores.shape[0])
-    if n <= k_target:
-        return list(range(n))
-
+    if n <= 0:
+        return []
     order = np.argsort(-prior_scores, kind="mergesort")
+    if n <= k_target:
+        return [int(idx) for idx in order]
+
     picked: list[int] = []
     seen: set[int] = set()
 
@@ -213,7 +252,15 @@ def select_structured_wide_candidates(
             seen.add(idx)
             picked.append(int(idx))
 
-    for idx in order[:4]:
+    _add(int(order[0]))
+    finish_mask = _one_turn_finish_mask(action_meta, pv3_a, my_cards_rem)
+    for idx in order:
+        ii = int(idx)
+        if bool(finish_mask[ii]):
+            _add(ii)
+            break
+
+    for idx in order[1:4]:
         _add(int(idx))
 
     kinds = action_meta[:, 0]

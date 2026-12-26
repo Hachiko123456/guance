@@ -30,7 +30,7 @@ from scripts.build_release import (
 
 PE_SUFFIXES = {".exe", ".dll", ".pyd", ".sys"}
 REQUIRED_QT = {
-    "QtCore.pyd", "QtGui.pyd", "QtQml.pyd", "QtQuick.pyd", "QtOpenGL.pyd",
+    "QtCore.pyd", "QtGui.pyd", "QtQml.pyd", "QtQuick.pyd",
     "Qt6Core.dll", "Qt6Gui.dll", "Qt6Network.dll", "Qt6Qml.dll",
     "Qt6QmlMeta.dll", "Qt6QmlModels.dll", "Qt6QmlWorkerScript.dll",
     "Qt6Quick.dll", "Qt6OpenGL.dll", "Qt6QuickControls2.dll",

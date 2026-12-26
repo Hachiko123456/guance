@@ -91,3 +91,24 @@ if os.name == "nt":
     ):
         if target.is_file():
             ctypes.WinDLL(str(target))
+
+# PySide6's C++ PyInit_QtQml / PyInit_QtQuick / PyInit_QtMultimedia invoke
+# Shiboken::Module::import("PySide6.QtNetwork") and ("PySide6.QtOpenGL") even
+# when Python code never touches QtNetwork or QtOpenGL classes (underlying C++
+# Qt6Network.dll and Qt6OpenGL.dll remain bundled). When the unused .pyd
+# bindings (9.27 MB combined) are stripped from frozen packages, register thin
+# module placeholders so Shiboken's PyImport_ImportModule check succeeds cleanly.
+_pyside_dir = base / "PySide6"
+if _pyside_dir.is_dir():
+    import types as _types
+    import PySide6 as _PySide6
+
+    for _submod, _pyd_name in (("QtNetwork", "QtNetwork.pyd"), ("QtOpenGL", "QtOpenGL.pyd")):
+        _full = f"PySide6.{_submod}"
+        if _full not in sys.modules and not (_pyside_dir / _pyd_name).is_file():
+            _placeholder = _types.ModuleType(_full)
+            _placeholder.__package__ = "PySide6"
+            setattr(_PySide6, _submod, _placeholder)
+            sys.modules[_full] = _placeholder
+    del _types, _PySide6, _submod, _pyd_name, _full
+del _pyside_dir

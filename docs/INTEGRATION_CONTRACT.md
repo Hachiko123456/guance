@@ -56,6 +56,8 @@ latest_public_state_v2: CanonicalGuandanPublicState | None
 - **`ports/capture.py`**：定义 `CaptureMode`（`direct` / `upstream_http` / `upstream_mixed`；运行态拒绝未解析的 `auto`）、`UpstreamProxy`（禁止包含凭据）、`CaptureConfig`、`ProxySnapshot`、`CertificateStatus`、`CaptureProcessPort`、`ProxyPort`、`CertificatePort`。
 - **`ports/model.py`**：定义 `ModelErrorCode`、`ModelBackendError`、`ModelAdvisor`、`ModelClient`、`ModelServicePort`、`ModelCatalogPort` 与 `ActiveSelectionDTO`。
 - **`ports/vision.py`**：零 Qt / 零 OpenCV 依赖的纯标准库视觉契约，定义 `WindowRef`、`Scene`、`ActionButtons`（含 `play_box`、`pass_box`、`no_double_box`、`double_box`、`double_enabled`、`double_guard_reason`）、`VisibleCard`、`HandReading`、`SelectionCheck` 以及 `HandReaderPort`、`PlayButtonDetectorPort`、`SettlementDetectorPort`。
+- **`ports/peer_sync.py`**：零第三方依赖的双机端到端加密联机端口契约，严格锁定默认传输白名单 `TRANSPORT_MESSAGE_TYPES`、隐私与凭据黑名单 `FORBIDDEN_PAYLOAD_KEYS` / `SECRET_FORBIDDEN_PAYLOAD_KEYS`、`PeerSyncConfig`、`PeerSyncSnapshot`、`PeerBlob` 与 `PeerSyncTransport` 协议（双机结算战绩自动同步 `win_stats_sync_v1` 直接复用既有分块 `PeerBlob` 通道，不扩充外层消息类型）。
+- **`ports/model_hub.py`**：云端模型源只读增量同步契约，定义 `ModelHubConfig`、`ModelHubSnapshot` 与远端清单/SHA-256 校验约束。
 
 ## GuanceViewModel 与 UI 意图总线（`src/guance/presentation/viewmodel.py`）
 
@@ -66,7 +68,9 @@ latest_public_state_v2: CanonicalGuandanPublicState | None
 | 采集与网络 | `startRequested` / `stopRequested` / `authorizeRequested(bool)` / `removeCertificateRequested(bool)` / `repairRequested` | `GuanceController` / `RuntimeService` 校验同意、启停 helper 与逆序恢复代理 |
 | 座位与视图 | `confirmSeatRequested(str)` / `visualTurnSeatConfirmRequested(str, int, bool)` / `floatingChanged(bool)` / `themeSaveRequested(str)` / `splitLayoutSaveRequested(str)` | 相对座位确认（不暴露原始数字座位号）、主窗/浮窗切换与布局持久化 |
 | 模型目录 | `modelImportRequested(str)` / `catalogModelRequested(str)` / `catalogRefreshRequested` / `openCatalogDirectoryRequested` | 先提升代次吊销旧模型资格，再执行事务化持久化与新 worker 加载 |
-| 战绩遥测 | `winStatsResetSessionRequested` / `winStatsClearAllRequested` / `winStatsExportRequested` | `StatsTelemetryCoordinator` 更新 `guance.db` 统计快照或导出脱敏 CSV |
+| 战绩遥测与多机合并 | `winStatsResetSessionRequested` / `winStatsClearAllRequested` / `winStatsExportRequested` / `winStatsRoomFilterRequested(str)` / `winStatsDeviceFilterRequested(str)` / `dataExportOptionsRequested` / `dataImportRequested(list)` / `deviceNameChangeRequested(str)` | `StatsTelemetryCoordinator` 与 `DataTransferService` 基于 `guance.db`（Schema v7）按场次/设备筛选刷新战绩快照、导出 CSV 或合并多机数据包 |
+| 双机联机与云端模型 | `peerSyncPingRequested` / `peerSyncRoomRequested(str)` / `modelHubSyncRequested` | `PeerSyncService` 切换 `1房`–`4房`/单机模式与加密 Ping 测速（连通时触发 `PeerWinStatsSyncCoordinator` 自动补齐最近 50 局）；`ModelHubSyncService` 增量拉取并热切换最新模型 |
+| 本地存储空间治理 | `storageRefreshRequested` / `storageCleanTempRequested` / `storagePruneModelsRequested`（属性 `storageSummary`） | `GuanceController` 后台调用 `StorageLifecycleService` 扫描空间、清理非活跃缓存或退役旧模型（采集中/忙碌时锁定拒绝，始终保留当前+至少 1 套最新备用模型） |
 | 手牌案例与诊断 | `markHandCaseRequested` / `exportHandCaseRequested(str)` / `importHandCaseRequested(str)` / `recomputeHandCasesRequested` / `cancelHandBatchRequested` / `exportDiagnosticsRequested` / `openAutoplayIncidentsRequested` | `HandSession`、`case_batch` 与 `diagnostics_service` 执行有界归档、离线复算与脱敏导出 |
 | 受控评测桥接 | `rematchChanged` / `autoplayChanged`（默认全部关闭，由独立 `RematchSession` / `AutoPlaySession` 管理运行态与 `F9` 急停） | 严格遵循 [AGENTS.md](../AGENTS.md) 授权边界，歧义或 `game_paused` 立即暂停 |
 

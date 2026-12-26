@@ -37,7 +37,7 @@ def test_sqlite_database_enables_wal_and_creates_v3_schema(tmp_path: Path) -> No
     db_path = tmp_path / "data" / "guance.db"
     db = GuanceDatabase(db_path)
     try:
-        assert db.schema_version() == SCHEMA_VERSION == 6
+        assert db.schema_version() == SCHEMA_VERSION == 7
         mode = str(db.conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
         assert mode == "wal"
         tables = {
@@ -1294,7 +1294,7 @@ def test_sqlite_v3_to_v4_migration_and_device_filter_defaults_to_local(tmp_path:
         db_path, device_id=identity.device_id, device_name=identity.device_name
     )
     try:
-        assert store.database.schema_version() == SCHEMA_VERSION == 6
+        assert store.database.schema_version() == SCHEMA_VERSION == 7
         tables = {
             row[0]
             for row in store.database.conn.execute(
@@ -1497,7 +1497,7 @@ def test_sqlite_v4_to_v5_migration_telemetry_details_replay_link_and_model_metad
 
     store = SqliteWinStatsStore(db_path, device_id="1111222233334444", device_name="测试机")
     try:
-        assert store.database.schema_version() == SCHEMA_VERSION == 6
+        assert store.database.schema_version() == SCHEMA_VERSION == 7
         m_cols = {r[1] for r in store.database.conn.execute("PRAGMA table_info(matches)").fetchall()}
         t_cols = {r[1] for r in store.database.conn.execute("PRAGMA table_info(turn_telemetry)").fetchall()}
         tables = {r[0] for r in store.database.conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
@@ -1733,7 +1733,7 @@ def test_sqlite_v5_to_v6_migration_backfills_table_economics_and_persists_pause_
 
     store = SqliteWinStatsStore(db_path, device_id="aaaa1111bbbb2222", device_name="测试机")
     try:
-        assert store.database.schema_version() == 6
+        assert store.database.schema_version() == 7
         row = store.database.conn.execute(
             """
             SELECT partner_double_mult, opp_left_double_mult, opp_right_double_mult,
@@ -1773,5 +1773,269 @@ def test_sqlite_v5_to_v6_migration_backfills_table_economics_and_persists_pause_
             "replay_rel_path",
         ):
             assert col in csv_text.splitlines()[0]
+    finally:
+        store.close()
+
+
+def test_sqlite_v6_to_v7_migration_normalizes_whitespace_preserves_metrics_and_hits_covering_indexes(
+    tmp_path: Path,
+) -> None:
+    """Upgrading v6 -> v7 cleans whitespace/casing, preserves exact metrics, and eliminates SCAN turn_telemetry."""
+    db_path = tmp_path / "data" / "v6_to_v7.db"
+    db_path.parent.mkdir(parents=True)
+    dev_local = "aaaa1111bbbb2222cccc3333dddd4444"
+    dev_remote = "eeee5555ffff66667777888899990000"
+    model_main = "danks-v5-hq1-b05-s1-20261225"
+
+    raw = sqlite3.connect(str(db_path))
+    try:
+        raw.executescript(
+            """
+            CREATE TABLE sessions (
+                session_id TEXT PRIMARY KEY,
+                started_at TEXT NOT NULL,
+                ended_at TEXT,
+                app_version TEXT NOT NULL DEFAULT '',
+                screen_info TEXT NOT NULL DEFAULT '',
+                note TEXT NOT NULL DEFAULT '',
+                device_id TEXT NOT NULL DEFAULT '',
+                device_name TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE matches (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                game_id TEXT NOT NULL,
+                started_at TEXT,
+                ended_at TEXT NOT NULL,
+                model_id TEXT NOT NULL DEFAULT 'unknown',
+                model_version TEXT NOT NULL DEFAULT '',
+                model_sha256 TEXT NOT NULL DEFAULT '',
+                level INTEGER NOT NULL DEFAULT 0,
+                room_tag TEXT NOT NULL DEFAULT '',
+                room_ticket INTEGER,
+                room_base_score INTEGER,
+                room_cap INTEGER,
+                won INTEGER NOT NULL,
+                grade_delta INTEGER NOT NULL,
+                tier TEXT NOT NULL,
+                my_seat INTEGER NOT NULL DEFAULT -1,
+                my_rank INTEGER NOT NULL DEFAULT -1,
+                partner_rank INTEGER NOT NULL DEFAULT -1,
+                first_seat INTEGER NOT NULL DEFAULT -1,
+                first_seat_rel TEXT NOT NULL DEFAULT '',
+                finish_ranks TEXT NOT NULL DEFAULT '',
+                my_bean_delta INTEGER,
+                net_bean_delta INTEGER,
+                my_double_mult INTEGER NOT NULL DEFAULT 1,
+                partner_double_mult INTEGER NOT NULL DEFAULT 1,
+                opp_left_double_mult INTEGER NOT NULL DEFAULT 1,
+                opp_right_double_mult INTEGER NOT NULL DEFAULT 1,
+                my_effective_mult REAL,
+                max_risk_beans INTEGER,
+                table_double_mults TEXT NOT NULL DEFAULT '',
+                table_bean_deltas TEXT NOT NULL DEFAULT '',
+                table_settle_flags TEXT NOT NULL DEFAULT '',
+                grade_multiplier INTEGER,
+                table_multiplier REAL,
+                double_factor REAL,
+                server_duration_s INTEGER,
+                play_mode TEXT NOT NULL DEFAULT 'assisted',
+                autoplay_used INTEGER NOT NULL DEFAULT 0,
+                autoplay_plays INTEGER NOT NULL DEFAULT 0,
+                autoplay_passes INTEGER NOT NULL DEFAULT 0,
+                autoplay_no_double INTEGER NOT NULL DEFAULT 0,
+                autoplay_double INTEGER NOT NULL DEFAULT 0,
+                double_mode TEXT NOT NULL DEFAULT '',
+                double_decision TEXT NOT NULL DEFAULT '',
+                double_reason TEXT NOT NULL DEFAULT '',
+                opening_strength REAL,
+                autoplay_pauses INTEGER NOT NULL DEFAULT 0,
+                deferred_turns INTEGER NOT NULL DEFAULT 0,
+                my_hosted_actions INTEGER NOT NULL DEFAULT 0,
+                partner_hosted_actions INTEGER NOT NULL DEFAULT 0,
+                opp_hosted_actions INTEGER NOT NULL DEFAULT 0,
+                my_team_bombs INTEGER NOT NULL DEFAULT 0,
+                opp_team_bombs INTEGER NOT NULL DEFAULT 0,
+                total_actions INTEGER NOT NULL DEFAULT 0,
+                total_tricks INTEGER NOT NULL DEFAULT 0,
+                episode_id TEXT NOT NULL DEFAULT '',
+                capture_rel_path TEXT NOT NULL DEFAULT '',
+                replay_rel_path TEXT NOT NULL DEFAULT '',
+                strategy_snapshot TEXT NOT NULL DEFAULT '',
+                device_id TEXT NOT NULL DEFAULT '',
+                device_name TEXT NOT NULL DEFAULT '',
+                imported_from TEXT NOT NULL DEFAULT '',
+                archived INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(session_id, game_id)
+            );
+            CREATE TABLE turn_telemetry (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                game_id TEXT NOT NULL,
+                state_version INTEGER NOT NULL,
+                recorded_at TEXT NOT NULL,
+                trick INTEGER NOT NULL DEFAULT 0,
+                is_free_lead INTEGER NOT NULL DEFAULT 0,
+                hand_size INTEGER NOT NULL DEFAULT 0,
+                model_id TEXT NOT NULL DEFAULT '',
+                advice_status TEXT NOT NULL,
+                defer_code TEXT NOT NULL DEFAULT '',
+                top1_kind TEXT NOT NULL DEFAULT '',
+                top1_cards TEXT NOT NULL DEFAULT '',
+                top1_labels TEXT NOT NULL DEFAULT '',
+                top1_score REAL,
+                top1_top2_gap REAL,
+                candidates_json TEXT NOT NULL DEFAULT '',
+                elapsed_ms REAL,
+                autoplay_action TEXT NOT NULL DEFAULT '',
+                autoplay_pause_reason TEXT NOT NULL DEFAULT '',
+                pause_detail TEXT NOT NULL DEFAULT '',
+                device_id TEXT NOT NULL DEFAULT '',
+                UNIQUE(session_id, game_id, state_version)
+            );
+            CREATE INDEX idx_telemetry_game ON turn_telemetry(session_id, game_id);
+            """
+        )
+        raw.execute(
+            "INSERT INTO sessions (session_id, started_at, device_id, device_name) VALUES (?, ?, ?, ?)",
+            ("desktop-dirty-1", "2026-12-20T10:00:00+00:00", f"  {dev_local}  ", "  主机A  "),
+        )
+        raw.execute(
+            """
+            INSERT INTO matches (
+                session_id, game_id, ended_at, model_id, level, room_tag,
+                won, grade_delta, tier, my_bean_delta, net_bean_delta,
+                device_id, device_name, imported_from
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "desktop-dirty-1", "game-0001", "2026-12-20T10:08:00+00:00",
+                model_main, 5, "  classic_middle  ",
+                1, 3, "double_win", 12000, 11400,
+                f" {dev_local} ", " 主机A ", "   ",
+            ),
+        )
+        raw.execute(
+            """
+            INSERT INTO matches (
+                session_id, game_id, ended_at, model_id, level, room_tag,
+                won, grade_delta, tier, my_bean_delta, net_bean_delta,
+                device_id, device_name, imported_from
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "desktop-dirty-2", "game-0002", "2026-12-20T10:18:00+00:00",
+                model_main, 5, "   ",
+                0, -2, "single_loss", -4000, -4600,
+                f" {dev_remote} ", " 副机B ", f"  {dev_remote}  ",
+            ),
+        )
+        dirty_telem = [
+            ("desktop-dirty-1", "game-0001", 1, f" {model_main} ", "ready", "  PAIR ", 12.0, "  ", f" {dev_local} "),
+            ("desktop-dirty-1", "game-0001", 2, model_main, "ready", " pair", 16.0, " window_not_foreground ", "   "),
+            ("desktop-dirty-1", "game-0001", 3, model_main, "deferred", "   ", None, "", dev_local),
+            ("desktop-dirty-2", "game-0002", 1, model_main, "ready", " SFlush ", 20.0, "", f" {dev_remote} "),
+        ]
+        for sid, gid, sv, mid, st, kind, ms, pause, did in dirty_telem:
+            raw.execute(
+                """
+                INSERT INTO turn_telemetry (
+                    session_id, game_id, state_version, recorded_at,
+                    model_id, advice_status, top1_kind, elapsed_ms,
+                    autoplay_pause_reason, device_id
+                ) VALUES (?, ?, ?, '2026-12-20T10:05:00+00:00', ?, ?, ?, ?, ?, ?)
+                """,
+                (sid, gid, sv, mid, st, kind, ms, pause, did),
+            )
+        raw.execute("PRAGMA user_version = 6")
+        raw.commit()
+
+        v6_local_games = raw.execute(
+            "SELECT COUNT(*) FROM matches WHERE archived = 0 AND TRIM(imported_from) = ''"
+        ).fetchone()[0]
+        v6_unknown_room = raw.execute(
+            "SELECT COUNT(*) FROM matches WHERE archived = 0 AND TRIM(room_tag) = ''"
+        ).fetchone()[0]
+        v6_pair_local = raw.execute(
+            "SELECT COUNT(*) FROM turn_telemetry WHERE TRIM(model_id) = ? "
+            "AND (TRIM(device_id) = '' OR TRIM(device_id) = ?) AND LOWER(TRIM(top1_kind)) = 'pair'",
+            (model_main, dev_local),
+        ).fetchone()[0]
+    finally:
+        raw.close()
+
+    store = SqliteWinStatsStore(db_path, device_id=dev_local, device_name="主机A")
+    try:
+        assert store.database.schema_version() == SCHEMA_VERSION == 7
+        indexes = {
+            r[0]
+            for r in store.database.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index'"
+            ).fetchall()
+        }
+        assert {
+            "idx_telemetry_model_dev_kind",
+            "idx_telemetry_model_dev_recent",
+            "idx_telemetry_dev_recent",
+            "idx_matches_active_dev_room_time",
+        } <= indexes
+
+        m1 = store.database.conn.execute(
+            "SELECT room_tag, device_id, imported_from FROM matches WHERE game_id = 'game-0001'"
+        ).fetchone()
+        assert (m1["room_tag"], m1["device_id"], m1["imported_from"]) == ("classic_middle", dev_local, "")
+
+        snap_local = store.snapshot(current_model_id=model_main, device_filter="local")
+        assert snap_local["total"]["games"] == v6_local_games == 1
+        assert snap_local["combo_distribution"][0]["kind"] == "pair"
+        assert snap_local["combo_distribution"][0]["count"] == v6_pair_local == 2
+        assert snap_local["telemetry"]["decisions"] == 3
+        assert snap_local["telemetry"]["deferred"] == 1
+        assert snap_local["telemetry"]["top_pauses"] == [
+            {"reason": "window_not_foreground", "count": 1}
+        ]
+
+        snap_unknown_all = store.snapshot(
+            current_model_id=model_main, room_filter="unknown", device_filter="all"
+        )
+        assert snap_unknown_all["total"]["games"] == v6_unknown_room == 1
+
+        conn = store.database.conn
+        checked_sqls = [
+            (
+                "SELECT top1_kind AS kind, COUNT(*) AS cnt FROM turn_telemetry "
+                "WHERE model_id = ? AND device_id IN ('', ?) AND top1_kind != '' "
+                "GROUP BY top1_kind ORDER BY cnt DESC, kind ASC LIMIT 6",
+                (model_main, dev_local),
+            ),
+            (
+                "SELECT top1_kind AS kind, COUNT(*) AS cnt FROM turn_telemetry "
+                "WHERE model_id = ? AND top1_kind != '' "
+                "GROUP BY top1_kind ORDER BY cnt DESC, kind ASC LIMIT 6",
+                (model_main,),
+            ),
+            (
+                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN advice_status = 'deferred' THEN 1 ELSE 0 END), 0), "
+                "COALESCE(SUM(CASE WHEN elapsed_ms IS NOT NULL AND elapsed_ms >= 0.0 THEN 1 ELSE 0 END), 0) "
+                "FROM turn_telemetry WHERE model_id = ? AND device_id IN ('', ?)",
+                (model_main, dev_local),
+            ),
+            (
+                "SELECT elapsed_ms FROM turn_telemetry "
+                "WHERE model_id = ? AND device_id IN ('', ?) AND elapsed_ms IS NOT NULL AND elapsed_ms >= 0.0 "
+                "ORDER BY id DESC LIMIT 2000",
+                (model_main, dev_local),
+            ),
+            (
+                "SELECT elapsed_ms FROM turn_telemetry "
+                "WHERE device_id IN ('', ?) AND elapsed_ms IS NOT NULL AND elapsed_ms >= 0.0 "
+                "ORDER BY id DESC LIMIT 2000",
+                (dev_local,),
+            ),
+        ]
+        for sql, params in checked_sqls:
+            details = [str(r[3]) for r in conn.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()]
+            assert any("USING COVERING INDEX idx_telemetry_" in d for d in details), details
+            assert "SCAN turn_telemetry" not in details, details
     finally:
         store.close()

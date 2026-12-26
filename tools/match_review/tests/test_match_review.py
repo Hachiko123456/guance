@@ -776,3 +776,184 @@ def test_joker_token_normalization_and_d12_zero_false_alarm(tmp_path: Path, caps
         assert d["top1_matched_actual"] is True
         assert "D12_deviated_from_top1" not in d["l1_flags"]
         assert any("model_top1" in rep["roles"] for rep in d["representatives"])
+
+
+def test_d12_partner_unreconciled_zero_lag_no_false_positive_and_real_failure_flagged(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Zero-lag partner sync (`use_shared_model=True`, `partner_reason in ('ok', 'partner_finished')`,
+    `partner_reconciled=False`) must NOT trigger D12_partner_unreconciled or L0_EXECUTION_OR_SYNC."""
+    from tools.match_review.analyzer import classify_partner_obs_mode
+    from tools.match_review.report import _infer_layer_attribution
+
+    # 1. Direct unit coverage of classify_partner_obs_mode & _infer_layer_attribution
+    assert classify_partner_obs_mode(
+        {"use_shared_model": True, "partner_reason": "ok", "partner_reconciled": False}
+    ) == ("shared_active", False)
+    assert classify_partner_obs_mode(
+        {"use_shared_model": True, "partner_reason": "partner_finished", "partner_reconciled": False}
+    ) == ("shared_active", False)
+    assert classify_partner_obs_mode(
+        {"use_shared_model": True, "partner_reason": "reconciled_ok", "partner_reconciled": True}
+    ) == ("shared_active", False)
+    # Solo game without pairing -> single_view, no D12 failure
+    assert classify_partner_obs_mode(
+        {"use_shared_model": False, "partner_reason": "missing", "partner_reconciled": False},
+        game_is_paired=False,
+    ) == ("single_view", False)
+    # Paired game dropping to single-view -> sync failure
+    assert classify_partner_obs_mode(
+        {"use_shared_model": False, "partner_reason": "missing", "partner_reconciled": False},
+        game_is_paired=True,
+    ) == ("shared_unreconciled", True)
+    # Explicit alignment/degradation failure -> sync failure even without other paired turns
+    assert classify_partner_obs_mode(
+        {"use_shared_model": False, "partner_reason": "rtt_reconcile_failed", "partner_reconciled": False},
+        game_is_paired=False,
+    ) == ("shared_unreconciled", True)
+    assert classify_partner_obs_mode(
+        {"use_shared_model": False, "partner_reason": "deal_ts_mismatch", "partner_reconciled": False},
+        game_is_paired=False,
+    ) == ("shared_unreconciled", True)
+
+    layer_ok, _ = _infer_layer_attribution(
+        {
+            "execution_status": "matched_top1",
+            "partner_obs_mode": "shared_active",
+            "decision_meta": {
+                "use_shared_model": True,
+                "partner_reason": "ok",
+                "partner_reconciled": False,
+                "blade_triggered": False,
+            },
+        },
+        "D05",
+    )
+    assert layer_ok == "L3_BASE_POLICY_CANDIDATE"
+
+    layer_fail, _ = _infer_layer_attribution(
+        {
+            "execution_status": "matched_top1",
+            "partner_obs_mode": "shared_unreconciled",
+            "decision_meta": {
+                "use_shared_model": False,
+                "partner_reason": "rtt_reconcile_failed",
+                "partner_reconciled": False,
+            },
+        },
+        "D05",
+    )
+    assert layer_fail == "L0_EXECUTION_OR_SYNC"
+
+    # 2. End-to-end replay analyze across 4 distinct games:
+    #    (a) zero-lag healthy ("ok" + "partner_finished", partner_reconciled=False) -> NO D12_partner_unreconciled
+    #    (b) solo un-paired ("missing", all turns single_view) -> NO D12_partner_unreconciled
+    #    (c) paired game with explicit sync failure ("rtt_reconcile_failed") -> YES D12_partner_unreconciled
+    #    (d) paired game with mid-game packet drop ("missing" while another turn is shared) -> YES D12_partner_unreconciled
+    replays_dir = tmp_path / "replays_d12" / "sess_d12"
+    replays_dir.mkdir(parents=True)
+
+    doc_zero_lag = _make_replay_doc(session_id="sess_d12", game_id="g-zero-lag", won=True, trigger_opp_runaway_bomb_pass=False)
+    doc_zero_lag["level"] = 2
+    doc_zero_lag["decisions"][0]["decision_meta"].update({
+        "use_shared_model": True,
+        "partner_reason": "ok",
+        "partner_reconciled": False,
+    })
+    doc_zero_lag["decisions"][1]["decision_meta"].update({
+        "use_shared_model": True,
+        "partner_reason": "partner_finished",
+        "partner_reconciled": False,
+    })
+
+    doc_solo = _make_replay_doc(session_id="sess_d12", game_id="g-solo", won=False, trigger_opp_runaway_bomb_pass=True)
+    doc_solo["level"] = 3
+    for d in doc_solo["decisions"]:
+        d["decision_meta"].update({
+            "use_shared_model": False,
+            "partner_reason": "missing",
+            "partner_reconciled": False,
+        })
+
+    doc_fail = _make_replay_doc(session_id="sess_d12", game_id="g-fail", won=False, trigger_opp_runaway_bomb_pass=False)
+    doc_fail["level"] = 4
+    doc_fail["decisions"][0]["decision_meta"].update({
+        "use_shared_model": False,
+        "partner_reason": "rtt_reconcile_failed",
+        "partner_reconciled": False,
+    })
+    doc_fail["decisions"][1]["decision_meta"].update({
+        "use_shared_model": True,
+        "partner_reason": "ok",
+        "partner_reconciled": False,
+    })
+
+    doc_drop = _make_replay_doc(session_id="sess_d12", game_id="g-drop", won=True, trigger_opp_runaway_bomb_pass=True)
+    doc_drop["level"] = 5
+    doc_drop["decisions"][0]["decision_meta"].update({
+        "use_shared_model": True,
+        "partner_reason": "ok",
+        "partner_reconciled": False,
+    })
+    doc_drop["decisions"][1]["decision_meta"].update({
+        "use_shared_model": False,
+        "partner_reason": "missing",
+        "partner_reconciled": False,
+    })
+
+    for fname, d in (
+        ("g-zero-lag.json", doc_zero_lag),
+        ("g-solo.json", doc_solo),
+        ("g-fail.json", doc_fail),
+        ("g-drop.json", doc_drop),
+    ):
+        (replays_dir / fname).write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+
+    out_root = tmp_path / "out_d12"
+    rc = cli_main([
+        "--output-root", str(out_root),
+        "analyze",
+        "--replays-dir", str(tmp_path / "replays_d12"),
+        "--batch-id", "d12_sync_test",
+    ])
+    assert rc == 0
+    capsys.readouterr()
+
+    games = {g["game_id"]: g for g in read_jsonl(out_root / "d12_sync_test" / "01_data" / "games.jsonl")}
+    all_decs = read_jsonl(out_root / "d12_sync_test" / "01_data" / "decisions.jsonl")
+
+    def _decs_for(gid: str) -> list[dict[str, Any]]:
+        uid = games[gid]["game_uid"]
+        return [d for d in all_decs if d["game_uid"] == uid and d["decision_meta"]]
+
+    for d in _decs_for("g-zero-lag"):
+        assert d["partner_obs_mode"] == "shared_active"
+        assert "D12_partner_unreconciled" not in d["l1_flags"]
+        assert "D12" not in d["l1_dims"]
+
+    for d in _decs_for("g-solo"):
+        assert d["partner_obs_mode"] == "single_view"
+        assert "D12_partner_unreconciled" not in d["l1_flags"]
+
+    fail_decs = _decs_for("g-fail")
+    assert any(
+        d["decision_meta"].get("partner_reason") == "rtt_reconcile_failed"
+        and d["partner_obs_mode"] == "shared_unreconciled"
+        and "D12_partner_unreconciled" in d["l1_flags"]
+        and "D12" in d["l1_dims"]
+        for d in fail_decs
+    )
+    assert any(
+        d["decision_meta"].get("partner_reason") == "ok"
+        and d["partner_obs_mode"] == "shared_active"
+        and "D12_partner_unreconciled" not in d["l1_flags"]
+        for d in fail_decs
+    )
+
+    drop_decs = _decs_for("g-drop")
+    assert any(
+        d["decision_meta"].get("partner_reason") == "missing"
+        and d["partner_obs_mode"] == "shared_unreconciled"
+        and "D12_partner_unreconciled" in d["l1_flags"]
+        for d in drop_decs
+    )

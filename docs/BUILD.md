@@ -1,15 +1,23 @@
 # Windows 构建指南
 
-## 构建单元
+## 构建单元与快捷入口
 
-主发布物是完整的 `Guance/` onedir 目录（通过 [Guance.spec](../Guance.spec) 与 `scripts/build_release.py` 构建），不是单独的 `Guance.exe`；目录依赖同级 `_internal/` 中的 Qt/QML、Python runtime、视觉模板（`hand_glyphs.json`、`play_button_templates.json`、`rematch_templates.json`）、允许随包的模型目录与（采集包中的）采集 helper。此外，[HandReview.spec](../HandReview.spec) 用于构建独立单文件窗口预览工具 `掼策手牌核对.exe`。
+主发布物是完整的 `Guance/` onedir 目录（通过 [ops.ps1](../ops.ps1)、`scripts/build_release.py` 与 [Guance.spec](../Guance.spec) 构建），不是单独的 `Guance.exe`；目录依赖同级 `_internal/` 中的精简 Qt/QML 子集（已剔除无引用的 `PySide6/QtOpenGL.pyd` 与 `PySide6/QtNetwork.pyd`，保留底层 `Qt6OpenGL.dll`/`Qt6Network.dll`/`Qt6Multimedia.dll`）、Python 3.12 runtime、ONNX Runtime、视觉模板（`hand_glyphs.json`、`play_button_templates.json`、`rematch_templates.json`）、可选随包模型目录与采集 helper。此外，[HandReview.spec](../HandReview.spec) 用于构建独立单文件窗口预览工具 `掼策手牌核对.exe`。
+
+日常开发与打包推荐优先使用根目录一体化控制台 [ops.ps1](../ops.ps1)：
+
+```powershell
+.\ops.ps1 pack-thin       # 构建免权重云端瘦客户端 release\Guance（内置 model_hub / emqx 密封预设）
+.\ops.ps1 pack-full       # 构建内置当前已激活 ONNX 模型的离线完整绿色包
+.\ops.ps1 pack-pt --pt <path\to\best.pt>  # 将 .pt 导出核验为 ONNX 模型包并构建绿色包
+```
 
 ## 环境
 
 ```powershell
 py -3.12 -m venv .venv
-# 含开发测试与整窗 OpenCV 视觉识别依赖（推荐）：
-.\.venv\Scripts\python.exe -m pip install -e ".[dev,vision]"
+# 含开发测试、整窗 OpenCV 视觉识别、ONNX Runtime 推理与 7z 归档依赖（推荐）：
+.\.venv\Scripts\python.exe -m pip install -e ".[dev,vision,onnx,packaging]"
 ```
 
 确认 64 位：
@@ -173,9 +181,10 @@ py -3.12 -B scripts\run_final_local_gpu_acceptance.py cleanup --package <extract
 ## 验证
 
 ```powershell
-.\.venv\Scripts\python.exe -m compileall -q src scripts
-.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -B -m compileall -q src tests scripts tools
+.\.venv\Scripts\python.exe -B -m pytest -q
 & .\release\Guance\Guance.exe --version
+& .\release\Guance\Guance.exe --self-test-model
 ```
 
-`--version` 只验证 bootloader 和最小导入，不代表 GUI、证书、代理、真实采集或模型推荐通过。完整目录检查见 [RELEASE.md](RELEASE.md) 与 [OFFLINE_DELIVERY.md](OFFLINE_DELIVERY.md)。
+`--version` 只验证 bootloader 和最小导入，不代表 GUI、证书、代理、真实采集或模型推荐通过；全套 L0–L7 冻结包与无 PyTorch 隔离验收请参照 [FULL_VERIFICATION_WORKFLOW.md](FULL_VERIFICATION_WORKFLOW.md)、[RELEASE.md](RELEASE.md) 与 [OFFLINE_DELIVERY.md](OFFLINE_DELIVERY.md)。

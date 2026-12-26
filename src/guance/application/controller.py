@@ -102,6 +102,7 @@ class GuanceController:
                  catalog: ModelCatalogPort | None = None,
                  win_stats_store: Any | None = None,
                  data_transfer_service: Any | None = None,
+                 storage_lifecycle_service: Any | None = None,
                  replay_recorder: Any | None = None,
                  initial_packaged_model: Path | None = None,
                  recover_paused_on_next_deal: bool = False,
@@ -134,6 +135,11 @@ class GuanceController:
         self._strategy_metadata_provider = strategy_metadata_provider
         self._win_stats = win_stats_store if win_stats_store is not None else _InMemoryWinStats()
         self._data_transfer = data_transfer_service
+        self._storage_lifecycle = storage_lifecycle_service
+        self._storage_lock = threading.Lock()
+        self._storage_busy = False
+        self._storage_feedback = ""
+        self._storage_feedback_tone = "neutral"
         self._replay_recorder = replay_recorder
         self._data_transfer_lock = threading.Lock()
         self._data_transfer_busy = False
@@ -237,6 +243,7 @@ class GuanceController:
         self._blade_health = BladeHealthMonitor()
         # Offline evaluation ONLY: opt-in peer observation sync coordinator & pre-deal buffer.
         self._peer_sync: Any | None = None
+        self._peer_win_stats_sync: Any | None = None
         self._offline_eval_sync: Any | None = None
         self._offline_eval_peer_cache: dict[str, dict[str, OfflineEvalPeerObservation]] = {}
         self._offline_eval_peer_meta: dict[tuple[str, str], tuple[int, int | None, float]] = {}
@@ -274,6 +281,16 @@ class GuanceController:
                 str(self.paths["data_dir"] / "diagnostics" / "autoplay_incidents")
             )
         self._attach_signals()
+        if self._storage_lifecycle is not None:
+            bind_fn = getattr(self._storage_lifecycle, "bind_runtime_context", None)
+            if callable(bind_fn):
+                log_paths = [self.log.path] if hasattr(self.log, "path") else []
+                bind_fn(
+                    active_session_id=self.session.session_id,
+                    active_capture_dir_provider=self._active_capture_session_dir,
+                    protected_models_provider=self._protected_models_for_storage,
+                    active_log_paths=log_paths,
+                )
         self._refresh_catalog_ui()
         self._publish_win_stats()
         self._publish_data_transfer()
@@ -804,6 +821,207 @@ class GuanceController:
     def open_exports_directory(self) -> None:
         self.open_export_directory()
 
+    def _protected_models_for_storage(self) -> tuple[list[str], list[Path | str]]:
+        model_ids: list[str] = []
+        dirs: list[Path | str] = []
+        with self._model_selection_lock:
+            for mid in (self._active_catalog_id, self._pending_hot_switch_model_id):
+                if isinstance(mid, str) and mid.strip():
+                    model_ids.append(mid.strip())
+            for src in (self._requested_source, self._persisted_source):
+                if src:
+                    dirs.append(src)
+        return (model_ids, dirs)
+
+    def _publish_storage_summary(
+        self,
+        snapshot: Mapping[str, Any] | None = None,
+        *,
+        busy: bool | None = None,
+        feedback: str | None = None,
+        feedback_tone: str | None = None,
+    ) -> None:
+        apply_fn = getattr(self.viewmodel, "apply_storage_summary", None)
+        if not callable(apply_fn):
+            return
+        if busy is not None:
+            self._storage_busy = bool(busy)
+        if feedback is not None:
+            self._storage_feedback = str(feedback)
+        if feedback_tone is not None:
+            self._storage_feedback_tone = str(feedback_tone)
+        payload: dict[str, Any] = dict(snapshot) if isinstance(snapshot, Mapping) else {}
+        if self._storage_lifecycle is None and not payload:
+            payload["available"] = False
+        payload["busy"] = self._storage_busy
+        payload["feedback"] = self._storage_feedback
+        payload["feedback_tone"] = self._storage_feedback_tone
+        apply_fn(payload)
+
+    def refresh_storage_summary(self) -> None:
+        svc = self._storage_lifecycle
+        if svc is None or self._controller_closed:
+            self._publish_storage_summary(busy=False)
+            return
+        with self._storage_lock:
+            if self._storage_busy:
+                return
+            self._storage_busy = True
+        self._publish_storage_summary(busy=True)
+
+        def _worker() -> None:
+            snap: dict[str, Any] | None = None
+            try:
+                snap = dict(svc.scan_storage_usage())
+            except Exception as exc:
+                self.log.write("storage_scan_failed", level="WARNING", message=type(exc).__name__)
+            finally:
+                with self._storage_lock:
+                    self._storage_busy = False
+                self._publish_storage_summary(snap, busy=False)
+
+        threading.Thread(target=_worker, name="guance-storage-scan", daemon=True).start()
+
+    def start_background_storage_maintenance(self) -> None:
+        """Run gentle startup quota rotation once on a background daemon thread."""
+        svc = self._storage_lifecycle
+        if svc is None or self._controller_closed:
+            return
+
+        def _worker() -> None:
+            if self._controller_closed:
+                return
+            try:
+                maint = dict(svc.run_startup_maintenance())
+                reclaimed = int(maint.get("reclaimed_bytes", 0) or 0)
+                if reclaimed > 0:
+                    self.log.write(
+                        "storage_startup_maintenance",
+                        reclaimed_bytes=reclaimed,
+                        captures_removed=int(maint.get("captures_removed", 0) or 0),
+                        logs_removed=int(maint.get("logs_removed", 0) or 0),
+                        incidents_removed=int(maint.get("incidents_removed", 0) or 0),
+                        staging_removed=int(maint.get("staging_removed", 0) or 0),
+                    )
+                snap = dict(svc.scan_storage_usage())
+                self._publish_storage_summary(snap, busy=False)
+            except Exception as exc:
+                self.log.write(
+                    "storage_startup_maintenance_failed",
+                    level="WARNING",
+                    message=type(exc).__name__,
+                )
+
+        threading.Thread(target=_worker, name="guance-startup-storage-maint", daemon=True).start()
+
+    def clean_temp_storage(self) -> None:
+        svc = self._storage_lifecycle
+        if svc is None or self._controller_closed:
+            return
+        if bool(getattr(self.viewmodel, "running", False)) or bool(getattr(self.viewmodel, "busy", False)):
+            self._publish_storage_summary(
+                busy=False,
+                feedback="采集中或系统忙碌时禁止执行清理，请先停止采集。",
+                feedback_tone="warning",
+            )
+            return
+        with self._storage_lock:
+            if self._storage_busy:
+                return
+            self._storage_busy = True
+        self._publish_storage_summary(
+            busy=True,
+            feedback="正在扫描并清理非活跃调试与临时缓存…",
+            feedback_tone="info",
+        )
+
+        def _worker() -> None:
+            snap: dict[str, Any] | None = None
+            msg = "临时缓存清理完成"
+            tone = "neutral"
+            try:
+                res = dict(svc.clean_temp_storage())
+                reclaimed = int(res.get("reclaimed_bytes", 0) or 0)
+                msg = str(res.get("message") or msg)
+                tone = "success" if reclaimed > 0 else "neutral"
+                self.log.write(
+                    "storage_temp_cleaned",
+                    reclaimed_bytes=reclaimed,
+                    items_removed=int(res.get("items_removed", 0) or 0),
+                )
+                snap = dict(svc.scan_storage_usage())
+            except Exception as exc:
+                self.log.write("storage_temp_clean_failed", level="ERROR", message=type(exc).__name__)
+                msg = f"清理临时缓存失败：{type(exc).__name__}"
+                tone = "danger"
+            finally:
+                with self._storage_lock:
+                    self._storage_busy = False
+                self._publish_storage_summary(snap, busy=False, feedback=msg, feedback_tone=tone)
+                if self._data_transfer is not None:
+                    self._publish_data_transfer()
+
+        threading.Thread(target=_worker, name="guance-clean-temp-storage", daemon=True).start()
+
+    def prune_retired_models(self) -> None:
+        svc = self._storage_lifecycle
+        if svc is None or self._controller_closed:
+            return
+        if (
+            bool(getattr(self.viewmodel, "running", False))
+            or bool(getattr(self.viewmodel, "busy", False))
+            or self._selection_in_progress
+        ):
+            self._publish_storage_summary(
+                busy=False,
+                feedback="采集中或切换模型时禁止清理模型，请先停止采集。",
+                feedback_tone="warning",
+            )
+            return
+        with self._storage_lock:
+            if self._storage_busy:
+                return
+            self._storage_busy = True
+        self._publish_storage_summary(
+            busy=True,
+            feedback="正在校验当前与备用模型保护集并清理退役模型…",
+            feedback_tone="info",
+        )
+
+        def _worker() -> None:
+            snap: dict[str, Any] | None = None
+            msg = "退役模型检查完成"
+            tone = "neutral"
+            pruned_any = False
+            try:
+                res = dict(svc.prune_retired_models())
+                reclaimed = int(res.get("reclaimed_bytes", 0) or 0)
+                pruned = list(res.get("pruned_models") or [])
+                pruned_any = len(pruned) > 0
+                msg = str(res.get("message") or msg)
+                tone = "success" if reclaimed > 0 else "neutral"
+                self.log.write(
+                    "storage_retired_models_pruned",
+                    reclaimed_bytes=reclaimed,
+                    pruned_count=len(pruned),
+                )
+                snap = dict(svc.scan_storage_usage())
+            except Exception as exc:
+                self.log.write("storage_prune_models_failed", level="ERROR", message=type(exc).__name__)
+                msg = f"清理退役模型失败：{type(exc).__name__}"
+                tone = "danger"
+            finally:
+                with self._storage_lock:
+                    self._storage_busy = False
+                if pruned_any:
+                    try:
+                        self.refresh_catalog()
+                    except Exception:
+                        pass
+                self._publish_storage_summary(snap, busy=False, feedback=msg, feedback_tone=tone)
+
+        threading.Thread(target=_worker, name="guance-prune-retired-models", daemon=True).start()
+
     def _attach_signals(self) -> None:
         self.viewmodel.startRequested.connect(self.start)
         self.viewmodel.stopRequested.connect(self.request_stop_graceful)
@@ -865,6 +1083,12 @@ class GuanceController:
             self.viewmodel.deviceNameChangeRequested.connect(self.rename_device)
         if hasattr(self.viewmodel, "openExportsDirRequested"):
             self.viewmodel.openExportsDirRequested.connect(self.open_exports_directory)
+        if hasattr(self.viewmodel, "storageRefreshRequested"):
+            self.viewmodel.storageRefreshRequested.connect(self.refresh_storage_summary)
+        if hasattr(self.viewmodel, "storageCleanTempRequested"):
+            self.viewmodel.storageCleanTempRequested.connect(self.clean_temp_storage)
+        if hasattr(self.viewmodel, "storagePruneModelsRequested"):
+            self.viewmodel.storagePruneModelsRequested.connect(self.prune_retired_models)
 
     def refresh_catalog(self) -> None:
         with self._lock:
@@ -1484,6 +1708,53 @@ class GuanceController:
         """Attach the transport peer-sync service for redacted diagnostics visibility."""
         with self._lock:
             self._peer_sync = service
+
+    @property
+    def win_stats_store(self) -> Any:
+        return self._win_stats
+
+    def attach_peer_win_stats_sync(self, coordinator: Any | None) -> None:
+        """Attach or detach the real-time E2EE settled win-stats sync coordinator."""
+        with self._lock:
+            prev = self._peer_win_stats_sync
+            self._peer_win_stats_sync = coordinator
+        if prev is not None and prev is not coordinator:
+            close_fn = getattr(prev, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+        coord = getattr(self, "_stats_coordinator", None)
+        if coord is not None:
+            attach_fn = getattr(coord, "attach_peer_win_stats_sync", None)
+            if callable(attach_fn):
+                attach_fn(coordinator)
+
+    def on_peer_win_stats_merged(self, merged_games: int = 0) -> None:
+        """Thread-safely refresh win-stats & data-transfer UI after remote match merge."""
+        if int(merged_games or 0) <= 0:
+            return
+        self._publish_win_stats()
+        if self._data_transfer is not None:
+            self._publish_data_transfer()
+
+    def _close_peer_win_stats_sync(self) -> None:
+        with self._lock:
+            sync = self._peer_win_stats_sync
+            self._peer_win_stats_sync = None
+        coord = getattr(self, "_stats_coordinator", None)
+        if coord is not None:
+            attach_fn = getattr(coord, "attach_peer_win_stats_sync", None)
+            if callable(attach_fn):
+                attach_fn(None)
+        if sync is not None:
+            close_fn = getattr(sync, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
 
     def clear_offline_eval_partner_cache(self) -> None:
         """Clear stale peer observations on room switch without disrupting the local match."""
@@ -3999,6 +4270,7 @@ class GuanceController:
                         close_runtime()
                     except Exception:
                         pass
+            self._close_peer_win_stats_sync()
             self._close_offline_eval_sync()
             self._close_training_recorder()
             finish_fn = getattr(self._win_stats, "finish_session", None)

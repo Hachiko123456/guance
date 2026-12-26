@@ -134,6 +134,10 @@ class GuanceViewModel(QObject):
     modelHubChanged = Signal()
     modelHubSyncRequested = Signal()
     bladeHealthChanged = Signal()
+    storageSummaryChanged = Signal()
+    storageRefreshRequested = Signal()
+    storageCleanTempRequested = Signal()
+    storagePruneModelsRequested = Signal()
     _incoming = Signal(str, object)
 
     def __init__(self, parent: QObject | None = None) -> None:
@@ -201,6 +205,7 @@ class GuanceViewModel(QObject):
         self._rematch: QObject | None = None
         self._autoplay: QObject | None = None
         self._hand_source: dict | None = None
+        self._hand_source_cache: tuple[dict, Any, Any, Any, bool] | None = None
         self._hand_cases: list[dict] = []
         self._hand_case_feedback = ""
         self._hand_case_id = ""
@@ -338,6 +343,29 @@ class GuanceViewModel(QObject):
             "auto_stop_applied": False,
             "alert_seq": 0,
         }
+        self._storage_summary: dict[str, Any] = {
+            "available": False,
+            "busy": False,
+            "total_bytes": 0,
+            "total_text": "—",
+            "protected_bytes": 0,
+            "protected_text": "—",
+            "kept_models_bytes": 0,
+            "kept_models_text": "—",
+            "kept_models": [],
+            "kept_models_label": "当前 + 至少 1 套最新备用",
+            "reclaimable_temp_bytes": 0,
+            "reclaimable_temp_text": "0 B",
+            "reclaimable_models_bytes": 0,
+            "reclaimable_models_text": "0 B",
+            "reclaimable_total_bytes": 0,
+            "reclaimable_total_text": "0 B",
+            "retired_models": [],
+            "retired_models_count": 0,
+            "temp_breakdown": {},
+            "feedback": "",
+            "feedback_tone": "neutral",
+        }
         # Ephemeral in-memory partner hand for opt-in E2EE dual evaluation ONLY.
         # Never serialized to diagnostics, SQLite, hand_cases, or replays.
         self._partner_hand: list[dict[str, Any]] = []
@@ -462,6 +490,7 @@ class GuanceViewModel(QObject):
     peerSync = Property("QVariantMap", lambda s: deepcopy(s._peer_sync), notify=peerSyncChanged)
     modelHub = Property("QVariantMap", lambda s: deepcopy(s._model_hub), notify=modelHubChanged)
     bladeHealth = Property("QVariantMap", lambda s: deepcopy(s._blade_health), notify=bladeHealthChanged)
+    storageSummary = Property("QVariantMap", lambda s: deepcopy(s._storage_summary), notify=storageSummaryChanged)
     lastError = Property(str, lambda s: s._last_error, notify=diagnosticsChanged)
 
     def attach_live_hand(self, presenter: QObject | None) -> None:
@@ -561,6 +590,38 @@ class GuanceViewModel(QObject):
 
     def hand_source(self) -> dict | None:
         return self._hand_source if self._advice_is_visible() else None
+
+    def parse_hand_source(self, source: dict) -> tuple[Any, Any, Any]:
+        """Return ``(view, result, declared_facts)`` cached by ``source`` dict identity."""
+        cached = self._hand_source_cache
+        if cached is not None and cached[0] is source:
+            return cached[1], cached[2], cached[3]
+        import guance.contracts as _contracts
+
+        view = _contracts.CanonicalPublicGameView.from_dict(source["view"])
+        result = _contracts.decode_canonical_advice(source["result"])
+        raw_facts = source.get("declared_facts")
+        facts = _contracts.DeclaredFacts.from_dict(raw_facts) if raw_facts is not None else None
+        if source is self._hand_source:
+            self._hand_source_cache = (source, view, result, facts, False)
+        return view, result, facts
+
+    def validate_hand_source(
+        self,
+        source: dict,
+        view: Any,
+        result: Any,
+        declared_facts: Any = None,
+    ) -> None:
+        """Run ``validate_advice_for_view`` at most once per bound ``source`` dict object."""
+        cached = self._hand_source_cache
+        if cached is not None and cached[0] is source and cached[4]:
+            return
+        import guance.contracts as _contracts
+
+        _contracts.validate_advice_for_view(view, result, declared_facts=declared_facts)
+        if source is self._hand_source:
+            self._hand_source_cache = (source, view, result, declared_facts, True)
 
     def matches_hand_view(self, view) -> bool:
         """Check the submitted public view against the latest authoritative display."""
@@ -892,6 +953,8 @@ class GuanceViewModel(QObject):
         if page in {"assistant", "stats", "settings", "diagnostics"} and self._page != page:
             self._page = page
             self.pageChanged.emit()
+            if page == "diagnostics" and not self._demo:
+                self.storageRefreshRequested.emit()
 
 
     @Slot(bool)
@@ -1089,6 +1152,37 @@ class GuanceViewModel(QObject):
             and bool(self._model_hub.get("enabled", False))
         ):
             self.modelHubSyncRequested.emit()
+
+    @Slot()
+    def request_refresh_storage_summary(self) -> None:
+        if not self._demo and not bool(self._storage_summary.get("busy", False)):
+            self.storageRefreshRequested.emit()
+
+    @Slot()
+    def request_clean_temp_storage(self) -> None:
+        if self._demo or bool(self._storage_summary.get("busy", False)):
+            return
+        if self._running or self._busy:
+            self.apply_storage_summary({
+                "busy": False,
+                "feedback": "采集中或系统忙碌时禁止执行清理，请先停止采集。",
+                "feedback_tone": "warning",
+            })
+            return
+        self.storageCleanTempRequested.emit()
+
+    @Slot()
+    def request_prune_retired_models(self) -> None:
+        if self._demo or bool(self._storage_summary.get("busy", False)):
+            return
+        if self._running or self._busy:
+            self.apply_storage_summary({
+                "busy": False,
+                "feedback": "采集中或切换模型时禁止清理模型，请先停止采集。",
+                "feedback_tone": "warning",
+            })
+            return
+        self.storagePruneModelsRequested.emit()
 
     def set_catalog(
         self,
@@ -1380,6 +1474,10 @@ class GuanceViewModel(QObject):
         """Update live Blade & CPU health telemetry shown in the Assistant view."""
         self._dispatch("blade_health", dict(data))
 
+    def apply_storage_summary(self, data: Mapping[str, Any]) -> None:
+        """Update local storage lifecycle metrics shown on DiagnosticsPage."""
+        self._dispatch("storage_summary", dict(data))
+
     def mark_blade_auto_stop_applied(self, applied: bool = True) -> None:
         updated = dict(self._blade_health)
         updated["auto_stop_applied"] = bool(applied)
@@ -1423,6 +1521,7 @@ class GuanceViewModel(QObject):
          "peer_sync": self._apply_peer_sync,
          "model_hub": self._apply_model_hub,
          "blade_health": self._apply_blade_health,
+         "storage_summary": self._apply_storage_summary,
          "partner_hand": self._apply_partner_hand,
          "hand_event": self.handReviewEvent.emit}[name](data)
 
@@ -1504,6 +1603,21 @@ class GuanceViewModel(QObject):
         if updated != self._blade_health:
             self._blade_health = updated
             self.bladeHealthChanged.emit()
+
+    def _apply_storage_summary(self, data: dict[str, Any]) -> None:
+        if not isinstance(data, Mapping):
+            return
+        merged = dict(self._storage_summary)
+        for key, value in data.items():
+            if key in {"feedback", "kept_models_label", "feedback_tone"}:
+                merged[key] = safe_text(str(value or ""), 280)
+            elif key.endswith("_text"):
+                merged[key] = safe_text(str(value or ""), 48)
+            else:
+                merged[key] = deepcopy(value)
+        if merged != self._storage_summary:
+            self._storage_summary = merged
+            self.storageSummaryChanged.emit()
 
     def _apply_partner_hand(self, data: dict[str, Any]) -> None:
         if not isinstance(data, Mapping):
@@ -2071,7 +2185,10 @@ class GuanceViewModel(QObject):
         if self._table and not self._table_seat_confirmed:
             return
         source = data.get("_hand_review_source")
-        self._hand_source = source if isinstance(source, dict) and data.get("status") == "ready" else None
+        next_source = source if isinstance(source, dict) and data.get("status") == "ready" else None
+        if next_source is not self._hand_source:
+            self._hand_source_cache = None
+        self._hand_source = next_source
         status = str(data.get("status", "ready"))
         if status != "ready":
             if source is not None:
@@ -2102,6 +2219,7 @@ class GuanceViewModel(QObject):
 
     def _clear(self, data: dict[str, Any]) -> None:
         self._hand_source = None
+        self._hand_source_cache = None
         self._candidates = []
         self._advice_state = data.get("state", "empty")
         self._advice_message = safe_text(data.get("reason", "")) or "状态更新后会重新计算推荐。"

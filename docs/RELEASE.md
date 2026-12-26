@@ -6,10 +6,11 @@
 
 | 交付形态 | 核心组件边界 | 当前状态 |
 |---|---|---|
-| 当前源码工作区（`python -m guance`） | 包含截至 2026-12 的协议向前兼容、四页战术 HUD、SQLite `guance.db` v2、整窗视觉与受控评测自动出牌/开局 `2×` 加倍代码 | 源码全层回归通过（最新改动尚未重打覆盖 `release/Guance`） |
-| `danks-cpu` 实桌便携包（`--profile danks-cpu`） | 包含 CPython 3.12、Qt/QML、已核验 DanKS CPU 模型包、4 个哈希锁定牌规文件、视觉模板与（就绪时的）采集 helper | 包内回归与离线案例复算已验收；仅限本机受控评测 |
+| 当前源码工作区（`python -m guance`） | 包含截至 2026-12-26 的 `danks_v5` ONNX+S1 引擎、黑曜石四页战术 HUD、P0 热路径零拷贝单飞去重、SQLite `guance.db` Schema v7、双机 E2EE 战绩实时同步与本地存储空间治理代码 | 源码全层回归、离屏截图审视与 `--frozen-smoke` 通过 |
+| `danks-onnx` 完整包 / 云端瘦包（`.\ops.ps1 pack-full` / `pack-thin`） | 包含 CPython 3.12、精简 Qt/QML（剔除无引用 `QtOpenGL.pyd`/`QtNetwork.pyd`）、ONNX Runtime、`S1` vendored 引擎、轻量采集 helper 与可选内置 ONNX 模型或 `model_hub.json`/`emqx_preset.json` 密封预设（零 PyTorch 依赖） | 主力实桌受控评测交付形态；支持 `--self-test-model` 免开局真机体检 |
+| `danks-cpu` 历史便携包（`--profile danks-cpu`） | 包含 CPython 3.12、Qt/QML、legacy DanKS V3 PyTorch CPU 模型包、4 个哈希锁定牌规文件与采集 helper | 历史包内回归与离线案例复算基线 |
 | 本机自包含 MARVEL GPU 包（`--profile marvel-gpu`） | 包含 `torch 2.13.0+cu126`、CUDA DLL、冻结 MARVEL source/native、iter2000 checkpoint 与 descriptor；`capture=false` | 仅限本机离线评估；跨机/不同驱动未验证 |
-| `no-capture` 离线评估包（`--exclude-capture-runtime`） | 仅含 FableDan（NumPy）与 Qt/QML，不含 Torch、MARVEL、DanKS 或 `mitmdump` | 无网络离线评估与包级 smoke 基线 |
+| `no-capture` 离线评估包（`--exclude-capture-runtime`） | 仅含 FableDan（NumPy）与 Qt/QML，不含 Torch、MARVEL、DanKS 或采集 helper | 无网络离线评估与包级 smoke 基线 |
 | 独立 `掼策手牌核对.exe`（`HandReview.spec`） | 单文件窗口/图片手牌核对工具，不含网络采集、代理修改或模型推理子进程 | 离线与单文件实窗验收已通过 |
 
 目录结构（本轮 GPU 包）：

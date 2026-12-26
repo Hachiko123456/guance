@@ -1,10 +1,17 @@
-# Python and test caches
+# =============================================================================
+# 掼策（Guance）Git 忽略规则清单
+# 红线原则：严禁提交本地运行数据、战绩库、抓包帧、证书私钥、联机/云端预设凭据及模型权重
+# =============================================================================
+
+# Python 字节码、打包元数据与测试/静态检查缓存
 __pycache__/
 *.py[cod]
+*$py.class
 *.egg-info/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
+.hypothesis/
 .tox/
 .nox/
 .coverage
@@ -12,7 +19,7 @@ __pycache__/
 coverage.xml
 htmlcov/
 
-# Local virtual environments and environment variables
+# 本地虚拟环境与环境变量配置
 .venv/
 venv/
 env/
@@ -21,16 +28,22 @@ env/
 !.env.example
 !.env.sample
 
-# Generated builds and local frozen runtime
+# 构建产物、冻结绿色客户端与本地采集运行时
 /build/
+/build_*/
 /dist/
+/dist_*/
 /release/
+/release_*/
 /release_local/
+/ui_preview_shots/
+/screenshots/
 /runtime/local/
 /runtime/capture/
 /runtime/.capture-runtime.json
 /runtime/mitmproxy/
 /runtime/.mitmproxy-runtime.json
+/runtime/go-mitmproxy/
 *.exe
 *.dll
 *.pyd
@@ -43,17 +56,25 @@ env/
 *.7z.sha256
 *.zip.sha256
 
-# Local logs, recordings, proxy leases and preferences
+# 本地运行数据、SQLite 战绩库、调试抓包、日志与偏好设置
 /local_data/
 /reports/
 /tmp/
+/temp/
+/scratch/
 /logs/*
 !/logs/.gitkeep
-/debug/captures/
+/debug/
 /private_data/
+/exports/
+/replays/
+/training_data/
+/hand-cases/
 .hub_staging/
 model_hub_repos/
 *.log
+*.log.*
+*.jsonl.[0-9]*
 *.mitm
 *.pcap
 *.pcapng
@@ -61,12 +82,24 @@ model_hub_repos/
 *.db
 *.db-wal
 *.db-shm
+*.db-journal
 *.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
 *.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
 *.part
 *.tmp
+*.bak
+*.orig
 guance-diagnostic-*.zip
 guance-data-*.zip
+guance-export-*.zip
+win-stats-*.csv
+win_stats.json
+win_stats.json.migrated
 proxy-lease.json
 proxy-lease.journal.jsonl
 preferences.json
@@ -74,10 +107,19 @@ active_model.json
 active_model.commit.json
 active_model.staged.json
 device.json
-emqx_preset.json
-model_hub.json
+.hand-case-key
 
-# Certificate material and secrets, including packaged key stores
+# 双机联机 EMQX 预设与云端模型源配置（含便携密文与本机 DPAPI 预设）
+emqx_preset.json
+*emqx_preset*.json
+peer_sync.json
+peer_sync_preset.json
+model_hub.json
+model_hub_preset.json
+
+# 证书私钥与敏感密钥材料（含本机 mitmproxy CA 私钥）
+config/mitmproxy/
+mitmproxy-ca*
 *.pem
 *.p12
 *.pfx
@@ -87,7 +129,7 @@ model_hub.json
 *.der
 *.secret
 
-# Local model assets (not model documentation)
+# 本地模型权重与大体积推理资产（保留模型目录说明文档）
 /data/models/
 *.npz
 *.pt
@@ -98,22 +140,28 @@ model_hub.json
 *.safetensors
 !data/profiles/*/models/README.md
 
-# IDE state and local assistant records
+# IDE、编辑器交换文件与本地智能体会话记录（保留 .agents/skills/ 项目技能）
 .idea/
 .vscode/
+*.swp
+*.swo
+*~
 /.codex/
+/.claude/
+/.cursor/
 /docs/agent/
 
-# Local prototypes and implementation notes
+# 本地实验原型与历史内部草稿
 /prototypes/auto-training-data/
 /docs/acceptance/TOP10_SELECTOR_V3_EXECUTION_PLAN.md
 /docs/acceptance/TOP10_SELECTOR_V3_INTEGRATION_ASSESSMENT.md
 /docs/acceptance/TOP10_SELECTOR_V3_PHASE1_SPEC.md
 /docs/acceptance/TOP10_SELECTOR_V3_PROMPTS.md
 
-# OS metadata
+# 操作系统元数据
 .DS_Store
 Thumbs.db
 Desktop.ini
+$RECYCLE.BIN/
 
-# Guance.spec is a maintained build input and must remain trackable.
+# 注：Guance.spec 与 HandReview.spec 为受控构建输入文件，必须保持版本跟踪。

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass
+from threading import Event, Lock
 
 import cv2
 import numpy as np
@@ -54,10 +55,22 @@ def _dominant_surface_mask(sample: np.ndarray) -> np.ndarray | None:
     return surface
 
 
-def normalize_table(frame, *, interpolation: int = cv2.INTER_LANCZOS4):
-    """Locate and normalize the game table (any felt color) into the 861x484 reference frame."""
+@dataclass(slots=True)
+class _BoundsFlight:
+    frame: np.ndarray
+    done: Event
+    bounds: tuple[int, int, int, int] | None = None
+    failed: bool = False
+
+
+_BOUNDS_LOCK = Lock()
+_BOUNDS_CACHE: deque[_BoundsFlight] = deque(maxlen=2)
+
+
+def _locate_table_bounds_uncached(frame: np.ndarray) -> tuple[int, int, int, int] | None:
     if (
-        frame.dtype != np.uint8
+        not isinstance(frame, np.ndarray)
+        or frame.dtype != np.uint8
         or frame.ndim != 3
         or frame.shape[2] != 3
         or min(frame.shape[:2]) < 60
@@ -120,6 +133,56 @@ def normalize_table(frame, *, interpolation: int = cv2.INTER_LANCZOS4):
         width = end - start
     if width < 400 or height < 210:
         return None
+    return (left, top, width, height)
+
+
+def locate_table_bounds(frame: np.ndarray) -> tuple[int, int, int, int] | None:
+    """Locate the active game table bounds ``(left, top, width, height)`` in native coords.
+
+    Read-only frames (``not frame.flags.writeable``) share one singleflight computation
+    across concurrent consumers via live object-identity checks (``entry.frame is frame``)
+    inside a bounded 2-entry deque. Mutable buffers always bypass the cache.
+    """
+    if not isinstance(frame, np.ndarray) or frame.flags.writeable:
+        return _locate_table_bounds_uncached(frame)
+    flight: _BoundsFlight | None = None
+    is_leader = False
+    with _BOUNDS_LOCK:
+        for entry in _BOUNDS_CACHE:
+            if entry.frame is frame:
+                flight = entry
+                break
+        if flight is None:
+            flight = _BoundsFlight(frame=frame, done=Event())
+            _BOUNDS_CACHE.append(flight)
+            is_leader = True
+    if not is_leader:
+        flight.done.wait()
+        if not flight.failed:
+            return flight.bounds
+        return _locate_table_bounds_uncached(frame)
+    try:
+        bounds = _locate_table_bounds_uncached(frame)
+    except BaseException:
+        flight.failed = True
+        with _BOUNDS_LOCK:
+            try:
+                _BOUNDS_CACHE.remove(flight)
+            except ValueError:
+                pass
+        flight.done.set()
+        raise
+    flight.bounds = bounds
+    flight.done.set()
+    return bounds
+
+
+def normalize_table(frame, *, interpolation: int = cv2.INTER_LANCZOS4):
+    """Locate and normalize the game table (any felt color) into the 861x484 reference frame."""
+    bounds = locate_table_bounds(frame)
+    if bounds is None:
+        return None
+    left, top, width, height = bounds
     rgb = cv2.resize(
         frame[top : top + height, left : left + width],
         (WIDTH, HEIGHT),
@@ -387,8 +450,55 @@ def _grid(left, right, anchors, paper, image):
     return candidates[0][1]
 
 
+@dataclass(slots=True)
+class _HandReadFlight:
+    frame: np.ndarray
+    done: Event
+    reading: HandReading | None = None
+    failed: bool = False
+
+
 class HandReader:
+    def __init__(self) -> None:
+        self._cache_lock = Lock()
+        self._cache: deque[_HandReadFlight] = deque(maxlen=2)
+
     def read(self, frame: np.ndarray) -> HandReading:
+        """Locate the player's horizontal hand, deduplicating concurrent reads on read-only frames."""
+        if not isinstance(frame, np.ndarray) or frame.flags.writeable:
+            return self._read_uncached(frame)
+        flight: _HandReadFlight | None = None
+        is_leader = False
+        with self._cache_lock:
+            for entry in self._cache:
+                if entry.frame is frame:
+                    flight = entry
+                    break
+            if flight is None:
+                flight = _HandReadFlight(frame=frame, done=Event())
+                self._cache.append(flight)
+                is_leader = True
+        if not is_leader:
+            flight.done.wait()
+            if not flight.failed and flight.reading is not None:
+                return flight.reading
+            return self._read_uncached(frame)
+        try:
+            reading = self._read_uncached(frame)
+        except BaseException:
+            flight.failed = True
+            with self._cache_lock:
+                try:
+                    self._cache.remove(flight)
+                except ValueError:
+                    pass
+            flight.done.set()
+            raise
+        flight.reading = reading
+        flight.done.set()
+        return reading
+
+    def _read_uncached(self, frame: np.ndarray) -> HandReading:
         """Locate the player's horizontal hand, using only the current full frame."""
         window = _table(frame)
         if window is None:

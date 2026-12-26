@@ -99,7 +99,20 @@ class PreviewAutoPlayProxy(QObject):
             "double_threshold": 7.30,
             "continue_mode": "continuous",
             "game_limit": 0,
+            "team_settlement_role": "auto",
         }
+        self._enforce_unified_autoplay_preset()
+
+    def _enforce_unified_autoplay_preset(self) -> None:
+        self.apply(
+            {
+                "continue_mode": "continuous",
+                "game_limit": 0,
+                "auto_no_double": True,
+                "double_mode": "selective_2x",
+                "team_settlement_role": "auto",
+            }
+        )
 
     def _get_snapshot(self) -> dict[str, Any]:
         return dict(self._snapshot)
@@ -117,9 +130,17 @@ class PreviewAutoPlayProxy(QObject):
     def toggle(self) -> None:
         self.set_enabled(not bool(self._snapshot.get("enabled", False)))
 
+    @Slot(result=bool)
+    def arm_after_capture(self) -> bool:
+        self._enforce_unified_autoplay_preset()
+        self.set_enabled(True)
+        return True
+
     @Slot(bool)
     def set_enabled(self, enabled: bool) -> None:
         flag = bool(enabled)
+        if flag:
+            self._enforce_unified_autoplay_preset()
         self.apply(
             {
                 "enabled": flag,
@@ -163,6 +184,11 @@ class PreviewAutoPlayProxy(QObject):
     def set_continue_mode(self, mode: str, game_limit: int = 0) -> None:
         if mode in {"single", "count", "continuous"}:
             self.apply({"continue_mode": mode, "game_limit": max(0, int(game_limit))})
+
+    @Slot(str)
+    def set_team_settlement_role(self, role: str) -> None:
+        if role in {"auto", "captain", "teammate"}:
+            self.apply({"team_settlement_role": role})
 
 
 class PreviewRematchProxy(QObject):
@@ -878,6 +904,28 @@ def populate_static_vm_collections(vm: GuanceViewModel, model_id: str) -> None:
         latest_model_id=model_id,
     )
     case_id = "case-20261204-wild-sf"
+    if hasattr(vm, "apply_storage_summary"):
+        vm.apply_storage_summary({
+            "available": True,
+            "busy": False,
+            "total_bytes": 684_720_128,
+            "total_text": "653.0 MB",
+            "protected_bytes": 46_137_344,
+            "protected_text": "44.0 MB",
+            "kept_models_bytes": 171_966_464,
+            "kept_models_text": "164.0 MB",
+            "kept_models": [model_id, "danks-v5-p3-2-dual-shared-blade"],
+            "kept_models_label": "保留 2 套（当前 + 备用）",
+            "reclaimable_temp_bytes": 218_103_808,
+            "reclaimable_temp_text": "208.0 MB",
+            "reclaimable_models_bytes": 248_512_512,
+            "reclaimable_models_text": "237.0 MB",
+            "reclaimable_total_bytes": 466_616_320,
+            "reclaimable_total_text": "445.0 MB",
+            "retired_models_count": 3,
+            "feedback": "",
+            "feedback_tone": "neutral",
+        })
     vm.set_hand_cases(
         [
             {"id": case_id, "label": "2026-12-04 · 逢人配同花顺反炸案例 (game-0009)"},
@@ -1094,7 +1142,6 @@ class PreviewHarness(QObject):
         self.autoplay_proxy = PreviewAutoPlayProxy(self.vm)
         self.rematch_proxy = PreviewRematchProxy(self.vm)
         self.vm.attach_autoplay(self.autoplay_proxy)
-        self.vm.attach_rematch(self.rematch_proxy)
         populate_static_vm_collections(self.vm, self.model_id)
         self.vm.apply_win_stats(self.win_store.snapshot(current_model_id=self.model_id))
         self.vm.set_theme("dark")
@@ -1313,6 +1360,8 @@ class PreviewHarness(QObject):
         out_dir.mkdir(parents=True, exist_ok=True)
         saved: list[Path] = []
         plan = [
+            ("01_idle_fit", 0, "assistant", (540, 380), "side"),
+            ("02_capture_running", 1, "assistant", (540, 480), "side"),
             ("01_idle", 0, "assistant", (560, 840), "side"),
             ("04_deal_27_double2x", 3, "assistant", (560, 840), "side"),
             ("05_lead_27_top5", 4, "assistant", (560, 840), "side"),
@@ -1332,7 +1381,22 @@ class PreviewHarness(QObject):
                 self.apply_size_preset(w, h, layout)
                 self.vm.navigate(page_name)
                 self.jump_to(step_idx)
-                for _ in range(6):
+                if tag == "02_capture_running":
+                    self.vm.apply_status({
+                        "demo": False,
+                        "phase": "waiting",
+                        "running": True,
+                        "connected": False,
+                        "certificate_state": "trusted",
+                        "model_state": "ready",
+                    })
+                    self.autoplay_proxy.apply({
+                        "enabled": False,
+                        "running": True,
+                        "phase": "off",
+                        "message": "仅开启记牌与推荐（自动出牌未开启）",
+                    })
+                for _ in range(10):
                     self.app.processEvents()
                     time.sleep(0.02)
                 assert self.root_window is not None

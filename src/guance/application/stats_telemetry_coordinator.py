@@ -129,6 +129,10 @@ class StatsTelemetryCoordinator:
         self._double_decisions: dict[tuple[str, str], dict[str, Any]] = {}
         self._room_filter = ""
         self._device_filter = "local"
+        self._peer_win_stats_sync: Any | None = None
+
+    def attach_peer_win_stats_sync(self, coordinator: Any | None) -> None:
+        self._peer_win_stats_sync = coordinator
 
     @property
     def room_filter(self) -> str:
@@ -214,6 +218,7 @@ class StatsTelemetryCoordinator:
         replay_rel_path: str = "",
         strategy_snapshot: str = "",
     ) -> MatchRecord | None:
+        phase = str(table.get("phase", "") or "")
         sid = str(table.get("session_id", "") or "").strip()
         gid = str(table.get("game_id", "") or "").strip()
         cached = self.double_decision_for_game(sid, gid) if (sid and gid) else None
@@ -229,7 +234,7 @@ class StatsTelemetryCoordinator:
             if autoplay_double <= 0 and cached.get("clicked_double") is True:
                 autoplay_double = 1
         try:
-            return self._store.record_from_table(
+            result = self._store.record_from_table(
                 table,
                 started_at=started_at,
                 model_id=model_id,
@@ -254,7 +259,7 @@ class StatsTelemetryCoordinator:
             )
         except TypeError:
             try:
-                return self._store.record_from_table(
+                result = self._store.record_from_table(
                     table,
                     started_at=started_at,
                     model_id=model_id,
@@ -268,12 +273,27 @@ class StatsTelemetryCoordinator:
                     deferred_turns=deferred_turns,
                 )
             except TypeError:
-                return self._store.record_from_table(
+                result = self._store.record_from_table(
                     table,
                     model_id=model_id,
                     model_version=model_version,
                     autoplay_used=autoplay_used,
                 )
+        if (
+            sid
+            and gid
+            and phase in {"ended", "settled"}
+            and (result is not None or phase == "settled")
+            and not getattr(self._viewmodel, "demoMode", False)
+        ):
+            sync = self._peer_win_stats_sync
+            notify_fn = getattr(sync, "notify_local_match_settled", None) if sync is not None else None
+            if callable(notify_fn):
+                try:
+                    notify_fn(sid, gid)
+                except Exception:
+                    pass
+        return result
 
     def record_autoplay_event(
         self, event: str, payload: Mapping[str, Any] | None = None

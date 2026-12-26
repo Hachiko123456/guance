@@ -10,7 +10,7 @@ ApplicationWindow {
     objectName: "guanceWindow"
     visible: true
     width: 540
-    height: 360
+    height: 380
     minimumWidth: 340
     minimumHeight: 220
     title: "掼策"
@@ -152,7 +152,10 @@ ApplicationWindow {
         const chrome = mainHeader.height + stack.anchors.topMargin + stack.anchors.bottomMargin + 14
         if (viewModel.page === "assistant") {
             const inner = assistantPage ? Number(assistantPage.desiredContentHeight || 220) : 220
-            return Math.min(contentMaxHeight, Math.max(window.minimumHeight, Math.ceil(chrome + inner)))
+            const minAssistantH = (!viewModel.boardAvailable && viewModel.splitLayout !== "stacked")
+                ? 380
+                : window.minimumHeight
+            return Math.min(contentMaxHeight, Math.max(minAssistantH, Math.ceil(chrome + inner)))
         }
         if (viewModel.page === "stats") {
             const innerStats = statsPage ? Number(statsPage.desiredContentHeight || 360) : 360
@@ -355,11 +358,11 @@ ApplicationWindow {
 
     header: Rectangle {
         id: mainHeader
-        readonly property bool compactHeader: window.height < 460 && window.mainSizeMode !== "fit"
+        readonly property bool compactHeader: !!viewModel.boardAvailable && window.height < 460 && window.mainSizeMode !== "fit"
         readonly property var winStatsData: viewModel.winStats || ({})
         readonly property var winStatsSession: winStatsData.session || ({})
         readonly property var winStatsTotal: winStatsData.total || ({})
-        height: compactHeader ? 32 : 38
+        height: compactHeader ? 32 : 42
         color: Theme.panelElevated
         border.width: 0
 
@@ -382,8 +385,8 @@ ApplicationWindow {
                 spacing: 6
                 Layout.fillWidth: true
                 Rectangle {
-                    implicitWidth: mainHeader.compactHeader ? 18 : 20
-                    implicitHeight: mainHeader.compactHeader ? 18 : 20
+                    implicitWidth: mainHeader.compactHeader ? 18 : 22
+                    implicitHeight: mainHeader.compactHeader ? 18 : 22
                     radius: Theme.radiusSm
                     color: Theme.accentSoft
                     border.width: 1
@@ -393,7 +396,7 @@ ApplicationWindow {
                         text: "策"
                         color: Theme.accent
                         font.family: Theme.family
-                        font.pixelSize: 10
+                        font.pixelSize: mainHeader.compactHeader ? 10 : 11
                         font.bold: true
                     }
                 }
@@ -401,7 +404,7 @@ ApplicationWindow {
                     text: "掼策"
                     color: Theme.ink
                     font.family: Theme.family
-                    font.pixelSize: mainHeader.compactHeader ? 13 : 15
+                    font.pixelSize: mainHeader.compactHeader ? 13 : 16
                     font.weight: Font.DemiBold
                 }
                 Badge {
@@ -419,8 +422,8 @@ ApplicationWindow {
                     visible: viewModel.page === "assistant" && !viewModel.demoMode && (viewModel.winStatsSummary || "") !== ""
                     Layout.fillWidth: true
                     Layout.minimumWidth: 60
-                    Layout.maximumWidth: 260
-                    implicitHeight: mainHeader.compactHeader ? 20 : 24
+                    Layout.maximumWidth: 268
+                    implicitHeight: mainHeader.compactHeader ? 20 : 26
                     radius: Theme.radiusPill
                     color: winStatsBtn.hovered ? Theme.surfaceHover : Theme.inset
                     border.width: 1
@@ -428,8 +431,8 @@ ApplicationWindow {
 
                     RowLayout {
                         anchors.fill: parent
-                        anchors.leftMargin: 8
-                        anchors.rightMargin: 6
+                        anchors.leftMargin: 9
+                        anchors.rightMargin: 7
                         spacing: 3
 
                         Text {
@@ -440,7 +443,7 @@ ApplicationWindow {
                             text: viewModel.winStatsSummary || ""
                             color: Number(mainHeader.winStatsTotal.games || 0) > 0 ? Theme.ink : Theme.muted
                             font.family: Theme.family
-                            font.pixelSize: 11
+                            font.pixelSize: mainHeader.compactHeader ? 11 : 12
                             font.weight: Number(mainHeader.winStatsSession.games || 0) > 0 ? Font.DemiBold : Font.Normal
                             textFormat: Text.PlainText
                             verticalAlignment: Text.AlignVCenter
@@ -477,7 +480,7 @@ ApplicationWindow {
 
             // Segmented capsule navigation with direct QObject nav buttons
             Rectangle {
-                implicitHeight: mainHeader.compactHeader ? 24 : 28
+                implicitHeight: mainHeader.compactHeader ? 24 : 30
                 implicitWidth: navRow.implicitWidth + 6
                 radius: Theme.radiusMd
                 color: Theme.inset
@@ -495,7 +498,12 @@ ApplicationWindow {
                         property string targetPage: ""
                         readonly property bool isActive: viewModel.page === targetPage
                         Layout.fillHeight: true
-                        implicitWidth: mainHeader.compactHeader || window.width < 460 ? 40 : 46
+                        implicitWidth: mainHeader.compactHeader || window.width < 460 ? 40 : 50
+                        padding: 0
+                        topPadding: 0
+                        bottomPadding: tabBtn.isActive ? 2 : 0
+                        leftPadding: 0
+                        rightPadding: 0
                         focusPolicy: Qt.StrongFocus
                         hoverEnabled: true
                         Accessible.role: Accessible.Button
@@ -504,16 +512,31 @@ ApplicationWindow {
                         contentItem: Text {
                             text: tabBtn.text
                             font.family: Theme.family
-                            font.pixelSize: mainHeader.compactHeader ? 11 : 12
+                            font.pixelSize: mainHeader.compactHeader ? 11 : 13
                             font.weight: tabBtn.isActive ? Font.DemiBold : Font.Normal
-                            color: tabBtn.isActive ? Theme.accentText : (tabBtn.hovered ? Theme.ink : Theme.muted)
+                            color: tabBtn.isActive ? Theme.ink : (tabBtn.hovered ? Theme.ink : Theme.muted)
                             horizontalAlignment: Text.AlignHCenter
                             verticalAlignment: Text.AlignVCenter
                         }
                         background: Rectangle {
                             radius: Theme.radiusSm
-                            color: tabBtn.isActive ? Theme.accent : (tabBtn.hovered ? Theme.surfaceHover : "transparent")
+                            color: tabBtn.isActive
+                                ? (Theme.dark ? "#243242" : "#FFFFFF")
+                                : (tabBtn.hovered ? Theme.surfaceHover : "transparent")
+                            border.width: tabBtn.isActive ? 1 : 0
+                            border.color: Theme.line
                             Behavior on color { ColorAnimation { duration: 110 } }
+
+                            Rectangle {
+                                visible: tabBtn.isActive
+                                width: Math.min(16, Math.max(10, parent.width - 18))
+                                height: 2
+                                radius: 1
+                                anchors.horizontalCenter: parent.horizontalCenter
+                                anchors.bottom: parent.bottom
+                                anchors.bottomMargin: 1
+                                color: Theme.accent
+                            }
                         }
                     }
 
@@ -528,7 +551,7 @@ ApplicationWindow {
             Button {
                 id: alwaysOnTopButton
                 objectName: "alwaysOnTopButton"
-                implicitHeight: mainHeader.compactHeader ? 24 : 28
+                implicitHeight: mainHeader.compactHeader ? 24 : 30
                 implicitWidth: pinRow.implicitWidth + (mainHeader.compactHeader ? 10 : 12)
                 focusPolicy: Qt.StrongFocus
                 hoverEnabled: true
@@ -553,7 +576,7 @@ ApplicationWindow {
                     Text {
                         text: window.isAlwaysOnTop ? "已置顶" : "置顶"
                         font.family: Theme.family
-                        font.pixelSize: mainHeader.compactHeader ? 10 : 11
+                        font.pixelSize: mainHeader.compactHeader ? 10 : 12
                         font.weight: window.isAlwaysOnTop ? Font.DemiBold : Font.Normal
                         color: window.isAlwaysOnTop ? Theme.accent : (alwaysOnTopButton.hovered ? Theme.ink : Theme.muted)
                         verticalAlignment: Text.AlignVCenter
@@ -579,8 +602,8 @@ ApplicationWindow {
             ToolButton {
                 id: moreToolsButton
                 objectName: "splitLayoutButton"
-                implicitWidth: mainHeader.compactHeader ? 24 : 28
-                implicitHeight: mainHeader.compactHeader ? 24 : 28
+                implicitWidth: mainHeader.compactHeader ? 24 : 30
+                implicitHeight: mainHeader.compactHeader ? 24 : 30
                 Accessible.name: "更多选项与窗口分屏"
                 hoverEnabled: true
                 text: "⋯"
@@ -680,7 +703,9 @@ ApplicationWindow {
 
     Connections {
         target: viewModel
+        ignoreUnknownSignals: true
         function onPageChanged() { window.requestMainFit() }
+        function onBoardAvailableChanged() { window.requestMainFit() }
     }
 
     ConsentDialog {

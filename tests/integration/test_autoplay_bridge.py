@@ -346,40 +346,39 @@ def test_autoplay_bridge_no_double_and_continuous_rematch_with_qml_controls() ->
         root = qml_engine.rootObjects()[0]
         toggle_btn = root.findChild(QObject, "autoplayToggleButton")
         mode_btn = root.findChild(QObject, "autoplayModeMenuButton")
-        mode_item_continuous = root.findChild(QObject, "autoplayModeItem-continuous")
-        mode_item_single = root.findChild(QObject, "autoplayModeItem-single")
-        mode_item_3 = root.findChild(QObject, "autoplayModeItem-count-3")
-        no_double_item = root.findChild(QObject, "autoplayNoDoubleMenuItem")
-        selective_item = root.findChild(QObject, "autoplayDoubleSelectiveMenuItem")
-        assert toggle_btn is not None and mode_btn is not None
-        assert mode_item_continuous is not None and mode_item_single is not None
-        assert mode_item_3 is not None and no_double_item is not None and selective_item is not None
-        assert selective_item.property("checked") is True
-        assert no_double_item.property("checked") is False
-        assert mode_item_continuous.property("checked") is True
+        assistant_page = root.findChild(QObject, "assistantPage")
+        assert toggle_btn is not None and mode_btn is not None and assistant_page is not None
+        # Unified strategy capsule is strictly read-only with no dropdown menu items.
+        assert mode_btn.property("enabled") is False
+        assert str(mode_btn.property("text")) == "持续连打 · 强牌2× · 自动队长"
+        assert root.findChild(QObject, "autoplayModeMenu") is None
+        assert root.findChild(QObject, "autoplayModeItem-continuous") is None
+        assert root.findChild(QObject, "autoplayModeItem-single") is None
+        assert root.findChild(QObject, "autoplayNoDoubleMenuItem") is None
+        assert root.findChild(QObject, "autoplayDoubleSelectiveMenuItem") is None
         assert "持续连打" in str(toggle_btn.property("text"))
 
-        # Switching to 仅本局 and 连打 3 局 updates button label + check state cleanly.
+        # Verify isDualModelActive recognizes danks.v5.dual_native_s1.v1 as well as Blade.
+        vm.apply_status({"model_metadata": {"runtime_contract": "danks.v5.dual_native_s1.v1"}})
+        app.processEvents()
+        assert assistant_page.property("isDualModelActive") is True
+
+        # Even if underlying modes were altered while idle, arm_after_capture() immediately locks
+        # the unified preset (continuous + selective_2x + auto team settlement role).
         session.set_continue_mode("single", 0)
-        app.processEvents()
-        assert mode_item_single.property("checked") is True
-        assert "仅本局" in str(toggle_btn.property("text"))
+        session.set_double_mode("always_no_double")
+        session.set_team_settlement_role("teammate")
+        assert session.arm_after_capture() is True
+        assert session.snapshot["continue_mode"] == "continuous"
+        assert session.snapshot["game_limit"] == 0
+        assert session.snapshot["double_mode"] == "selective_2x"
+        assert session.snapshot["team_settlement_role"] == "auto"
+        session.cancel_pending_arm()
 
-        # Select 连打 3 局 via slot and verify consolidated button label + check state sync.
-        session.set_continue_mode("count", 3)
-        app.processEvents()
-        assert mode_item_3.property("checked") is True
-        assert "连打3局" in str(toggle_btn.property("text"))
-
-        # Toggle no-double menu item via slot and verify sync, then restore default True.
-        session.set_auto_no_double(False)
-        app.processEvents()
-        assert no_double_item.property("checked") is False
-        session.set_auto_no_double(True)
-        app.processEvents()
-        assert no_double_item.property("checked") is True
-
+        # Mutate modes again, then enable AutoPlay via set_enabled(True) -> immediately enforces unified preset!
         session.set_continue_mode("count", 2)
+        session.set_double_mode("manual")
+        session.set_team_settlement_role("captain")
         vm.apply_status({"running": True, "phase": "waiting_start"})
         vm.apply_table_state({
             "session_id": "s1", "game_id": "g1", "state_version": 1,
@@ -389,10 +388,15 @@ def test_autoplay_bridge_no_double_and_continuous_rematch_with_qml_controls() ->
         })
         session.set_enabled(True)
         app.processEvents()
+        assert session.snapshot["continue_mode"] == "continuous"
+        assert session.snapshot["game_limit"] == 0
+        assert session.snapshot["double_mode"] == "selective_2x"
+        assert session.snapshot["team_settlement_role"] == "auto"
         assert mode_btn.property("enabled") is False
+        assert str(mode_btn.property("text")) == "持续连打 · 强牌2× · 自动队长"
         assert "停止自动" in str(toggle_btn.property("text"))
 
-        # Two stable frames during pre-play -> clicks 不加倍 once!
+        # Two stable frames during pre-play (incomplete 1-card hand fails closed under selective_2x) -> clicks 不加倍 once!
         clock_now[0] = max(clock_now[0], time.monotonic())
         rgb = np.zeros((484, 861, 3), dtype=np.uint8)
         source.captured.emit((555, 1, 1, clock_now[0], rgb))
@@ -423,22 +427,29 @@ def test_autoplay_bridge_no_double_and_continuous_rematch_with_qml_controls() ->
         assert _wait_until(lambda: session.snapshot["rematches"] == 1)
         assert clicks[1] == ((100 + 730, 50 + 560),)
 
-        # Game 2 deals, then settles -> hits 2/2 limit and stops cleanly.
+        # Game 2 active -> clicking toggle once arms stop_after_game ("局末停"), then settling stops cleanly!
         clock_now[0] += 1.0
+        vm.apply_status({"running": True, "phase": "ready"})
         vm.apply_table_state({
-            "session_id": "s1", "game_id": "g2", "state_version": 1,
-            "phase": "waiting_start", "level": 3, "my_seat": -1,
-            "first_seat": -1, "current_seat": -1, "seat_confirmed": False,
-            "hand": [encode_card(1, 3, 0)], "remaining": [27, 27, 27, 27], "history": [],
+            "session_id": "s1", "game_id": "g2", "state_version": 2,
+            "phase": "active", "level": 3, "my_seat": 0,
+            "first_seat": 0, "current_seat": 1, "seat_confirmed": True,
+            "hand": [encode_card(1, 3, 0)], "remaining": [10, 10, 10, 10], "history": [],
         })
+        app.processEvents()
+        session.toggle()
+        app.processEvents()
+        assert session.snapshot["enabled"] is True
+        assert session.snapshot["stop_after_game"] is True
+        assert "局末停" in str(toggle_btn.property("text"))
+
         vm.apply_table_state({
             "session_id": "s1", "game_id": "g2", "state_version": 15,
             "phase": "settled", "level": 3, "my_seat": 0,
             "first_seat": 0, "current_seat": -1, "seat_confirmed": True,
             "hand": [], "remaining": [0, 3, 0, 4], "history": [],
         })
-        assert _wait_until(lambda: session.snapshot["phase"] == "completed")
-        assert session.snapshot["enabled"] is False
+        assert _wait_until(lambda: session.snapshot["enabled"] is False)
         assert session.snapshot["games_completed"] == 2
         assert len(clicks) == 2
     finally:
@@ -1464,9 +1475,8 @@ def test_autoplay_lifecycle_single_mode_window_loss_and_reopen_new_hwnd() -> Non
     qml_engine = create_ui(app, vm)
     root = qml_engine.rootObjects()[0]
     try:
-        # 1. Single-game mode plays game 1 and auto-stops cleanly on settlement (no rematch clicks).
+        # 1. Unified continuous mode + mid-game stop_after_game ("局末停") finishes game 1 and auto-stops cleanly on settlement (no rematch clicks).
         vm.apply_status({"running": True, "phase": "ready"})
-        session.set_continue_mode("single", 0)
         vm.apply_table_state({
             "session_id": "s1", "game_id": "g1", "state_version": 2,
             "phase": "active", "level": 2, "my_seat": 0,
@@ -1475,6 +1485,9 @@ def test_autoplay_lifecycle_single_mode_window_loss_and_reopen_new_hwnd() -> Non
         })
         session.set_enabled(True)
         assert session.snapshot["enabled"] is True
+        assert session.snapshot["continue_mode"] == "continuous"
+        session.toggle()
+        assert session.snapshot["stop_after_game"] is True
 
         vm.apply_table_state({
             "session_id": "s1", "game_id": "g1", "state_version": 20,
@@ -1487,7 +1500,7 @@ def test_autoplay_lifecycle_single_mode_window_loss_and_reopen_new_hwnd() -> Non
         assert len(clicks) == 0
         status_txt = root.findChild(QObject, "autoplayStatusText")
         assert status_txt is not None
-        assert "仅本局" in str(status_txt.property("text"))
+        assert "自动停止" in str(status_txt.property("text"))
 
         # 2. User switches to continuous, re-enables, then CLOSES 大掼蛋 -> immediate window_lost pause!
         session.set_continue_mode("continuous", 0)
@@ -1831,20 +1844,16 @@ def test_autoplay_session_selective_2x_and_dry_run_qml_end_to_end() -> None:
     try:
         qml_engine = create_ui(app, vm)
         root = qml_engine.rootObjects()[0]
-        item_always = root.findChild(QObject, "autoplayNoDoubleMenuItem")
-        item_dry = root.findChild(QObject, "autoplayDoubleDryRunMenuItem")
-        item_live = root.findChild(QObject, "autoplayDoubleSelectiveMenuItem")
-        item_manual = root.findChild(QObject, "autoplayDoubleManualMenuItem")
-        assert item_dry is None
-        assert all(x is not None for x in (item_always, item_live, item_manual))
-        assert item_live.property("checked") is True
-        assert item_always.property("checked") is False
+        mode_btn = root.findChild(QObject, "autoplayModeMenuButton")
+        assert mode_btn is not None
+        assert mode_btn.property("enabled") is False
+        assert str(mode_btn.property("text")) == "持续连打 · 强牌2× · 自动队长"
+        assert root.findChild(QObject, "autoplayDoubleDryRunMenuItem") is None
+        assert root.findChild(QObject, "autoplayDoubleSelectiveMenuItem") is None
+        assert root.findChild(QObject, "autoplayNoDoubleMenuItem") is None
+        assert root.findChild(QObject, "autoplayDoubleManualMenuItem") is None
 
-        # 1. Internal dry-run mode on strong hand -> clicks no_double (659+100), emits dry_run_would_double.
-        session.set_double_mode("selective_2x_dry_run")
-        app.processEvents()
-        assert item_always.property("checked") is False and item_live.property("checked") is False
-
+        # 1. Internal engine dry-run mode on strong hand -> clicks no_double (659+100), emits dry_run_would_double.
         vm.apply_status({"running": True, "phase": "waiting_start"})
         vm.apply_table_state({
             "session_id": "s-dbl", "game_id": "g-dry", "state_version": 1,
@@ -1852,7 +1861,11 @@ def test_autoplay_session_selective_2x_and_dry_run_qml_end_to_end() -> None:
             "my_seat": -1, "first_seat": -1, "current_seat": -1, "seat_confirmed": False,
             "hand": strong_27, "remaining": [27, 27, 27, 27], "history": [],
         })
-        session.set_enabled(True)
+        engine.set_double_mode("selective_2x_dry_run")
+        engine.set_enabled(True)
+        session._publish()
+        app.processEvents()
+        assert session.snapshot["double_mode"] == "selective_2x_dry_run"
         rgb = np.zeros((484, 861, 3), dtype=np.uint8)
         clock_now[0] = max(clock_now[0], time.monotonic())
         source.captured.emit((555, 1, 1, clock_now[0], rgb))
@@ -1868,11 +1881,8 @@ def test_autoplay_session_selective_2x_and_dry_run_qml_end_to_end() -> None:
         assert dbl_evs[0]["clicked_double"] is False
         assert dbl_evs[0]["opening_strength"] == 7.45
 
-        # 2. Switch to live selective_2x on new game with strong hand -> clicks left-side 加倍x2!
+        # 2. Re-enabling AutoPlay on new game automatically resets double_mode to live selective_2x -> clicks left-side 加倍x2!
         session.set_enabled(False)
-        session.set_double_mode("selective_2x")
-        app.processEvents()
-        assert item_live.property("checked") is True
         vm.apply_table_state({
             "session_id": "s-dbl", "game_id": "g-live", "state_version": 1,
             "phase": "waiting_start", "exchange_status": "none", "level": 2,
@@ -1880,6 +1890,7 @@ def test_autoplay_session_selective_2x_and_dry_run_qml_end_to_end() -> None:
             "hand": strong_27, "remaining": [27, 27, 27, 27], "history": [],
         })
         session.set_enabled(True)
+        assert session.snapshot["double_mode"] == "selective_2x"
         clock_now[0] = max(clock_now[0] + 0.5, time.monotonic())
         source.captured.emit((555, 1, 3, clock_now[0], rgb))
         time.sleep(0.04)

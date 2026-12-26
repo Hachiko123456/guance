@@ -14,7 +14,9 @@ identity, freshness and whether the settlement is live belong to the caller.
 from __future__ import annotations
 
 import base64
+from collections import deque
 import json
+from threading import Event, Lock
 import zlib
 from dataclasses import dataclass
 from functools import lru_cache
@@ -87,7 +89,19 @@ def _detect_titlebar_height(
     return bar_h if (bar_h - start) >= 12 else 0
 
 
-def _content_box(rgb: np.ndarray) -> Box | None:
+@dataclass(slots=True)
+class _ContentBoxFlight:
+    frame: np.ndarray
+    done: Event
+    box: Box | None = None
+    failed: bool = False
+
+
+_CONTENT_BOX_LOCK = Lock()
+_CONTENT_BOX_CACHE: deque[_ContentBoxFlight] = deque(maxlen=2)
+
+
+def _content_box_uncached(rgb: np.ndarray) -> Box | None:
     if (not isinstance(rgb, np.ndarray) or rgb.dtype != np.uint8 or rgb.ndim != 3
             or rgb.shape[2] != 3 or min(rgb.shape[:2]) < 240):
         return None
@@ -124,6 +138,41 @@ def _content_box(rgb: np.ndarray) -> Box | None:
         if gw >= 480 and 20 < sidebar_w <= int(gw * 0.55) and 0 <= bar_h <= gh * 0.19:
             return right - gw, first + bar_h, right, bottom
     return None
+
+
+def _content_box(rgb: np.ndarray) -> Box | None:
+    if not isinstance(rgb, np.ndarray) or rgb.flags.writeable:
+        return _content_box_uncached(rgb)
+    flight: _ContentBoxFlight | None = None
+    is_leader = False
+    with _CONTENT_BOX_LOCK:
+        for entry in _CONTENT_BOX_CACHE:
+            if entry.frame is rgb:
+                flight = entry
+                break
+        if flight is None:
+            flight = _ContentBoxFlight(frame=rgb, done=Event())
+            _CONTENT_BOX_CACHE.append(flight)
+            is_leader = True
+    if not is_leader:
+        flight.done.wait()
+        if not flight.failed:
+            return flight.box
+        return _content_box_uncached(rgb)
+    try:
+        box = _content_box_uncached(rgb)
+    except BaseException:
+        flight.failed = True
+        with _CONTENT_BOX_LOCK:
+            try:
+                _CONTENT_BOX_CACHE.remove(flight)
+            except ValueError:
+                pass
+        flight.done.set()
+        raise
+    flight.box = box
+    flight.done.set()
+    return box
 
 
 def _region(image: np.ndarray, box: Box) -> np.ndarray:

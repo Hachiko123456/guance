@@ -560,7 +560,15 @@ def test_s1_end_to_end_4p_gate_multi_step_history_and_2enemy_swap_invariance(
     assert res.metadata["fast_table_ok"] is True
     assert res.metadata["route"] == "s1_4p_guard"
     assert res.metadata["search_triggered"] is True
-    assert res.metadata["gate_kind"] in ("safe_vs_risky_feed", "opp_urgent_defense", "feed_and_urgent")
+    assert res.metadata["gate_kind"] in (
+        "safe_vs_risky_feed",
+        "opp_urgent_defense",
+        "feed_and_urgent",
+        "self_sprint",
+        "feed_and_sprint",
+        "urgent_and_sprint",
+        "feed_urgent_and_sprint",
+    )
     assert res.metadata["rollouts"] > 0
     assert res.metadata["ort_calls"] >= 2
     assert res.metadata["use_shared_model"] is True
@@ -885,3 +893,571 @@ def test_s1_tight_hard_fuse_packaging_metadata_and_controller_budget(
         assert ctrl._advice_budget_seconds(obs_lead) == 7.3
     finally:
         ctrl.close()
+
+
+def _card_rank_idx_for_explicit(cid: int) -> int:
+    if cid == 52:
+        return 13
+    if cid == 53:
+        return 14
+    return int(cid) % 13
+
+
+def _build_midgame_free_lead_table(
+    cpp: Any,
+    my_cards: list[str],
+    rel_pc: tuple[int, int, int, int],
+    *,
+    level: str = "T",
+    seed: int = 101,
+) -> tuple[Any, Any]:
+    """Build a 100% conserved midgame FastTable on seat 0 free lead with exact `my_cards` & `rel_pc`."""
+    rng = np.random.default_rng(seed)
+    lvl_idx = v5_schema.level_to_idx(level)
+
+    def _card_str(cid: int) -> int:
+        if cid == 53:
+            return 100
+        if cid == 52:
+            return 99
+        r = cid % 13
+        if r == lvl_idx:
+            return 90
+        return r if r < lvl_idx else r - 1
+
+    my_54 = np.zeros(54, dtype=np.uint8)
+    for c in my_cards:
+        my_54[v5_schema.CARD_TO_IDX[c]] += 1
+    rem_pool = np.full(54, 2, dtype=np.int32) - my_54.astype(np.int32)
+    flat = list(np.repeat(np.arange(54, dtype=np.int32), rem_pool))
+    rng.shuffle(flat)
+    n0, n1, n2, n3 = rel_pc
+    assert int(my_54.sum()) == n0
+    pt_cards = flat[:n2]
+    nx_cards = flat[n2 : n2 + n1]
+    pv_cards = flat[n2 + n1 : n2 + n1 + n3]
+    played_pool = sorted(flat[n2 + n1 + n3 :], key=_card_str)
+    p1_n, p3_n, p2_n, p0_n = 27 - n1, 27 - n3, 27 - n2, 27 - n0
+    s1_play = played_pool[:p1_n]
+    s3_play = played_pool[p1_n : p1_n + p3_n]
+    s2_play = played_pool[p1_n + p3_n : p1_n + p3_n + p2_n]
+    s0_play = played_pool[p1_n + p3_n + p2_n :]
+    assert len(s0_play) == p0_n
+
+    my_list = list(np.repeat(np.arange(54, dtype=np.int32), my_54))
+    dealt = np.zeros((4, 27), dtype=np.uint8)
+    dealt[0] = np.asarray(my_list + s0_play, dtype=np.uint8)
+    dealt[1] = np.asarray(nx_cards + s1_play, dtype=np.uint8)
+    dealt[2] = np.asarray(pt_cards + s2_play, dtype=np.uint8)
+    dealt[3] = np.asarray(pv_cards + s3_play, dtype=np.uint8)
+
+    t = cpp.FastTable(512)
+    t.reset_from_hands(lvl_idx, 1, dealt, 0)
+    hist_steps: list[tuple[int, int, list[int]]] = []
+
+    def _do_single(s: int, cid: int) -> None:
+        assert int(t.current_seat) == s
+        rk = _card_rank_idx_for_explicit(cid)
+        t.step_explicit_cards(1, rk, [int(cid)], False)
+        hist_steps.append((1, rk, [int(cid)]))
+
+    def _do_pass(s: int) -> None:
+        assert int(t.current_seat) == s
+        t.step_explicit_cards(0, v5_schema.PASS_RANK_IDX, [], False)
+        hist_steps.append((0, v5_schema.PASS_RANK_IDX, []))
+
+    def _finish_trick() -> None:
+        while not (bool(t.is_free_lead) or int(t.trick_kind) == 0):
+            _do_pass(int(t.current_seat))
+
+    for cid in s1_play[:-1]:
+        _do_single(1, cid)
+        _finish_trick()
+    _do_single(1, s1_play[-1])
+    _do_pass(2)
+    _do_single(3, s3_play[-1])
+    _finish_trick()
+
+    for cid in s3_play[1:-1]:
+        _do_single(3, cid)
+        _finish_trick()
+    _do_single(3, s3_play[0])
+    _do_pass(0)
+    _do_pass(1)
+    _do_single(2, s2_play[-1])
+    _finish_trick()
+
+    if n2 == 0:
+        for cid in s2_play[:-1]:
+            _do_single(2, cid)
+            _finish_trick()
+        for cid in s0_play:
+            _do_single(0, cid)
+            _finish_trick()
+    else:
+        for cid in s2_play[1:-1]:
+            _do_single(2, cid)
+            _finish_trick()
+        _do_single(2, s2_play[0])
+        _do_pass(3)
+        _do_single(0, s0_play[-1])
+        _finish_trick()
+        for cid in s0_play[:-1]:
+            _do_single(0, cid)
+            _finish_trick()
+
+    t.refresh_legal_actions()
+    assert int(t.current_seat) == 0
+    assert bool(t.is_free_lead) or int(t.trick_kind) == 0
+    assert tuple(int(x) for x in t.public_counts) == rel_pc
+    ctx = build_public_root_context_from_reconstructed_table(cpp, t, hist_steps)
+    return t, ctx
+
+
+def _build_midgame_partner_pair_aa_table(
+    cpp: Any,
+    my_cards: list[str],
+    pt_rem_cards: list[str],
+    rel_pc: tuple[int, int, int, int],
+    *,
+    level: str = "2",
+    seed: int = 101,
+) -> tuple[Any, Any]:
+    """Build a conserved midgame FastTable where partner (seat 2) leads Pair AA and seat 0 acts."""
+    rng = np.random.default_rng(seed)
+    lvl_idx = v5_schema.level_to_idx(level)
+
+    def _card_str(cid: int) -> int:
+        if cid == 53:
+            return 100
+        if cid == 52:
+            return 99
+        r = cid % 13
+        if r == lvl_idx:
+            return 90
+        return r if r < lvl_idx else r - 1
+
+    pair_aa = [v5_schema.CARD_TO_IDX["SA"], v5_schema.CARD_TO_IDX["HA"]]
+    my_ids = [v5_schema.CARD_TO_IDX[c] for c in my_cards]
+    pt_rem_ids = [v5_schema.CARD_TO_IDX[c] for c in pt_rem_cards]
+    used = np.zeros(54, dtype=np.int32)
+    for c in my_ids + pt_rem_ids + pair_aa:
+        used[c] += 1
+    rem_pool = np.full(54, 2, dtype=np.int32) - used
+    assert int(rem_pool.min()) >= 0
+    flat = list(np.repeat(np.arange(54, dtype=np.int32), rem_pool))
+    rng.shuffle(flat)
+    n0, n1, n2, n3 = rel_pc
+    assert len(my_ids) == n0 and len(pt_rem_ids) == n2
+    nx_cards = flat[:n1]
+    pv_cards = flat[n1 : n1 + n3]
+    played_pool = sorted(flat[n1 + n3 :], key=_card_str)
+    p1_n, p3_n, p0_n, p2_n = 27 - n1, 27 - n3, 27 - n0, 27 - n2 - 2
+    s1_play = played_pool[:p1_n]
+    s3_play = played_pool[p1_n : p1_n + p3_n]
+    s0_play = played_pool[p1_n + p3_n : p1_n + p3_n + p0_n]
+    s2_play = played_pool[p1_n + p3_n + p0_n :]
+    assert len(s2_play) == p2_n
+
+    dealt = np.zeros((4, 27), dtype=np.uint8)
+    dealt[0] = np.asarray(my_ids + s0_play, dtype=np.uint8)
+    dealt[1] = np.asarray(nx_cards + s1_play, dtype=np.uint8)
+    dealt[2] = np.asarray(pt_rem_ids + pair_aa + s2_play, dtype=np.uint8)
+    dealt[3] = np.asarray(pv_cards + s3_play, dtype=np.uint8)
+
+    t = cpp.FastTable(512)
+    t.reset_from_hands(lvl_idx, 1, dealt, 0)
+    hist_steps: list[tuple[int, int, list[int]]] = []
+
+    def _do_single(s: int, cid: int) -> None:
+        assert int(t.current_seat) == s
+        rk = _card_rank_idx_for_explicit(cid)
+        t.step_explicit_cards(1, rk, [int(cid)], False)
+        hist_steps.append((1, rk, [int(cid)]))
+
+    def _do_pass(s: int) -> None:
+        assert int(t.current_seat) == s
+        t.step_explicit_cards(0, v5_schema.PASS_RANK_IDX, [], False)
+        hist_steps.append((0, v5_schema.PASS_RANK_IDX, []))
+
+    def _finish_trick() -> None:
+        while not (bool(t.is_free_lead) or int(t.trick_kind) == 0):
+            _do_pass(int(t.current_seat))
+
+    for cid in s1_play[:-1]:
+        _do_single(1, cid)
+        _finish_trick()
+    _do_single(1, s1_play[-1])
+    _do_pass(2)
+    _do_single(3, s3_play[-1])
+    _finish_trick()
+
+    for cid in s3_play[1:-1]:
+        _do_single(3, cid)
+        _finish_trick()
+    _do_single(3, s3_play[0])
+    _do_single(0, s0_play[-1])
+    _finish_trick()
+
+    for cid in s0_play[1:-1]:
+        _do_single(0, cid)
+        _finish_trick()
+    _do_single(0, s0_play[0])
+    _do_pass(1)
+    _do_single(2, s2_play[-1])
+    _finish_trick()
+
+    for cid in s2_play[:-1]:
+        _do_single(2, cid)
+        _finish_trick()
+
+    assert int(t.current_seat) == 2
+    t.step_explicit_cards(2, v5_schema.ACE_RANK_IDX, pair_aa, False)
+    hist_steps.append((2, v5_schema.ACE_RANK_IDX, list(pair_aa)))
+    _do_pass(3)
+    t.refresh_legal_actions()
+    assert int(t.current_seat) == 0
+    assert ((int(t.trick_greater_pos) - 0) % 4) == 2
+    assert tuple(int(x) for x in t.public_counts) == rel_pc
+    ctx = build_public_root_context_from_reconstructed_table(cpp, t, hist_steps)
+    return t, ctx
+
+
+def test_s1_sprint_gate_candidate_floor_and_tempo_dominance_unit() -> None:
+    """Unit tests for general sprint gate, 1T finish candidate floor, 36-wave default, and partner protection."""
+    from guance.infrastructure.model.danks_v5.vendor.s1_engine import OrtDualNativeS1Engine
+    from guance.infrastructure.model.danks_v5.vendor.s1_guard import (
+        select_4p_guard_k4_candidates,
+        select_structured_wide_candidates,
+    )
+
+    # 1. Default 4P rollout wave cap raised from 22 -> 36
+    dummy_eng = OrtDualNativeS1Engine(session=None, cpp_mod=None, q15m_mod=None)
+    assert dummy_eng.max_rollout_nn_waves_4p == 36
+
+    # 2. check_4p_selective_guard_trigger preserves legacy non-sprint kinds & enables sprint gate (incl. pt_c==0)
+    pv3_plain = np.zeros((6, 28), dtype=np.float32)
+    pv3_feed = np.zeros((6, 28), dtype=np.float32)
+    pv3_feed[1, 16] = 1.0
+
+    g_none = check_4p_selective_guard_trigger((12, 15, 14, 13), 6, pv3_plain)
+    assert not g_none.triggered and not g_none.is_sprint_gate and g_none.gate_kind == "none"
+
+    g_feed = check_4p_selective_guard_trigger((12, 15, 4, 13), 6, pv3_feed)
+    assert g_feed.triggered and not g_feed.is_sprint_gate and g_feed.gate_kind == "safe_vs_risky_feed"
+
+    g_urg = check_4p_selective_guard_trigger((12, 5, 14, 13), 6, pv3_plain)
+    assert g_urg.triggered and not g_urg.is_sprint_gate and g_urg.gate_kind == "opp_urgent_defense"
+
+    g_fu = check_4p_selective_guard_trigger((12, 5, 4, 13), 6, pv3_feed)
+    assert g_fu.triggered and not g_fu.is_sprint_gate and g_fu.gate_kind == "feed_and_urgent"
+
+    # Self-sprint in 4P (5, 20, 10, 13) AND in 1v2 double-up sprint (5, 15, 0, 14) with pt_c == 0!
+    g_sp4 = check_4p_selective_guard_trigger((5, 20, 10, 13), 6, pv3_plain)
+    assert g_sp4.triggered and g_sp4.is_4p and g_sp4.is_sprint_gate and g_sp4.gate_kind == "self_sprint"
+
+    g_sp1v2 = check_4p_selective_guard_trigger((5, 15, 0, 14), 6, pv3_plain)
+    assert g_sp1v2.triggered and g_sp1v2.is_4p and g_sp1v2.is_sprint_gate and g_sp1v2.gate_kind == "self_sprint"
+
+    g_sp_urg = check_4p_selective_guard_trigger((5, 4, 10, 13), 6, pv3_plain)
+    assert g_sp_urg.triggered and g_sp_urg.is_sprint_gate and g_sp_urg.gate_kind == "urgent_and_sprint"
+
+    g_sp_feed = check_4p_selective_guard_trigger((5, 15, 4, 13), 6, pv3_feed)
+    assert g_sp_feed.triggered and g_sp_feed.is_sprint_gate and g_sp_feed.gate_kind == "feed_and_sprint"
+
+    g_sp_all = check_4p_selective_guard_trigger((5, 4, 4, 13), 6, pv3_feed)
+    assert g_sp_all.triggered and g_sp_all.is_sprint_gate and g_sp_all.gate_kind == "feed_urgent_and_sprint"
+
+    # 3P state is NOT 4P
+    g_3p = check_4p_selective_guard_trigger((5, 15, 10, 0), 6, pv3_plain)
+    assert not g_3p.is_4p and not g_3p.triggered and not g_3p.is_sprint_gate
+
+    # 3. 1T-finish candidate floor in BOTH 4P K=4 and 3P K=8 selectors (keeping index 0 == B05 top-1)
+    na = 12
+    scores = np.linspace(10.0, -1.0, na, dtype=np.float32)  # idx 0 is top-1; idx 10 is near bottom
+    meta = np.zeros((na, 3), dtype=np.int32)
+    meta[:, 0] = v5_schema.KIND_SINGLE_IDX
+    meta[:, 2] = 1
+    meta[0, 0] = v5_schema.KIND_SINGLE_IDX
+    meta[10, 0] = v5_schema.KIND_BOMB_IDX
+    meta[10, 2] = 5  # 1T finish 5-card bomb ranked #11 by B05
+    pv3_a = np.zeros((na, 28), dtype=np.float32)
+    pv3_a[10, 12] = 1.0  # pv3_a[:, 12] marks 1T finish
+
+    cands_4p = select_4p_guard_k4_candidates(scores, meta, pv3_a, k_max=4)
+    assert cands_4p[0] == 0
+    assert 10 in cands_4p
+
+    cands_3p = select_structured_wide_candidates(scores, meta, pv3_a, k_target=8)
+    assert cands_3p[0] == 0
+    assert 10 in cands_3p
+
+    # Also verify fallback via `my_cards_rem` when pv3_a[:, 12] is 0
+    pv3_zero = np.zeros((na, 28), dtype=np.float32)
+    cands_4p_rem = select_4p_guard_k4_candidates(scores, meta, pv3_zero, k_max=4, my_cards_rem=5)
+    assert cands_4p_rem[0] == 0 and 10 in cands_4p_rem
+    cands_3p_rem = select_structured_wide_candidates(scores, meta, pv3_zero, k_target=8, my_cards_rem=5)
+    assert cands_3p_rem[0] == 0 and 10 in cands_3p_rem
+
+    # 4. Deterministic 4P CRN zero-downside tempo dominance + 3P/4P partner-holder protection
+    class _FakeTable:
+        def __init__(self, *, is_free: bool, greater_pos: int, counts: tuple[int, int, int, int], meta_arr: np.ndarray):
+            self.current_seat = 0
+            self.done = False
+            self.is_free_lead = is_free
+            self.trick_kind = 0 if is_free else 2
+            self.trick_size = 0 if is_free else 2
+            self.trick_greater_pos = greater_pos
+            self.public_counts = list(counts)
+            self.step_count = 0
+            self._meta = meta_arr
+            self.num_legal_actions = int(meta_arr.shape[0])
+
+        def legal_actions_arrays(self):
+            return self._meta, np.zeros((1,), dtype=np.uint8), np.zeros((self._meta.shape[0] + 1,), dtype=np.int32)
+
+        def clone(self):
+            return self
+
+        def step(self, _a: int):
+            pass
+
+        def played_by_seat(self):
+            return np.zeros((4, 54), dtype=np.uint8)
+
+    class _StubEngine(OrtDualNativeS1Engine):
+        def __init__(self, scores_arr, pv3_arr, rollout_res):
+            super().__init__(session=None, cpp_mod=None, q15m_mod=None, m_worlds_4p=6, k_root_4p=2, k_root_3p=2)
+            self._scores = np.asarray(scores_arr, dtype=np.float32)
+            self._pv3 = np.asarray(pv3_arr, dtype=np.float32)
+            self._rres = rollout_res
+
+        def infer_tables(self, tables, *, return_m2=False, return_pv3=False):
+            return {
+                "scores": [self._scores],
+                "q_ev": [np.zeros_like(self._scores)],
+                "actions": np.asarray([int(np.argmax(self._scores))], dtype=np.int32),
+                "pv3_a": [self._pv3],
+                "m2_owner_probs_54": [np.full((54, 2), 0.5, dtype=np.float32)],
+                "m2_threat_probs_14": [np.zeros((14,), dtype=np.float32)],
+            }
+
+        def _rollout_branches_with_fuse(self, branch_tbls, actor_seat, **kwargs):
+            return self._rres
+
+    import guance.infrastructure.model.danks_v5.vendor.s1_engine as s1_eng_mod
+
+    orig_sampler = s1_eng_mod.sample_w_m2_struct_worlds
+    orig_seed_fn = s1_eng_mod._derive_public_world_seed
+    try:
+        s1_eng_mod._derive_public_world_seed = lambda *a, **kw: 12345
+        # Case 4A: Free-lead 4P sprint -> B05 prefers Single (idx 0), 1T-finish 5-Bomb (idx 1) ties raw=+4
+        # across all 6 worlds with strictly faster tempo -> MUST switch to idx 1!
+        meta_fl = np.array([[v5_schema.KIND_SINGLE_IDX, 8, 1], [v5_schema.KIND_BOMB_IDX, 12, 5]], dtype=np.int32)
+        pv3_fl = np.zeros((2, 28), dtype=np.float32)
+        pv3_fl[1, 12] = 1.0
+        tbl_fl = _FakeTable(is_free=True, greater_pos=-1, counts=(5, 20, 10, 13), meta_arr=meta_fl)
+        s1_eng_mod.sample_w_m2_struct_worlds = lambda *a, **kw: {"tables": [tbl_fl] * 6}
+        r_tie_faster = {
+            "payoffs": [4.0] * 6 + [4.0] * 6,
+            "raw_payoffs": [4.0] * 6 + [4.0] * 6,
+            "tempo_payoffs": [3.980] * 6 + [3.996] * 6,
+            "all_evaluated": True,
+            "ort_calls": 4,
+            "waves": 4,
+            "truncated_count": 0,
+            "soft_fuse_tripped": False,
+            "hard_fuse_tripped": False,
+            "wave_cap_tripped": False,
+        }
+        eng_fl = _StubEngine([2.0, 0.5], pv3_fl, r_tie_faster)
+        dec_fl = eng_fl.decide_fast_table(tbl_fl, pub_ctx=object())
+        assert dec_fl.route == "s1_4p_guard" and dec_fl.gate_kind == "self_sprint"
+        assert dec_fl.b05_top1_idx == 0 and dec_fl.action_idx == 1 and dec_fl.search_overridden is True
+
+        # Case 4B: If 1T-finish loses raw payoff in EVEN ONE world -> MUST NOT override!
+        r_one_downside = dict(r_tie_faster)
+        r_one_downside["raw_payoffs"] = [4.0] * 6 + [2.0, 4.0, 4.0, 4.0, 4.0, 4.0]
+        r_one_downside["tempo_payoffs"] = [3.980] * 6 + [1.996, 3.996, 3.996, 3.996, 3.996, 3.996]
+        dec_down = _StubEngine([2.0, 0.5], pv3_fl, r_one_downside).decide_fast_table(tbl_fl, pub_ctx=object())
+        assert dec_down.action_idx == 0 and dec_down.search_overridden is False
+
+        # Case 4C: Partner holds lead (greater_pos=2 -> holder_rel==2), B05 prefers PASS (idx 0),
+        # 5-card StraightFlush (idx 1) ties raw=+4 with faster self_done_wave -> MUST KEEP PASS (4P AND 3P)!
+        meta_pt = np.array(
+            [[v5_schema.KIND_PASS_IDX, 15, 0], [v5_schema.KIND_STRAIGHT_FLUSH_IDX, 7, 5]], dtype=np.int32
+        )
+        pv3_pt = np.zeros((2, 28), dtype=np.float32)
+        pv3_pt[1, 12] = 1.0
+        tbl_pt_4p = _FakeTable(is_free=False, greater_pos=2, counts=(5, 12, 2, 10), meta_arr=meta_pt)
+        s1_eng_mod.sample_w_m2_struct_worlds = lambda *a, **kw: {"tables": [tbl_pt_4p] * 6}
+        dec_pt_4p = _StubEngine([2.0, 0.5], pv3_pt, r_tie_faster).decide_fast_table(tbl_pt_4p, pub_ctx=object())
+        assert dec_pt_4p.action_idx == 0 and dec_pt_4p.search_overridden is False
+
+        # 3P exact endgame: partner holds lead, B05 prefers PASS, StraightFlush ties raw=+4 -> MUST KEEP PASS!
+        tbl_pt_3p = _FakeTable(is_free=False, greater_pos=2, counts=(5, 12, 2, 0), meta_arr=meta_pt)
+        r_3p_tie = {
+            "payoffs": [4.0, 4.0],
+            "raw_payoffs": [4.0, 4.0],
+            "tempo_payoffs": [3.980, 3.996],
+            "all_evaluated": True,
+            "ort_calls": 2,
+            "waves": 2,
+            "truncated_count": 0,
+            "soft_fuse_tripped": False,
+            "hard_fuse_tripped": False,
+            "wave_cap_tripped": False,
+        }
+        dec_pt_3p = _StubEngine([2.0, 0.5], pv3_pt, r_3p_tie).decide_fast_table(tbl_pt_3p)
+        assert dec_pt_3p.route == "s1_3p_rolling_1ply"
+        assert dec_pt_3p.action_idx == 0 and dec_pt_3p.search_overridden is False
+
+        # 3P exact endgame: free lead (partner NOT holding), tied raw=+4 -> picks faster tempo idx 1!
+        tbl_fl_3p = _FakeTable(is_free=True, greater_pos=-1, counts=(5, 12, 2, 0), meta_arr=meta_fl)
+        dec_fl_3p = _StubEngine([2.0, 0.5], pv3_fl, r_3p_tie).decide_fast_table(tbl_fl_3p)
+        assert dec_fl_3p.route == "s1_3p_rolling_1ply"
+        assert dec_fl_3p.action_idx == 1 and dec_fl_3p.search_overridden is True
+    finally:
+        s1_eng_mod.sample_w_m2_struct_worlds = orig_sampler
+        s1_eng_mod._derive_public_world_seed = orig_seed_fn
+
+
+def test_s1_live_sprint_5bomb_positive_and_partner_pair_aa_protection(
+    loaded_s1_advisor: DanksV5Advisor,
+) -> None:
+    """Real ONNX + dual-.pyd empirical verification of sprint 5-bomb positive cases & partner Pair AA protection."""
+    cpp = loaded_s1_advisor._loaded._native_mod
+    if cpp is None or loaded_s1_advisor._loaded._q15m_mod is None:
+        pytest.skip("both local C++20 native extensions required")
+    engine = loaded_s1_advisor._loaded.engine
+
+    def _act_desc(tbl: Any, idx: int) -> tuple[str, list[str]]:
+        meta, cf, co = tbl.legal_actions_arrays()
+        kind = v5_schema.ACTION_KINDS[int(meta[idx, 0])]
+        lo, hi = int(co[idx]), int(co[idx + 1])
+        cards = [v5_schema.IDX_TO_CARD[int(cf[j])] for j in range(lo, hi)]
+        return kind, cards
+
+    # 1. Positive case A: free-lead level="T", my_hand=["HT","HA","HA","CA","DA"], rel_pc=(5, 20, 10, 13)
+    tbl_4p, ctx_4p = _build_midgame_free_lead_table(
+        cpp, ["HT", "HA", "HA", "CA", "DA"], (5, 20, 10, 13), level="T", seed=101
+    )
+    out_4p = engine.infer_tables([tbl_4p], return_m2=False, return_pv3=True)
+    gate_4p = check_4p_selective_guard_trigger((5, 20, 10, 13), int(tbl_4p.num_legal_actions), out_4p["pv3_a"][0])
+    assert gate_4p.triggered is True and gate_4p.is_4p is True and gate_4p.is_sprint_gate is True
+    assert gate_4p.gate_kind == "self_sprint"
+    dec_4p = engine.decide_fast_table(tbl_4p, pub_ctx=ctx_4p, soft_fuse_ms=5000.0, hard_fuse_ms=6000.0)
+    assert dec_4p.route == "s1_4p_guard" and dec_4p.gate_kind == "self_sprint"
+    kind_4p, cards_4p = _act_desc(tbl_4p, dec_4p.action_idx)
+    assert kind_4p == "Bomb" and len(cards_4p) == 5, f"expected 5-Bomb(AAAAA), got {kind_4p}({cards_4p})"
+
+    # 2. Positive case B: 1v2 double-up sprint (pt_c=0), rel_pc=(5, 15, 0, 14), free_lead=True
+    tbl_1v2, ctx_1v2 = _build_midgame_free_lead_table(
+        cpp, ["HT", "HA", "HA", "CA", "DA"], (5, 15, 0, 14), level="T", seed=202
+    )
+    out_1v2 = engine.infer_tables([tbl_1v2], return_m2=False, return_pv3=True)
+    gate_1v2 = check_4p_selective_guard_trigger((5, 15, 0, 14), int(tbl_1v2.num_legal_actions), out_1v2["pv3_a"][0])
+    assert gate_1v2.triggered is True and gate_1v2.is_4p is True and gate_1v2.is_sprint_gate is True
+    assert gate_1v2.gate_kind == "self_sprint"
+    dec_1v2 = engine.decide_fast_table(tbl_1v2, pub_ctx=ctx_1v2, soft_fuse_ms=5000.0, hard_fuse_ms=6000.0)
+    assert dec_1v2.route == "s1_4p_guard" and dec_1v2.gate_kind == "self_sprint"
+    kind_1v2, cards_1v2 = _act_desc(tbl_1v2, dec_1v2.action_idx)
+    assert kind_1v2 == "Bomb" and len(cards_1v2) == 5, f"expected 5-Bomb(AAAAA), got {kind_1v2}({cards_1v2})"
+
+    # 3. Negative protection case: partner leads Pair AA (holder_rel==2), self holds 5-card StraightFlush
+    tbl_pt, ctx_pt = _build_midgame_partner_pair_aa_table(
+        cpp, ["S5", "S6", "S7", "S8", "S9"], ["RJ", "RJ"], (5, 12, 2, 10), level="2", seed=101
+    )
+    dec_pt = engine.decide_fast_table(tbl_pt, pub_ctx=ctx_pt, soft_fuse_ms=5000.0, hard_fuse_ms=6000.0)
+    assert dec_pt.route == "s1_4p_guard"
+    b05_kind_pt, _ = _act_desc(tbl_pt, dec_pt.b05_top1_idx)
+    chosen_kind_pt, chosen_cards_pt = _act_desc(tbl_pt, dec_pt.action_idx)
+    assert b05_kind_pt == "PASS"
+    assert chosen_kind_pt == "PASS", f"must not bomb leading partner, got {chosen_kind_pt}({chosen_cards_pt})"
+
+
+def test_s1_single_pass_replay_diag_matches_reconstructed_table_bit_for_bit(
+    loaded_s1_advisor: DanksV5Advisor,
+    sampled_real_states,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify O(1) single-pass `build_public_root_context_from_replay_diag` matches legacy second-pass
+    replay 100% field-by-field and eliminates the redundant probe FastTable in `decide_turn`."""
+    from guance.infrastructure.model.danks_v5.adapter import prepare_v5_dual_turn, validate_danks_history_provenance
+    from guance.infrastructure.model.danks_v5.vendor import s1_engine as s1_eng_mod
+    from guance.infrastructure.model.danks_v5.vendor.blade_math import reconstruct_midgame_fast_table
+    from guance.infrastructure.model.danks_v5.vendor.s1_engine import (
+        build_public_root_context_from_reconstructed_table,
+        build_public_root_context_from_replay_diag,
+    )
+
+    cpp = loaded_s1_advisor._loaded._native_mod
+    if cpp is None or loaded_s1_advisor._loaded._q15m_mod is None:
+        pytest.skip("both local C++20 native extensions required")
+
+    for tag in ("early", "gate_4p", "endgame_3p"):
+        tbl, hist = sampled_real_states[tag]
+        view, facts, _partner_wire = _build_view_and_partner_from_played_table(
+            tbl=tbl, history_records=hist, game_id=f"s1_single_pass_{tag}", deal_ts=time.time()
+        )
+        replay = validate_danks_history_provenance(view, facts)
+        target_decl = facts.current_winning_declaration.declaration if not view.free_lead else None
+        dual_turn = prepare_v5_dual_turn(view, target_decl, facts, replay)
+        hands_now = tbl.hands_54()
+        my_cw = dual_turn.my_seat_cw
+        ft_diag: dict[str, Any] = {}
+        recon = reconstruct_midgame_fast_table(
+            fast_table_cls=cpp.FastTable,
+            my_seat=my_cw,
+            level=dual_turn.level_label,
+            my_hand_54=hands_now[my_cw].astype(np.int16),
+            partner_hand_54=hands_now[(my_cw + 2) % 4].astype(np.int16),
+            public_counts_rel=dual_turn.public_counts_rel,
+            played_by_rel_seat=dual_turn.played_rel_4x54,
+            history_events=dual_turn.history_events,
+            current_kind=dual_turn.current_kind,
+            current_rank=dual_turn.current_rank,
+            current_size=dual_turn.current_size,
+            local_first_seat=dual_turn.first_seat_cw,
+            diag_out=ft_diag,
+        )
+        assert recon is not None
+        assert "pass_events_raw" in ft_diag
+        ctx_fast = build_public_root_context_from_replay_diag(
+            recon, ft_diag["history_steps"], ft_diag["pass_events_raw"]
+        )
+        ctx_ref = build_public_root_context_from_reconstructed_table(
+            cpp, recon, ft_diag["history_steps"]
+        )
+        if tag == "gate_4p":
+            assert len(ctx_fast.enemy_pass_events) >= 1
+        assert ctx_fast.actor_seat == ctx_ref.actor_seat
+        assert ctx_fast.lvl_idx == ctx_ref.lvl_idx
+        assert ctx_fast.first_player == ctx_ref.first_player
+        assert np.array_equal(ctx_fast.my_hand_54, ctx_ref.my_hand_54)
+        assert np.array_equal(ctx_fast.partner_hand_54, ctx_ref.partner_hand_54)
+        assert np.array_equal(ctx_fast.played_by_seat_54, ctx_ref.played_by_seat_54)
+        assert np.array_equal(ctx_fast.enemy_unseen_54, ctx_ref.enemy_unseen_54)
+        assert ctx_fast.next_c == ctx_ref.next_c
+        assert ctx_fast.prev_c == ctx_ref.prev_c
+        assert ctx_fast.legal_hash64 == ctx_ref.legal_hash64
+        assert ctx_fast.history_steps == ctx_ref.history_steps
+        assert ctx_fast.enemy_pass_events == ctx_ref.enemy_pass_events
+
+    # Prove live `recommend` -> `decide_turn` takes the O(1) single-pass path and never invokes
+    # the legacy second-pass `build_public_root_context_from_reconstructed_table`.
+    tbl_g, hist_g = sampled_real_states["gate_4p"]
+    view_g, facts_g, partner_g = _build_view_and_partner_from_played_table(
+        tbl=tbl_g, history_records=hist_g, game_id="s1_no_double_replay", deal_ts=time.time()
+    )
+
+    def _forbid_second_replay(*_args, **_kwargs):
+        raise AssertionError("decide_turn should not call legacy second-pass replay when pass_events_raw exists")
+
+    monkeypatch.setattr(s1_eng_mod, "build_public_root_context_from_reconstructed_table", _forbid_second_replay)
+    res = loaded_s1_advisor.recommend(
+        view_g, "req-s1-single-pass", declared_facts=facts_g, partner_eval_obs=partner_g
+    )
+    validate_advice_for_view(view_g, res, declared_facts=facts_g)
+    assert res.metadata["fast_table_ok"] is True
+    assert res.metadata["route"] == "s1_4p_guard"

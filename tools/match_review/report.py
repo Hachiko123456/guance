@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from .analyzer import classify_partner_obs_mode
 from .models import (
     DIMENSIONS,
     RULES_VERSION,
@@ -24,7 +25,12 @@ def _infer_layer_attribution(dec: Mapping[str, Any], dim: str) -> tuple[str, str
     """Attribute a verified recurring tactical issue to L0 Execution / L1 Blade Cands / L2 Search / L3 Base Policy."""
     exec_st = str(dec.get("execution_status") or "matched_top1")
     meta = dec.get("decision_meta") or {}
-    if dim == "D12" or exec_st != "matched_top1" or meta.get("partner_reconciled") is False:
+    obs_mode = str(dec.get("partner_obs_mode") or "")
+    _, meta_sync_fail = classify_partner_obs_mode(
+        meta,
+        game_is_paired=(obs_mode == "shared_unreconciled"),
+    )
+    if dim == "D12" or exec_st != "matched_top1" or obs_mode == "shared_unreconciled" or meta_sync_fail:
         return ("L0_EXECUTION_OR_SYNC", "先修复采集/执行/同步/托管隔离问题，严禁归咎策略网络")
     if meta.get("fuse_tripped"):
         return ("L2_BLADE_FUSE_TIMEOUT", "Blade 搜索触发超时熔断回退，需核查 CPU/GPU 预算与剪枝")

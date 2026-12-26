@@ -15,15 +15,17 @@ Item {
     property bool historyExpanded: false
 
     readonly property bool stackedWindow: viewModel.splitLayout === "stacked"
-    readonly property bool tight: stackedWindow
-        ? (height < bodyFont.height * 34)
-        : ((Window.window && Window.window.mainSizeMode === "fit")
-           ? false
-           : (height < bodyFont.height * (width < 480 ? 41 : 36)))
+    readonly property bool tight: !viewModel.boardAvailable
+        ? false
+        : (stackedWindow
+           ? (height < bodyFont.height * 34)
+           : ((Window.window && Window.window.mainSizeMode === "fit")
+              ? false
+              : (height < bodyFont.height * (width < 480 ? 41 : 36))))
     readonly property int spacingUnit: Math.max(tight ? 2 : 5, Math.min(6, Math.floor(Math.min(width / 80, height / 84))))
     readonly property int panelPadding: tight ? 3 : (height >= 720 && !showPartnerHand ? 9 : 7)
     readonly property int desiredContentHeight: Math.ceil(
-        header.implicitHeight + (tight ? 2 : spacingUnit) + content.implicitHeight
+        header.implicitHeight + (!viewModel.boardAvailable ? 12 : (tight ? 2 : spacingUnit)) + content.implicitHeight
     )
     readonly property bool hasHand: (viewModel.displayHandCards || []).length > 0
     readonly property var peerSyncData: (viewModel && viewModel.peerSync) ? viewModel.peerSync : ({})
@@ -42,7 +44,9 @@ Item {
     readonly property bool showPartnerHand: !!(viewModel && viewModel.boardAvailable && !viewModel.demoMode && partnerHandMeta && partnerHandMeta.visible)
     readonly property bool isDualModelActive: {
         const meta = (viewModel && viewModel.modelMetadata) ? viewModel.modelMetadata : ({})
-        return String(meta.runtime_contract || "") === "danks.v5.dual_shared_blade.v1"
+        const contract = String(meta.runtime_contract || "")
+        return contract === "danks.v5.dual_shared_blade.v1"
+            || contract === "danks.v5.dual_native_s1.v1"
     }
     readonly property bool showPeerSyncChip: !!(viewModel && !viewModel.demoMode && (
         (peerSyncData && (peerSyncData.configured || String(peerSyncData.last_error || "") !== ""))
@@ -162,6 +166,25 @@ Item {
     onWidthChanged: scheduleDisplay()
     onHeightChanged: scheduleDisplay()
 
+    function triggerAutoplayToggle() {
+        if (!page.autoplaySession)
+            return
+        if (page.autoplayEnabled || controlBar.autoplayPendingArm) {
+            page.autoplaySession.toggle()
+            return
+        }
+        if (!viewModel.running) {
+            if (typeof page.autoplaySession.arm_after_capture === "function") {
+                if (page.autoplaySession.arm_after_capture())
+                    page.startClicked()
+            } else {
+                page.startClicked()
+            }
+            return
+        }
+        page.autoplaySession.toggle()
+    }
+
     function rematchSummary() {
         const s = rematchInfo
         const parts = []
@@ -228,13 +251,13 @@ Item {
         Rectangle {
             id: controlBar
             Layout.fillWidth: true
-            readonly property int commandFontSize: page.tight ? 11 : 12
+            readonly property int commandFontSize: page.tight ? 11 : 13
             readonly property bool captureStopping: !!(viewModel && viewModel.stopAfterGame)
             readonly property bool autoplayPaused: !page.autoplayEnabled && page.autoplayInfo.phase === "paused"
             readonly property bool autoplayStopping: page.autoplayEnabled && page.autoplayInfo.stop_after_game === true
             readonly property bool autoplayPendingArm: !page.autoplayEnabled && page.autoplayInfo.pending_arm === true
             readonly property bool anyPendingStop: captureStopping || autoplayStopping
-            implicitHeight: dockCol.implicitHeight + (page.tight ? 0 : 4)
+            implicitHeight: dockCol.implicitHeight + (page.tight ? 2 : 10)
             radius: Theme.radiusMd
             color: controlBar.anyPendingStop || controlBar.autoplayPaused ? Theme.amberSoft
                  : page.autoplayEnabled ? Theme.accentSoft
@@ -251,11 +274,11 @@ Item {
             ColumnLayout {
                 id: dockCol
                 anchors.fill: parent
-                anchors.leftMargin: page.tight ? 7 : 9
-                anchors.rightMargin: page.tight ? 6 : 8
-                anchors.topMargin: page.tight ? 1 : 2
-                anchors.bottomMargin: page.tight ? 1 : 2
-                spacing: page.tight ? 0 : 2
+                anchors.leftMargin: page.tight ? 7 : 10
+                anchors.rightMargin: page.tight ? 6 : 9
+                anchors.topMargin: page.tight ? 1 : 5
+                anchors.bottomMargin: page.tight ? 1 : 5
+                spacing: page.tight ? 0 : 4
 
                 // Row 1: Primary Switches (Capture + AutoPlay + Strategy Chip) & PiP Icon
                 RowLayout {
@@ -267,8 +290,8 @@ Item {
                     Button {
                         id: startButton
                         objectName: "startButton"
-                        implicitHeight: page.tight ? 20 : 25
-                        implicitWidth: startContentRow.implicitWidth + (page.tight ? 8 : 12)
+                        implicitHeight: page.tight ? 20 : 28
+                        implicitWidth: startContentRow.implicitWidth + (page.tight ? 8 : 13)
                         text: viewModel.demoMode ? "退出演示"
                             : viewModel.busy ? "请稍候…"
                             : controlBar.captureStopping ? "局末停采集"
@@ -370,66 +393,28 @@ Item {
                         opacity: 0.7
                     }
 
-                    // AutoPlay Switch + Strategy Ghost Chip (objectNames preserved)
+                    // AutoPlay Switch + Read-Only Unified Strategy Capsule (objectNames preserved)
                     Item {
                         id: autoplayBar
                         objectName: "autoplayBar"
                         visible: !!page.autoplaySession && !viewModel.demoMode
                         Layout.fillWidth: true
-                        Layout.minimumWidth: autoplayControl.implicitWidth
+                        Layout.minimumWidth: autoplayToggleButton.implicitWidth
                         implicitWidth: autoplayControl.implicitWidth
                         implicitHeight: autoplayControl.implicitHeight
                         readonly property bool autoplayPaused: !page.autoplayEnabled && page.autoplayInfo.phase === "paused"
                         readonly property bool autoplayCompleted: !page.autoplayEnabled && page.autoplayInfo.phase === "completed"
                         readonly property bool autoplayStopping: page.autoplayEnabled && page.autoplayInfo.stop_after_game === true
                         readonly property bool autoplayPendingArm: !page.autoplayEnabled && page.autoplayInfo.pending_arm === true
-                        readonly property string continueMode: page.autoplayInfo.continue_mode || "continuous"
-                        readonly property int gameLimit: Number(page.autoplayInfo.game_limit || 0)
-                        readonly property string doubleMode: {
-                            if (page.autoplayInfo && page.autoplayInfo.double_mode)
-                                return String(page.autoplayInfo.double_mode)
-                            return page.autoplayInfo.auto_no_double === false ? "manual" : "selective_2x"
-                        }
-                        readonly property bool autoNoDouble: doubleMode !== "manual"
-                        readonly property string doubleShortLabel: {
-                            if (doubleMode === "selective_2x") return "2×"
-                            if (doubleMode === "always_no_double") return "不加倍"
-                            return "手加倍"
-                        }
-                        readonly property string doubleTooltipLabel: {
-                            if (doubleMode === "selective_2x") return "强牌 2× 加倍（≥7.30）"
-                            if (doubleMode === "always_no_double") return "开局默认不加倍"
-                            return "开局手动处理加倍"
-                        }
-                        readonly property string modeShortLabel: {
-                            if (continueMode === "continuous") return "持续连打"
-                            if (continueMode === "count" && gameLimit > 0) return "连打" + gameLimit + "局"
-                            return "仅本局"
-                        }
-                        readonly property string teamSettlementRole: {
-                            const raw = (page.autoplayInfo && page.autoplayInfo.team_settlement_role)
-                                ? String(page.autoplayInfo.team_settlement_role)
-                                : "auto"
-                            return (raw === "captain" || raw === "teammate") ? raw : "auto"
-                        }
-                        readonly property string teamRoleChipSuffix: {
-                            if (teamSettlementRole === "captain") return " · 队长"
-                            if (teamSettlementRole === "teammate") return " · 队员"
-                            return ""
-                        }
-                        readonly property string teamRoleTooltipLabel: {
-                            if (teamSettlementRole === "captain") return "双排固定队长（换对手）"
-                            if (teamSettlementRole === "teammate") return "双排固定队员（再来一局）"
-                            return "双排自动识别队长/队员"
-                        }
-                        function isModeSelected(mode, limit) {
-                            return continueMode === mode && (mode !== "count" || gameLimit === limit)
-                        }
+                        readonly property string unifiedPresetLabel: "持续连打 · 强牌2× · 自动队长"
+                        readonly property string unifiedPresetTooltip: "开启自动出牌即统一执行：持续连打、强牌 2× 加倍（单机 ≥7.30 / 双排合力 ≥12.20 + 对手超加刹车）与双排自动识别队长；对局中点击自动开关可预约局末停，按 F9 随时急停"
+                        readonly property string modeShortLabel: "持续连打"
 
                         RowLayout {
                             id: autoplayControl
                             objectName: "autoplayControl"
                             anchors.left: parent.left
+                            anchors.right: parent.right
                             anchors.verticalCenter: parent.verticalCenter
                             spacing: page.tight ? 4 : 6
 
@@ -437,8 +422,8 @@ Item {
                             Button {
                                 id: autoplayToggleButton
                                 objectName: "autoplayToggleButton"
-                                implicitHeight: page.tight ? 20 : 25
-                                implicitWidth: apToggleRow.implicitWidth + (page.tight ? 8 : 12)
+                                implicitHeight: page.tight ? 20 : 28
+                                implicitWidth: apToggleRow.implicitWidth + (page.tight ? 8 : 13)
                                 text: page.autoplayEnabled
                                     ? (autoplayBar.autoplayStopping
                                         ? ("局末停 · " + autoplayBar.modeShortLabel)
@@ -522,214 +507,60 @@ Item {
                                     : page.autoplayEnabled
                                         ? "点击关闭自动出牌（对局进行中时等本局结束后停，再点或按 F9 立即急停）"
                                         : ((!viewModel.running ? "一键开启采集并启用自动出牌（" : "开启自动出牌（")
-                                           + autoplayBar.modeShortLabel
-                                           + " · " + autoplayBar.doubleTooltipLabel
+                                           + autoplayBar.unifiedPresetLabel
                                            + "，按 F9 随时急停）")
-                                onClicked: {
-                                    if (!page.autoplaySession)
-                                        return
-                                    if (page.autoplayEnabled || autoplayBar.autoplayPendingArm) {
-                                        page.autoplaySession.toggle()
-                                        return
-                                    }
-                                    if (!viewModel.running) {
-                                        if (typeof page.autoplaySession.arm_after_capture === "function") {
-                                            if (page.autoplaySession.arm_after_capture())
-                                                page.startClicked()
-                                        } else {
-                                            page.startClicked()
-                                        }
-                                        return
-                                    }
-                                    page.autoplaySession.toggle()
-                                }
+                                onClicked: page.triggerAutoplayToggle()
                             }
 
-                            // Strategy Ghost Pill (always readable; interactive when stopped)
+                            // Read-Only Unified Strategy Capsule (objectName preserved; non-clickable)
                             Button {
                                 id: autoplayModeMenuButton
                                 objectName: "autoplayModeMenuButton"
-                                implicitHeight: page.tight ? 21 : 23
-                                implicitWidth: modeChipRow.implicitWidth + (page.tight ? 10 : 14)
-                                text: autoplayBar.modeShortLabel + " · " + autoplayBar.doubleShortLabel + autoplayBar.teamRoleChipSuffix
-                                enabled: !page.autoplayEnabled && !autoplayBar.autoplayPendingArm
-                                focusPolicy: Qt.StrongFocus
-                                Accessible.role: Accessible.Button
-                                Accessible.name: "选择自动出牌模式与选项：" + text
-                                opacity: enabled ? 1.0 : 0.78
-                                hoverEnabled: true
+                                leftPadding: page.tight ? 6 : 9
+                                rightPadding: page.tight ? 6 : 9
+                                topPadding: 0
+                                bottomPadding: 0
+                                implicitHeight: page.tight ? 20 : 25
+                                implicitWidth: Math.ceil(modeChipLabel.implicitWidth) + leftPadding + rightPadding
+                                Layout.maximumWidth: Math.max(0, autoplayBar.width - autoplayToggleButton.width - autoplayControl.spacing)
+                                text: autoplayBar.unifiedPresetLabel
+                                enabled: false
+                                focusPolicy: Qt.NoFocus
+                                Accessible.role: Accessible.StaticText
+                                Accessible.name: "自动出牌统一策略：" + text
+                                opacity: 0.94
 
-                                contentItem: RowLayout {
-                                    id: modeChipRow
-                                    spacing: 4
-                                    Text {
-                                        text: autoplayBar.modeShortLabel + " · " + autoplayBar.doubleShortLabel + autoplayBar.teamRoleChipSuffix
-                                        color: page.autoplayEnabled ? Theme.muted : Theme.ink
-                                        font.family: Theme.family
-                                        font.pixelSize: page.tight ? 10 : 11
-                                        font.weight: Font.Medium
-                                        verticalAlignment: Text.AlignVCenter
-                                    }
-                                    Text {
-                                        visible: !page.autoplayEnabled
-                                        text: "▾"
-                                        color: Theme.muted
-                                        font.family: Theme.family
-                                        font.pixelSize: 10
-                                        verticalAlignment: Text.AlignVCenter
-                                    }
+                                HoverHandler {
+                                    id: modePillHover
+                                }
+
+                                contentItem: Text {
+                                    id: modeChipLabel
+                                    text: autoplayBar.unifiedPresetLabel
+                                    color: page.autoplayEnabled ? Theme.accent : Theme.muted
+                                    font.family: Theme.family
+                                    font.pixelSize: page.tight ? 10 : 12
+                                    font.weight: Font.Medium
+                                    verticalAlignment: Text.AlignVCenter
+                                    horizontalAlignment: Text.AlignHCenter
+                                    elide: Text.ElideRight
+                                    textFormat: Text.PlainText
                                 }
 
                                 background: Rectangle {
                                     radius: Theme.radiusPill
-                                    color: autoplayModeMenuButton.down ? Theme.inset
-                                         : (autoplayModeMenuButton.hovered && autoplayModeMenuButton.enabled) ? Theme.surfaceHover
-                                         : Theme.inset
+                                    color: page.autoplayEnabled ? Theme.accentSoft : Theme.inset
                                     border.width: 1
-                                    border.color: (autoplayModeMenuButton.hovered && autoplayModeMenuButton.enabled)
-                                        ? Theme.line : Theme.lineSubtle
-                                    Behavior on color { ColorAnimation { duration: 120 } }
+                                    border.color: page.autoplayEnabled
+                                        ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.35)
+                                        : Theme.lineSubtle
                                 }
 
-                                ToolTip.visible: hovered
-                                ToolTip.text: page.autoplayEnabled
-                                    ? ("当前策略：" + autoplayBar.modeShortLabel + " · " + autoplayBar.doubleTooltipLabel + " · " + autoplayBar.teamRoleTooltipLabel + "（停止自动后可调整）")
-                                    : ("点击切换连打、加倍与双排结算策略（当前：" + autoplayBar.modeShortLabel + " · " + autoplayBar.doubleTooltipLabel + " · " + autoplayBar.teamRoleTooltipLabel + "）")
-                                onClicked: autoplayModeMenu.open()
-
-                                Menu {
-                                    id: autoplayModeMenu
-                                    objectName: "autoplayModeMenu"
-                                    y: autoplayModeMenuButton.height + 3
-
-                                    MenuItem {
-                                        objectName: "autoplayModeItem-continuous"
-                                        text: "持续连打"
-                                        checkable: true
-                                        checked: autoplayBar.isModeSelected("continuous", 0)
-                                        onTriggered: {
-                                            if (page.autoplaySession) page.autoplaySession.set_continue_mode("continuous", 0)
-                                            checked = Qt.binding(function() { return autoplayBar.isModeSelected("continuous", 0) })
-                                        }
-                                    }
-                                    MenuItem {
-                                        objectName: "autoplayModeItem-single"
-                                        text: "仅本局"
-                                        checkable: true
-                                        checked: autoplayBar.isModeSelected("single", 0)
-                                        onTriggered: {
-                                            if (page.autoplaySession) page.autoplaySession.set_continue_mode("single", 0)
-                                            checked = Qt.binding(function() { return autoplayBar.isModeSelected("single", 0) })
-                                        }
-                                    }
-                                    MenuItem {
-                                        objectName: "autoplayModeItem-count-3"
-                                        text: "连打 3 局"
-                                        checkable: true
-                                        checked: autoplayBar.isModeSelected("count", 3)
-                                        onTriggered: {
-                                            if (page.autoplaySession) page.autoplaySession.set_continue_mode("count", 3)
-                                            checked = Qt.binding(function() { return autoplayBar.isModeSelected("count", 3) })
-                                        }
-                                    }
-                                    MenuItem {
-                                        objectName: "autoplayModeItem-count-5"
-                                        text: "连打 5 局"
-                                        checkable: true
-                                        checked: autoplayBar.isModeSelected("count", 5)
-                                        onTriggered: {
-                                            if (page.autoplaySession) page.autoplaySession.set_continue_mode("count", 5)
-                                            checked = Qt.binding(function() { return autoplayBar.isModeSelected("count", 5) })
-                                        }
-                                    }
-                                    MenuItem {
-                                        objectName: "autoplayModeItem-count-10"
-                                        text: "连打 10 局"
-                                        checkable: true
-                                        checked: autoplayBar.isModeSelected("count", 10)
-                                        onTriggered: {
-                                            if (page.autoplaySession) page.autoplaySession.set_continue_mode("count", 10)
-                                            checked = Qt.binding(function() { return autoplayBar.isModeSelected("count", 10) })
-                                        }
-                                    }
-                                    MenuSeparator {}
-                                    MenuItem {
-                                        objectName: "autoplayDoubleSelectiveMenuItem"
-                                        text: "强牌 2× 加倍（≥7.30）"
-                                        checkable: true
-                                        checked: autoplayBar.doubleMode === "selective_2x"
-                                        onTriggered: {
-                                            if (page.autoplaySession && typeof page.autoplaySession.set_double_mode === "function")
-                                                page.autoplaySession.set_double_mode("selective_2x")
-                                            checked = Qt.binding(function() { return autoplayBar.doubleMode === "selective_2x" })
-                                        }
-                                    }
-                                    MenuItem {
-                                        objectName: "autoplayNoDoubleMenuItem"
-                                        text: "开局默认不加倍"
-                                        checkable: true
-                                        checked: autoplayBar.doubleMode === "always_no_double"
-                                        onTriggered: {
-                                            if (page.autoplaySession) {
-                                                if (typeof page.autoplaySession.set_double_mode === "function")
-                                                    page.autoplaySession.set_double_mode("always_no_double")
-                                                else
-                                                    page.autoplaySession.set_auto_no_double(true)
-                                            }
-                                            checked = Qt.binding(function() { return autoplayBar.doubleMode === "always_no_double" })
-                                        }
-                                    }
-                                    MenuItem {
-                                        objectName: "autoplayDoubleManualMenuItem"
-                                        text: "开局手动处理加倍"
-                                        checkable: true
-                                        checked: autoplayBar.doubleMode === "manual"
-                                        onTriggered: {
-                                            if (page.autoplaySession) {
-                                                if (typeof page.autoplaySession.set_double_mode === "function")
-                                                    page.autoplaySession.set_double_mode("manual")
-                                                else
-                                                    page.autoplaySession.set_auto_no_double(false)
-                                            }
-                                            checked = Qt.binding(function() { return autoplayBar.doubleMode === "manual" })
-                                        }
-                                    }
-                                    MenuSeparator {}
-                                    MenuItem {
-                                        objectName: "autoplayTeamRoleAutoMenuItem"
-                                        text: "双排结算：自动识别队长/队员"
-                                        checkable: true
-                                        checked: autoplayBar.teamSettlementRole === "auto"
-                                        onTriggered: {
-                                            if (page.autoplaySession && typeof page.autoplaySession.set_team_settlement_role === "function")
-                                                page.autoplaySession.set_team_settlement_role("auto")
-                                            checked = Qt.binding(function() { return autoplayBar.teamSettlementRole === "auto" })
-                                        }
-                                    }
-                                    MenuItem {
-                                        objectName: "autoplayTeamRoleCaptainMenuItem"
-                                        text: "双排结算：固定队长（换对手）"
-                                        checkable: true
-                                        checked: autoplayBar.teamSettlementRole === "captain"
-                                        onTriggered: {
-                                            if (page.autoplaySession && typeof page.autoplaySession.set_team_settlement_role === "function")
-                                                page.autoplaySession.set_team_settlement_role("captain")
-                                            checked = Qt.binding(function() { return autoplayBar.teamSettlementRole === "captain" })
-                                        }
-                                    }
-                                    MenuItem {
-                                        objectName: "autoplayTeamRoleTeammateMenuItem"
-                                        text: "双排结算：固定队员（再来一局）"
-                                        checkable: true
-                                        checked: autoplayBar.teamSettlementRole === "teammate"
-                                        onTriggered: {
-                                            if (page.autoplaySession && typeof page.autoplaySession.set_team_settlement_role === "function")
-                                                page.autoplaySession.set_team_settlement_role("teammate")
-                                            checked = Qt.binding(function() { return autoplayBar.teamSettlementRole === "teammate" })
-                                        }
-                                    }
-                                }
+                                ToolTip.visible: modePillHover.hovered
+                                ToolTip.text: autoplayBar.unifiedPresetTooltip
                             }
+
+                            Item { Layout.fillWidth: true }
                         }
                     }
 
@@ -815,7 +646,7 @@ Item {
                              : controlBar.anyPendingStop ? Theme.amber
                              : (viewModel.myTurn ? Theme.accent : Theme.ink)
                         font.family: Theme.family
-                        font.pixelSize: page.tight ? 9 : 11
+                        font.pixelSize: page.tight ? 9 : 12
                         font.weight: Font.DemiBold
                         verticalAlignment: Text.AlignVCenter
                     }
@@ -825,7 +656,7 @@ Item {
                         text: "·"
                         color: Theme.faint
                         font.family: Theme.family
-                        font.pixelSize: 11
+                        font.pixelSize: page.tight ? 10 : 12
                     }
 
                     Text {
@@ -885,7 +716,7 @@ Item {
                              : page.autoplayEnabled ? Theme.accent
                              : Theme.muted
                         font.family: Theme.family
-                        font.pixelSize: page.tight ? 10 : 11
+                        font.pixelSize: page.tight ? 10 : 12
                         font.weight: (controlBar.anyPendingStop || autoplayBar.autoplayPaused) ? Font.DemiBold : Font.Normal
                         textFormat: Text.PlainText
                         verticalAlignment: Text.AlignVCenter
@@ -1459,7 +1290,7 @@ Item {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom
-        anchors.topMargin: page.tight ? 2 : page.spacingUnit
+        anchors.topMargin: !viewModel.boardAvailable ? 12 : (page.tight ? 2 : page.spacingUnit)
         contentWidth: width
         contentHeight: content.implicitHeight
         interactive: false
@@ -1475,7 +1306,7 @@ Item {
         objectName: "assistantContent"
         parent: gameViewport.contentItem
         width: gameViewport.width
-        spacing: page.tight ? 2 : page.spacingUnit
+        spacing: !viewModel.boardAvailable ? 12 : (page.tight ? 2 : page.spacingUnit)
 
         Rectangle {
             objectName: "statusErrorBanner"
@@ -1505,46 +1336,512 @@ Item {
         }
 
         Rectangle {
+            id: waitingGuide
             objectName: "waitingConnectionGuide"
-            visible: !viewModel.boardAvailable
-                && !((viewModel.statusTone === "danger" || viewModel.statusTone === "warning") && viewModel.lastError !== "")
+            readonly property bool isIdleAlert: viewModel.statusTone === "danger" || viewModel.statusTone === "warning"
+            readonly property bool modelReady: viewModel.modelState === "loaded" || viewModel.modelState === "ready"
+            readonly property bool modelFailed: ["error", "timeout", "unavailable"].indexOf(String(viewModel.modelState || "")) >= 0
+            visible: !viewModel.boardAvailable && !(isIdleAlert && viewModel.lastError !== "")
             Layout.fillWidth: true
-            implicitHeight: waitingContent.implicitHeight + 20
+            implicitHeight: waitingContent.implicitHeight + 36
             radius: Theme.radiusLg
             color: Theme.panel
-            border.color: (viewModel.statusTone === "danger" || viewModel.statusTone === "warning")
-                ? Theme.toneColor(viewModel.statusTone) : Theme.line
+            border.width: 1
+            border.color: isIdleAlert
+                ? Theme.toneColor(viewModel.statusTone)
+                : (page.autoplayEnabled
+                   ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.35)
+                   : Theme.lineSubtle)
+
             ColumnLayout {
                 id: waitingContent
-                anchors.fill: parent
-                anchors.margins: 12
-                spacing: 5
-                RowLayout {
-                    spacing: 8
-                    Rectangle {
-                        width: 8; height: 8; radius: 4
-                        color: (viewModel.statusTone === "danger" || viewModel.statusTone === "warning")
-                            ? Theme.toneColor(viewModel.statusTone)
-                            : (viewModel.running ? Theme.accent : Theme.faint)
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.margins: 18
+                spacing: 14
+
+                // Layer 1: Harmonious 17px status header + concise 13px guidance
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 6
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 9
+
+                        Item {
+                            Layout.preferredWidth: 20
+                            Layout.preferredHeight: 20
+                            Layout.alignment: Qt.AlignVCenter
+
+                            Rectangle {
+                                id: idleBreathRing
+                                anchors.fill: parent
+                                radius: 10
+                                color: waitingGuide.isIdleAlert
+                                    ? Theme.toneColor(viewModel.statusTone)
+                                    : (controlBar.autoplayPendingArm || controlBar.autoplayPaused ? Theme.amber : Theme.accent)
+                                opacity: 0.18
+                                SequentialAnimation on opacity {
+                                    running: waitingGuide.visible && !!Window.window && Window.window.visible
+                                    loops: Animation.Infinite
+                                    NumberAnimation { to: 0.28; duration: 1500; easing.type: Easing.InOutSine }
+                                    NumberAnimation { to: 0.12; duration: 1500; easing.type: Easing.InOutSine }
+                                }
+                            }
+
+                            Rectangle {
+                                width: 9
+                                height: 9
+                                radius: 4.5
+                                anchors.centerIn: parent
+                                color: waitingGuide.isIdleAlert
+                                    ? Theme.toneColor(viewModel.statusTone)
+                                    : (controlBar.autoplayPendingArm || controlBar.autoplayPaused ? Theme.amber : Theme.accent)
+                                Behavior on color { ColorAnimation { duration: 150 } }
+                            }
+                        }
+
+                        Text {
+                            objectName: "idleHeroTitle"
+                            Layout.fillWidth: true
+                            text: waitingGuide.isIdleAlert
+                                ? viewModel.statusTitle
+                                : (page.autoplayEnabled
+                                   ? "自动连打已就绪 · 等待大掼蛋发牌"
+                                   : (viewModel.running
+                                      ? "采集监听已开启 · 请进入大掼蛋牌桌"
+                                      : "准备就绪 · 开启对局战术辅助"))
+                            color: Theme.ink
+                            font.family: Theme.family
+                            font.pixelSize: 17
+                            font.weight: Font.DemiBold
+                            elide: Text.ElideRight
+                        }
                     }
+
                     Text {
-                        text: (viewModel.statusTone === "danger" || viewModel.statusTone === "warning")
-                            ? viewModel.statusTitle
-                            : (viewModel.running ? "等待进入大掼蛋牌桌" : "本地对局战术助手")
-                        color: Theme.ink
+                        objectName: "idleHeroSubtitle"
+                        Layout.fillWidth: true
+                        text: waitingGuide.isIdleAlert
+                            ? viewModel.statusDetail
+                            : ((page.autoplayEnabled || viewModel.running)
+                               ? "AI 推理引擎与本机采集已连接就绪，进入牌局发牌后自动切入实时牌桌视图。"
+                               : "开启自动连打或辅助记牌后，进入微信大掼蛋经典场，发牌瞬间自动切入牌桌视图。")
+                        color: Theme.muted
                         font.family: Theme.family
-                        font.pixelSize: 14
-                        font.weight: Font.DemiBold
+                        font.pixelSize: 13
+                        wrapMode: Text.WordWrap
+                        lineHeight: 1.42
                     }
                 }
-                Text {
-                    text: viewModel.statusDetail
-                    color: Theme.muted
-                    font.family: Theme.family
-                    font.pixelSize: 12
-                    wrapMode: Text.WordWrap
-                    lineHeight: 1.35
+
+                // Layer 2: 3-column readiness overview grid with refined hairline borders
+                GridLayout {
                     Layout.fillWidth: true
+                    columns: 3
+                    columnSpacing: 8
+                    rowSpacing: 8
+                    uniformCellWidths: true
+
+                    // Cell 1: AI Engine
+                    Rectangle {
+                        Layout.fillWidth: true
+                        Layout.preferredWidth: 1
+                        Layout.fillHeight: true
+                        implicitHeight: idleCellModelCol.implicitHeight + 20
+                        radius: Theme.radiusMd
+                        color: Theme.inset
+                        border.width: 1
+                        border.color: Theme.lineSubtle
+
+                        ColumnLayout {
+                            id: idleCellModelCol
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.top: parent.top
+                            anchors.margins: 10
+                            spacing: 4
+
+                            Text {
+                                text: "AI 引擎"
+                                color: Theme.faint
+                                font.family: Theme.family
+                                font.pixelSize: 11
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 6
+
+                                Rectangle {
+                                    width: 7
+                                    height: 7
+                                    radius: 3.5
+                                    color: waitingGuide.modelReady
+                                        ? Theme.accent
+                                        : (waitingGuide.modelFailed
+                                           ? Theme.danger
+                                           : (viewModel.modelState === "loading" ? Theme.amber : Theme.faint))
+                                }
+
+                                Text {
+                                    objectName: "idleModelStatusValue"
+                                    Layout.fillWidth: true
+                                    text: waitingGuide.modelReady
+                                        ? "已就绪"
+                                        : (waitingGuide.modelFailed
+                                           ? "异常"
+                                           : (viewModel.modelState === "loading" ? "加载中" : "待加载"))
+                                    color: Theme.ink
+                                    font.family: Theme.family
+                                    font.pixelSize: 13
+                                    font.weight: Font.DemiBold
+                                    elide: Text.ElideRight
+                                }
+                            }
+                        }
+                    }
+
+                    // Cell 2: Dual-PC Channel (reuses assistantPeerSyncBadge.chipLabel; clickable room switcher)
+                    Rectangle {
+                        id: idlePeerSyncCell
+                        Layout.fillWidth: true
+                        Layout.preferredWidth: 1
+                        Layout.fillHeight: true
+                        implicitHeight: idleCellPeerCol.implicitHeight + 20
+                        radius: Theme.radiusMd
+                        color: idlePeerCellMouse.containsMouse ? Theme.surfaceHover : Theme.inset
+                        border.width: 1
+                        border.color: idlePeerCellMouse.containsMouse ? Theme.line : Theme.lineSubtle
+                        Behavior on color { ColorAnimation { duration: 120 } }
+
+                        readonly property string displayLabel: {
+                            if (!page.peerSyncData || !page.peerSyncData.configured) {
+                                const err = String((page.peerSyncData && page.peerSyncData.last_error) ? page.peerSyncData.last_error : "")
+                                return err.indexOf("preset_invalid") === 0 ? "双机预设异常" : "单机模式"
+                            }
+                            return assistantPeerSyncBadge.chipLabel.replace(/\s*·\s*/g, " · ")
+                        }
+
+                        ColumnLayout {
+                            id: idleCellPeerCol
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.top: parent.top
+                            anchors.margins: 10
+                            spacing: 4
+
+                            Text {
+                                text: "双机通道"
+                                color: Theme.faint
+                                font.family: Theme.family
+                                font.pixelSize: 11
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 6
+
+                                Rectangle {
+                                    width: 7
+                                    height: 7
+                                    radius: 3.5
+                                    color: (!page.peerSyncData || !page.peerSyncData.configured)
+                                        ? (String((page.peerSyncData && page.peerSyncData.last_error) || "") !== "" ? Theme.danger : Theme.faint)
+                                        : assistantPeerSyncBadge.dotColor
+                                }
+
+                                Text {
+                                    objectName: "idlePeerSyncValue"
+                                    Layout.fillWidth: true
+                                    text: idlePeerSyncCell.displayLabel
+                                    color: Theme.ink
+                                    font.family: Theme.family
+                                    font.pixelSize: 13
+                                    font.weight: Font.DemiBold
+                                    elide: Text.ElideRight
+                                }
+                            }
+                        }
+
+                        MouseArea {
+                            id: idlePeerCellMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                if (page.peerSyncData && page.peerSyncData.configured)
+                                    peerSyncRoomMenu.popup()
+                                else if (viewModel && typeof viewModel.navigate === "function")
+                                    viewModel.navigate("settings")
+                            }
+                        }
+
+                        ToolTip.visible: idlePeerCellMouse.containsMouse && !peerSyncRoomMenu.visible
+                        ToolTip.text: (page.peerSyncData && page.peerSyncData.configured)
+                            ? ("当前双机状态：" + idlePeerSyncCell.displayLabel + "（点击快捷切换组队房号）")
+                            : "当前为单机模式（点击前往设置查看双机协同配置）"
+                    }
+
+                    // Cell 3: Unified Auto-Play Strategy
+                    Rectangle {
+                        id: idleStrategyCell
+                        Layout.fillWidth: true
+                        Layout.preferredWidth: 1
+                        Layout.fillHeight: true
+                        implicitHeight: idleCellStrategyCol.implicitHeight + 20
+                        radius: Theme.radiusMd
+                        color: Theme.inset
+                        border.width: 1
+                        border.color: Theme.lineSubtle
+
+                        ColumnLayout {
+                            id: idleCellStrategyCol
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.top: parent.top
+                            anchors.margins: 10
+                            spacing: 4
+
+                            Text {
+                                text: "连打策略"
+                                color: Theme.faint
+                                font.family: Theme.family
+                                font.pixelSize: 11
+                            }
+
+                            Text {
+                                objectName: "idleStrategyValue"
+                                Layout.fillWidth: true
+                                text: "持续连打 · 2×"
+                                color: Theme.ink
+                                font.family: Theme.family
+                                font.pixelSize: 13
+                                font.weight: Font.DemiBold
+                                elide: Text.ElideRight
+                            }
+                        }
+
+                        HoverHandler { id: idleStrategyHover }
+                        ToolTip.visible: idleStrategyHover.hovered
+                        ToolTip.text: "强牌2× · 自动队长（对局中点自动开关可预约局末停，按 F9 随时急停）"
+                    }
+                }
+
+                // Layer 3: Subtle hairline divider + compact 30px tonal/slate capsule action footer
+                ColumnLayout {
+                    visible: !viewModel.demoMode
+                    Layout.fillWidth: true
+                    spacing: 11
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        implicitHeight: 1
+                        color: Theme.lineSubtle
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        // Primary Tonal Emerald Glass Capsule (auto-sized, never full-width solid block)
+                        Button {
+                            id: idleAutoplayHeroBtn
+                            objectName: "idleAutoplayHeroButton"
+                            visible: !!page.autoplaySession && !viewModel.demoMode
+                            padding: 0
+                            leftPadding: 0
+                            rightPadding: 0
+                            topPadding: 0
+                            bottomPadding: 0
+                            implicitHeight: 30
+                            implicitWidth: apBtnRow.implicitWidth + 26
+                            enabled: page.autoplayEnabled || controlBar.autoplayPendingArm || (!viewModel.busy && !viewModel.demoMode)
+                            hoverEnabled: true
+                            focusPolicy: Qt.StrongFocus
+                            text: page.autoplayEnabled
+                                ? "关闭自动 (F9)"
+                                : (controlBar.autoplayPendingArm
+                                   ? "启动中 · 取消"
+                                   : "开启自动连打")
+                            Accessible.role: Accessible.Button
+                            Accessible.name: text
+                            opacity: enabled ? 1.0 : 0.55
+
+                            contentItem: Item {
+                                RowLayout {
+                                    id: apBtnRow
+                                    anchors.centerIn: parent
+                                    spacing: 6
+
+                                    Rectangle {
+                                        width: 6
+                                        height: 6
+                                        radius: page.autoplayEnabled ? 1.5 : 3
+                                        color: !idleAutoplayHeroBtn.enabled
+                                            ? Theme.faint
+                                            : (controlBar.autoplayPendingArm ? Theme.amber : Theme.accent)
+                                    }
+
+                                    Text {
+                                        text: idleAutoplayHeroBtn.text
+                                        font.family: Theme.family
+                                        font.pixelSize: 12
+                                        font.weight: Font.DemiBold
+                                        color: !idleAutoplayHeroBtn.enabled
+                                            ? Theme.muted
+                                            : (controlBar.autoplayPendingArm ? Theme.amber : Theme.accent)
+                                        verticalAlignment: Text.AlignVCenter
+                                    }
+                                }
+                            }
+
+                            background: Rectangle {
+                                radius: Theme.radiusPill
+                                color: !idleAutoplayHeroBtn.enabled
+                                    ? Theme.inset
+                                    : (controlBar.autoplayPendingArm
+                                       ? (idleAutoplayHeroBtn.hovered
+                                          ? Qt.rgba(Theme.amber.r, Theme.amber.g, Theme.amber.b, Theme.dark ? 0.24 : 0.18)
+                                          : Theme.amberSoft)
+                                       : (idleAutoplayHeroBtn.down
+                                          ? Theme.accentSoft
+                                          : (idleAutoplayHeroBtn.hovered
+                                             ? (Theme.dark ? "#173D35" : "#D5F2E9")
+                                             : Theme.accentSoft)))
+                                border.width: idleAutoplayHeroBtn.visualFocus ? 1.5 : 1
+                                border.color: idleAutoplayHeroBtn.visualFocus
+                                    ? Theme.accent
+                                    : (controlBar.autoplayPendingArm
+                                       ? Qt.rgba(Theme.amber.r, Theme.amber.g, Theme.amber.b, idleAutoplayHeroBtn.hovered ? 0.72 : 0.48)
+                                       : Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, idleAutoplayHeroBtn.hovered ? 0.72 : 0.45))
+                                Behavior on color { ColorAnimation { duration: 120 } }
+                                Behavior on border.color { ColorAnimation { duration: 120 } }
+                            }
+
+                            ToolTip.visible: hovered
+                            ToolTip.text: autoplayBar.unifiedPresetTooltip
+                            onClicked: page.triggerAutoplayToggle()
+                        }
+
+                        // Secondary Neutral Slate Ghost Capsule (no amber/yellow clash when running)
+                        Button {
+                            id: idleCaptureHeroBtn
+                            objectName: "idleCaptureHeroButton"
+                            visible: !viewModel.demoMode
+                            padding: 0
+                            leftPadding: 0
+                            rightPadding: 0
+                            topPadding: 0
+                            bottomPadding: 0
+                            implicitHeight: 30
+                            implicitWidth: capBtnRow.implicitWidth + 24
+                            enabled: !viewModel.busy
+                            hoverEnabled: true
+                            focusPolicy: Qt.StrongFocus
+                            text: viewModel.running ? "停止采集" : "仅开记牌推荐"
+                            Accessible.role: Accessible.Button
+                            Accessible.name: text
+                            opacity: enabled ? 1.0 : 0.55
+
+                            contentItem: Item {
+                                RowLayout {
+                                    id: capBtnRow
+                                    anchors.centerIn: parent
+                                    spacing: 6
+
+                                    Rectangle {
+                                        visible: !!viewModel.running
+                                        width: 6
+                                        height: 6
+                                        radius: 1.5
+                                        color: idleCaptureHeroBtn.hovered ? Theme.ink : Theme.muted
+                                    }
+
+                                    Text {
+                                        text: idleCaptureHeroBtn.text
+                                        font.family: Theme.family
+                                        font.pixelSize: 12
+                                        font.weight: Font.Medium
+                                        color: viewModel.running
+                                            ? (idleCaptureHeroBtn.hovered ? Theme.ink : Theme.muted)
+                                            : Theme.ink
+                                        verticalAlignment: Text.AlignVCenter
+                                    }
+                                }
+                            }
+
+                            background: Rectangle {
+                                radius: Theme.radiusPill
+                                color: idleCaptureHeroBtn.down
+                                    ? Theme.inset
+                                    : (idleCaptureHeroBtn.hovered ? Theme.surfaceHover : Theme.inset)
+                                border.width: idleCaptureHeroBtn.visualFocus ? 1.5 : 1
+                                border.color: idleCaptureHeroBtn.visualFocus
+                                    ? Theme.accent
+                                    : (idleCaptureHeroBtn.hovered ? Theme.muted : Theme.line)
+                                Behavior on color { ColorAnimation { duration: 120 } }
+                                Behavior on border.color { ColorAnimation { duration: 120 } }
+                            }
+
+                            ToolTip.visible: hovered
+                            ToolTip.text: viewModel.running
+                                ? "停止本机对局采集并恢复代理"
+                                : "仅开启本机抓包记牌与 AI 出牌推荐（不自动代点出牌）"
+                            onClicked: {
+                                if (viewModel.running)
+                                    viewModel.request_stop()
+                                else
+                                    page.startClicked()
+                            }
+                        }
+
+                        Item { Layout.fillWidth: true }
+
+                        // Inline lightweight ghost demo trigger on right edge
+                        Button {
+                            id: inlineDemoBtn
+                            objectName: "demoButton"
+                            visible: !viewModel.demoMode
+                            padding: 0
+                            leftPadding: 0
+                            rightPadding: 0
+                            topPadding: 0
+                            bottomPadding: 0
+                            implicitHeight: 28
+                            implicitWidth: inlineDemoLbl.implicitWidth + 16
+                            hoverEnabled: true
+                            focusPolicy: Qt.StrongFocus
+                            text: "先看看界面 ›"
+                            Accessible.role: Accessible.Button
+                            Accessible.name: "先看看界面"
+                            onClicked: viewModel.enable_demo()
+
+                            contentItem: Text {
+                                id: inlineDemoLbl
+                                text: inlineDemoBtn.text
+                                font.family: Theme.family
+                                font.pixelSize: 12
+                                font.weight: Font.Medium
+                                color: inlineDemoBtn.hovered ? Theme.ink : Theme.muted
+                                horizontalAlignment: Text.AlignHCenter
+                                verticalAlignment: Text.AlignVCenter
+                                Behavior on color { ColorAnimation { duration: 120 } }
+                            }
+
+                            background: Rectangle {
+                                radius: Theme.radiusPill
+                                color: inlineDemoBtn.down
+                                    ? Theme.inset
+                                    : (inlineDemoBtn.hovered ? Theme.surfaceHover : "transparent")
+                                border.width: inlineDemoBtn.visualFocus ? 1.5 : 0
+                                border.color: Theme.accent
+                                Behavior on color { ColorAnimation { duration: 120 } }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1597,7 +1894,7 @@ Item {
                     GradientStop { position: 1.0; color: viewModel.adviceVisible ? Theme.heroEnd : Theme.panel }
                 }
                 border.width: 1
-                border.color: viewModel.adviceVisible ? Theme.heroBorder : Theme.line
+                border.color: viewModel.adviceVisible ? Theme.heroBorder : Theme.lineSubtle
 
                 ColumnLayout {
                     id: adviceContent
@@ -1683,15 +1980,21 @@ Item {
                                 Layout.column: index === 0 ? 0 : (index - 1) % suggestions.columns
                                 Layout.columnSpan: index === 0 ? suggestions.columns : 1
                                 Layout.alignment: Qt.AlignTop
-                                readonly property int innerPadding: page.tight ? 2 : (index === 0 ? 6 : 4)
+                                readonly property int innerPadding: page.tight ? 2 : (index === 0 ? 3 : 5)
                                 readonly property bool chosen: index === page.activeCandidateIndex
                                 implicitHeight: candidateContent.implicitHeight + innerPadding * 2
                                 radius: page.tight ? 4 : Theme.radiusMd
                                 color: index === 0
-                                    ? (chosen ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.16) : Qt.rgba(1, 1, 1, 0.06))
-                                    : (chosen ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.14) : Qt.rgba(0, 0, 0, 0.22))
-                                border.width: chosen ? 1.5 : 1
-                                border.color: chosen ? Theme.accent : Qt.rgba(1, 1, 1, 0.12)
+                                    ? "transparent"
+                                    : (chosen
+                                        ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.16)
+                                        : (Theme.dark ? Theme.inset : Qt.rgba(0.04, 0.12, 0.15, 0.34)))
+                                border.width: index === 0
+                                    ? ((!chosen && candidateMouse.containsMouse) ? 1 : 0)
+                                    : ((chosen || candidateMouse.containsMouse) ? 1 : 0)
+                                border.color: chosen
+                                    ? Theme.accent
+                                    : Qt.rgba(Theme.heroMuted.r, Theme.heroMuted.g, Theme.heroMuted.b, 0.35)
                                 activeFocusOnTab: true
                                 Accessible.role: page.canChoose ? Accessible.RadioButton : Accessible.StaticText
                                 Accessible.name: "候选 " + (index + 1) + " " + modelData.kind
@@ -1800,24 +2103,6 @@ Item {
                                             }
                                         }
                                     }
-
-                                    // Subtle intra-turn relative strategy preference bar (strictly non-win-rate)
-                                    Rectangle {
-                                        visible: !page.tight && candidate.index === 0 && Number(candidate.modelData.scoreRatio || 0) > 0
-                                        Layout.fillWidth: true
-                                        implicitHeight: 2
-                                        radius: 1
-                                        color: Qt.rgba(1, 1, 1, 0.12)
-                                        Rectangle {
-                                            anchors.left: parent.left
-                                            anchors.top: parent.top
-                                            anchors.bottom: parent.bottom
-                                            width: Math.max(4, Math.round(parent.width * Number(candidate.modelData.scoreRatio || 0)))
-                                            radius: 1
-                                            color: candidate.chosen ? Theme.accent : Theme.heroMuted
-                                            opacity: 0.95
-                                        }
-                                    }
                                 }
 
                                 ToolTip.visible: candidateMouse.containsMouse && modelData.score !== null && modelData.score !== undefined
@@ -1847,7 +2132,7 @@ Item {
                 implicitHeight: boardContent.implicitHeight + page.panelPadding * 2
                 radius: page.tight ? Theme.radiusMd : Theme.radiusLg
                 color: Theme.panel
-                border.color: Theme.line
+                border.color: Theme.lineSubtle
 
                 ColumnLayout {
                     id: boardContent
@@ -1980,14 +2265,18 @@ Item {
                         }
                     }
                     SeatPlayRows {
+                        id: overviewSeats
                         objectName: "gameOverviewSeats"
                         Layout.fillWidth: true
                         rows: viewModel.displaySeatRows || []
-                        compact: true
-                        inlineCards: true
+                        readonly property bool compactBoard: page.tight
+                            || page.height < (page.showPartnerHand ? 820 : 730)
+                            || page.panelColumns > 1
+                        compact: compactBoard
+                        inlineCards: compactBoard
                         inlineColumns: width >= bodyFont.height * 22 ? 2 : 1
-                        seatTiles: !page.tight
-                        rowPadding: page.tight ? 2 : (page.showPartnerHand && page.height < 760 ? 4 : 6)
+                        seatTiles: true
+                        rowPadding: page.tight ? 3 : (compactBoard ? 5 : 8)
                     }
                 }
             }
@@ -2007,7 +2296,7 @@ Item {
                 border.width: 1
                 border.color: (page.partnerHandMeta && page.partnerHandMeta.synced)
                     ? Qt.rgba(Theme.info.r, Theme.info.g, Theme.info.b, 0.55)
-                    : Theme.line
+                    : Theme.lineSubtle
 
                 ColumnLayout {
                     id: partnerHandContent
@@ -2175,7 +2464,7 @@ Item {
                 implicitHeight: handContent.implicitHeight + page.panelPadding * 2
                 radius: page.tight ? Theme.radiusMd : Theme.radiusLg
                 color: Theme.panel
-                border.color: Theme.line
+                border.color: Theme.lineSubtle
 
                 ColumnLayout {
                     id: handContent
@@ -2356,17 +2645,16 @@ Item {
         }
 
         RowLayout {
-            visible: viewModel.demoMode || (!viewModel.running && !viewModel.boardAvailable)
+            visible: viewModel.demoMode
             Layout.fillWidth: true
             Text {
-                text: viewModel.demoMode ? "示例数据 · 未连接游戏 · 未调用模型" : "本地实时推荐 · 护眼深色战术 HUD"
+                text: "示例数据 · 未连接游戏 · 未调用模型"
                 color: Theme.faint
                 font.family: Theme.family
                 font.pixelSize: 12
                 Layout.fillWidth: true
                 elide: Text.ElideRight
             }
-            ActionButton { objectName: "demoButton"; visible: !viewModel.demoMode; text: "先看看界面"; subtle: true; font.pixelSize: 12; implicitHeight: 28; onClicked: viewModel.enable_demo() }
             ActionButton { objectName: "exitDemoButton"; visible: viewModel.demoMode; text: "退出演示"; subtle: true; font.pixelSize: 12; implicitHeight: 28; onClicked: viewModel.exit_demo() }
         }
     }

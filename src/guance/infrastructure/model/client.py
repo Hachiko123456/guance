@@ -100,7 +100,7 @@ class InferenceClient:
         self.on_result, self.on_status = on_result, on_status
         self.timeout = max(0.2, timeout_seconds)
         self.threads = max(1, min(threads, 4))
-        self._requests: queue.Queue[tuple[Any, CanonicalPublicGameView, str] | None] = queue.Queue(maxsize=1)
+        self._requests: queue.Queue[tuple[Any, ...] | None] = queue.Queue(maxsize=1)
         self._responses: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=16)
         self._stop = threading.Event()
         self._process: subprocess.Popen[str] | None = None
@@ -144,35 +144,81 @@ class InferenceClient:
         kind = recommendation_request_kind(request)
         if kind == "public":
             try:
-                view = CanonicalPublicGameView.from_dict(request.view.to_dict())
+                view = request.view
+                if not isinstance(view, CanonicalPublicGameView):
+                    raise ModelContractError("MODEL_INPUT_INVALID")
+                view_dict = view.to_dict()
             except Exception as exc:
                 self.invalidate()
                 self._notify_status({"model_status": "error", **public_error(exc, "MODEL_INPUT_INVALID")})
                 return None
+            if (
+                type(view.hand) is not tuple
+                or type(view.remaining) is not tuple
+                or type(view.public_history) is not tuple
+                or type(view.ambiguities) is not tuple
+            ):
+                view = CanonicalPublicGameView(
+                    session_id=view.session_id,
+                    game_id=view.game_id,
+                    state_version=view.state_version,
+                    my_seat=view.my_seat,
+                    current_seat=view.current_seat,
+                    first_seat=view.first_seat,
+                    partner_seat=view.partner_seat,
+                    level=view.level,
+                    trick=view.trick,
+                    hand=tuple(view.hand),
+                    remaining=tuple(view.remaining),
+                    public_history=tuple(view.public_history),
+                    lead_action=view.lead_action,
+                    free_lead=view.free_lead,
+                    schema_version=view.schema_version,
+                    ruleset_id=view.ruleset_id,
+                    phase=view.phase,
+                    visibility=view.visibility,
+                    completeness=view.completeness,
+                    ambiguities=tuple(view.ambiguities),
+                )
+            prepared_body: dict[str, Any] = {"request_kind": kind, "observation": view_dict}
             declared_facts = getattr(request, "declared_facts", None)
             if declared_facts is not None:
-                from guance.contracts import (DeclaredFacts, PartnerEvalObservationWire,
-                                              PublicRecommendationRequestV2)
+                from guance.contracts import (
+                    DeclaredFacts,
+                    PartnerEvalObservationWire,
+                    PublicRecommendationRequestV2,
+                )
                 raw_partner = getattr(request, "partner_eval_obs", None)
                 try:
-                    partner_wire = (
-                        PartnerEvalObservationWire.from_dict(raw_partner.to_dict())
-                        if raw_partner is not None
-                        else None
-                    )
+                    if not isinstance(declared_facts, DeclaredFacts):
+                        raise ModelContractError("MODEL_INPUT_INVALID")
+                    facts_dict = declared_facts.to_dict()
+                    partner_dict: dict[str, Any] | None = None
+                    if raw_partner is not None:
+                        if not isinstance(raw_partner, PartnerEvalObservationWire):
+                            raise ModelContractError("MODEL_INPUT_INVALID")
+                        partner_dict = raw_partner.to_dict()
                 except Exception as exc:
                     self.invalidate()
                     self._notify_status({"model_status": "error", **public_error(exc, "MODEL_INPUT_INVALID")})
                     return None
-                request = PublicRecommendationRequestV2(
-                    request.identity, view,
-                    DeclaredFacts.from_dict(declared_facts.to_dict()),
-                    partner_eval_obs=partner_wire)
+                prepared_body["declared_facts"] = facts_dict
+                if partner_dict is not None:
+                    prepared_body["partner_eval_obs"] = partner_dict
+                if type(request) is not PublicRecommendationRequestV2 or request.view is not view:
+                    request = PublicRecommendationRequestV2(
+                        request.identity,
+                        view,
+                        declared_facts,
+                        partner_eval_obs=raw_partner,
+                    )
             else:
-                request = PublicRecommendationRequest(request.identity, view)
+                if type(request) is not PublicRecommendationRequest or request.view is not view:
+                    request = PublicRecommendationRequest(request.identity, view)
         else:
             # Strict client-side DTO rejection before the payload can reach the wire.
             parse_confirmed_decision(request.decision)
+            prepared_body = {"request_kind": kind, "decision": dict(request.decision)}
         identity = request.identity
         request_id = uuid.uuid4().hex
         with self._lock:
@@ -187,9 +233,13 @@ class InferenceClient:
             self._latest_identity = dict(request_identity)
             self._latest_key = identity.key
             self._drain_requests()
-            self._requests.put_nowait((request, request_identity, request_id,
-                                       self.timeout if timeout_seconds is None
-                                       else max(0.2, float(timeout_seconds))))
+            self._requests.put_nowait((
+                request,
+                request_identity,
+                request_id,
+                self.timeout if timeout_seconds is None else max(0.2, float(timeout_seconds)),
+                prepared_body,
+            ))
         self.start()
         return request_id
 
@@ -383,7 +433,11 @@ class InferenceClient:
                     continue
                 if pending is None:
                     break
-                request, request_identity, request_id, request_timeout = pending
+                if len(pending) == 5:
+                    request, request_identity, request_id, request_timeout, prepared_body = pending
+                else:
+                    request, request_identity, request_id, request_timeout = pending
+                    prepared_body = None
                 with self._lock:
                     current = (request_identity == self._latest_identity
                                and request.identity.key == self._latest_key
@@ -405,7 +459,9 @@ class InferenceClient:
                             "metadata": self._loaded_metadata})
                         continue
                     kind = recommendation_request_kind(request)
-                    if kind == "public":
+                    if prepared_body is not None:
+                        body = prepared_body
+                    elif kind == "public":
                         body = {"request_kind": kind, "observation": request.view.to_dict()}
                         declared_facts = getattr(request, "declared_facts", None)
                         if declared_facts is not None:

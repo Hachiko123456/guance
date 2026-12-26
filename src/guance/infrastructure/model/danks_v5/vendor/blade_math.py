@@ -1106,7 +1106,41 @@ def reconstruct_midgame_fast_table(
         dealt_4x27[s_my] = my_init_ids
         dealt_4x27[s_part] = part_init_ids
 
-        def _verify_post_invariants(tbl_obj: Any, replay_mode: str) -> Any | None:
+        def _maybe_record_pass_raw(
+            tbl_obj: Any,
+            kind_idx_step: int,
+            out_list: list[tuple[int, int, int, int, int, int, int]],
+        ) -> None:
+            if kind_idx_step != KIND_PASS_IDX:
+                return
+            fl_now = (
+                bool(tbl_obj.is_free_lead)
+                or int(tbl_obj.trick_kind) == 0
+                or int(tbl_obj.trick_size) == 0
+            )
+            if fl_now:
+                return
+            gp = int(tbl_obj.trick_greater_pos)
+            if gp >= 0:
+                st_now = int(tbl_obj.current_seat)
+                pc_now = tbl_obj.public_counts
+                out_list.append(
+                    (
+                        st_now,
+                        int(tbl_obj.trick_kind),
+                        int(tbl_obj.trick_rank),
+                        int(tbl_obj.trick_size),
+                        gp,
+                        int(pc_now[gp]),
+                        int(pc_now[st_now]),
+                    )
+                )
+
+        def _verify_post_invariants(
+            tbl_obj: Any,
+            replay_mode: str,
+            recorded_pass_events: list[tuple[int, int, int, int, int, int, int]],
+        ) -> Any | None:
             if tbl_obj.done or int(tbl_obj.current_seat) != seat:
                 _set_reconstruct_diag(
                     diag_out, ok=False, fail_code="post_done_or_seat_mismatch", replay_mode=replay_mode
@@ -1146,6 +1180,7 @@ def reconstruct_midgame_fast_table(
                     (int(k_i), int(r_i), [int(c) for c in cids])
                     for (_ac, k_i, r_i, cids) in parsed_events
                 ]
+                diag_out["pass_events_raw"] = list(recorded_pass_events)
             return tbl_obj
 
         # Preferred L0 exact physical-card replay path (zero suit drift, single pass)
@@ -1154,12 +1189,14 @@ def reconstruct_midgame_fast_table(
             dealt_4x27[s_e1] = e1_played_ids + dummy_e1_rem
             dealt_4x27[s_e2] = e2_played_ids + dummy_e2_rem
             probe_tbl.reset_from_hands(int(lvl_idx), int(first_actor_cw), dealt_4x27, 0)
+            explicit_pass_events: list[tuple[int, int, int, int, int, int, int]] = []
             for actor_cw, kind_idx, rank_idx, card_ids in parsed_events:
                 if probe_tbl.done or int(probe_tbl.current_seat) != actor_cw:
                     _set_reconstruct_diag(
                         diag_out, ok=False, fail_code="seat_desync", replay_mode="explicit_cards"
                     )
                     return None
+                _maybe_record_pass_raw(probe_tbl, kind_idx, explicit_pass_events)
                 try:
                     probe_tbl.step_explicit_cards(kind_idx, rank_idx, card_ids, False)
                 except Exception:
@@ -1169,7 +1206,7 @@ def reconstruct_midgame_fast_table(
                     return None
             if parsed_events:
                 probe_tbl.refresh_legal_actions()
-            return _verify_post_invariants(probe_tbl, "explicit_cards")
+            return _verify_post_invariants(probe_tbl, "explicit_cards", explicit_pass_events)
 
         # Legacy fallback when an older native binary or test stub lacks step_explicit_cards
         locked_e1: set[int] = set()
@@ -1182,6 +1219,7 @@ def reconstruct_midgame_fast_table(
             tbl.reset_from_hands(int(lvl_idx), int(first_actor_cw), dealt_4x27, 0)
 
             conflict: tuple[int, tuple[int, ...], list[tuple[int, ...]]] | None = None
+            attempt_pass_events: list[tuple[int, int, int, int, int, int, int]] = []
             for actor_cw, kind_idx, rank_idx, card_ids in parsed_events:
                 if tbl.done or int(tbl.current_seat) != actor_cw:
                     _set_reconstruct_diag(
@@ -1218,10 +1256,11 @@ def reconstruct_midgame_fast_table(
                 if matched_idx is None:
                     conflict = (actor_cw, card_ids, same_kr_cands)
                     break
+                _maybe_record_pass_raw(tbl, kind_idx, attempt_pass_events)
                 tbl.step(matched_idx)
 
             if conflict is None:
-                return _verify_post_invariants(tbl, "canonical_fallback")
+                return _verify_post_invariants(tbl, "canonical_fallback", attempt_pass_events)
 
             # Conflict-driven enemy dummy-card swap
             c_actor, c_card_ids, c_same_kr = conflict

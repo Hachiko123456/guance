@@ -136,7 +136,7 @@ def test_dual_team_option_a_symmetric_and_opp4x_brake():
     assert d_a.score == d_b.score == round(f_strong.score + f_medium.score, 4)
     assert d_a.threshold == DEFAULT_DUAL_TEAM_DOUBLE_THRESHOLD
 
-    # 2. Strong hand + weak partner (< 11.0): cancels reckless solo 2x!
+    # 2. Strong hand + weak partner (< 12.20): cancels reckless solo 2x!
     # Solo strong would double (>= 7.30), but dual team sees weak partner and stays 1x.
     solo_strong = evaluate_opening_double(strong, 2)
     assert solo_strong.action == "double_2x"
@@ -145,7 +145,7 @@ def test_dual_team_option_a_symmetric_and_opp4x_brake():
     assert team_strong_weak.action == "no_double"
     assert team_strong_weak.reason == "dual_team_below_threshold"
 
-    # 3. Opp 4x brake: raises cutoff from 11.0 to 13.5!
+    # 3. Opp 4x brake: raises cutoff from 12.20 to 14.70!
     # Pick a threshold right below team_score so normal doubles, then opp_4x brakes it.
     team_sum = f_strong.score + f_medium.score
     brake_thresh = round(team_sum - 1.0, 2)  # normal: team_sum >= brake_thresh -> double_2x
@@ -341,7 +341,7 @@ def test_controller_exposes_partner_hand_during_waiting_start_when_both_seats_un
     from guance.domain.events import DealEvent, SourceMeta
     from tests.infrastructure.test_offline_eval_sync import _HeadlessViewModel, _make_paths
 
-    assert DEFAULT_DUAL_TEAM_DOUBLE_THRESHOLD == 11.00
+    assert DEFAULT_DUAL_TEAM_DOUBLE_THRESHOLD == 12.20
 
     strong, medium, _ = _build_two_disjoint_hands()
     paths = _make_paths(tmp_path / "inst_double")
@@ -372,11 +372,11 @@ def test_controller_exposes_partner_hand_during_waiting_start_when_both_seats_un
         assert payload["count"] == 27
         assert set(payload["cards"]) == set(medium)
 
-        # Feed directly into evaluate_opening_double -> MUST use dual_team (>= 11.00), NOT single-hand!
+        # Feed directly into evaluate_opening_double -> MUST use dual_team (>= 12.20), NOT single-hand!
         dec = evaluate_opening_double(strong, 2, partner_hand=payload["cards"])
         assert dec.action == "double_2x"
-        assert dec.reason == "dual_team>=11.00"
-        assert dec.threshold == 11.00
+        assert dec.reason == "dual_team>=12.20"
+        assert dec.threshold == 12.20
     finally:
         ctrl.close()
 

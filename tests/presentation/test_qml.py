@@ -91,7 +91,7 @@ def test_opening_floating_window_hides_main_window(ui) -> None:
 
 def test_debug_capture_switch_emits_setting_change(ui) -> None:
     app, _engine, root, vm = ui
-    vm.navigate("settings")
+    vm.navigate("diagnostics")
     app.processEvents()
     switch = _child(root, "debugCaptureSwitch")
     values: list[bool] = []
@@ -431,8 +431,10 @@ def test_split_exposes_all_game_content_and_counter_colors(split_ui, layout, wid
         _quick_named(counter, f"cardCounterValue-{rank}").property("color").name()
         for rank in range(1, 8)
     ]
-    assert colors[1] == colors[2] and colors[3] == colors[4] and colors[5] == colors[6]
-    assert len(set(colors)) == 4
+    assert colors[1] == colors[2] == colors[3] == colors[4] and colors[5] == colors[6]
+    assert len(set(colors)) == 3
+    assert _quick_named(counter, "cardCounterCell-1").property("opacity") < 0.5
+    assert _quick_named(counter, "cardCounterCell-2").property("opacity") == 1.0
     hand = _child(root, "displayHandFlow")
     assert sum("CardFace" in item.metaObject().className() for item in hand.childItems()) == 27
     candidates = _child(root, "visibleAdviceCandidates")
@@ -806,6 +808,12 @@ def test_settings_catalog_lists_selects_and_reports_problems(ui) -> None:
     vm.navigate("settings")
     app.processEvents()
     assert root.findChild(QQuickItem, "catalogList").property("visible") is False
+    assert _child(root, "catalogEmptyField").property("visible") is False
+
+    # Expand advanced catalog drawer to inspect empty/populated list items.
+    _click(_child(root, "modelDetailsToggleButton"))
+    app.processEvents()
+    assert root.findChild(QQuickItem, "catalogList").property("visible") is False
     assert _child(root, "catalogEmptyField").property("visible") is True
 
     vm.set_catalog([_catalog_entry("fabledan-default")], [], "fabledan-default",
@@ -965,11 +973,11 @@ def test_main_window_starts_compact_autofits_height_and_respects_manual_resize(s
     app, _engine, root, vm = split_ui
     _settle(app, 90)
 
-    # Starts compact (not half a 1920/2560 screen) in auto-fit mode.
+    # Starts compact-yet-spacious (>= 380px idle floor, not squashed to 220px and not over-padded) in auto-fit mode.
     assert root.property("mainSizeMode") == "fit"
     assert int(root.width()) <= 520
     idle_height = int(root.height())
-    assert idle_height <= 420
+    assert 380 <= idle_height <= 430
 
     # Entering a live game with 27 cards auto-expands height cleanly to fit content.
     table = _table_fixture(5)
@@ -1739,7 +1747,8 @@ def test_peer_sync_badge_stays_visible_in_tight_mode_conflict_banner_and_setting
     room_requests: list[str] = []
     vm.peerSyncRoomRequested.connect(room_requests.append)
 
-    # 1. Short manual window (600x298, tight=true) STILL shows PeerSync status badge with room label.
+    # 1. Short manual window (600x298): while idle (!boardAvailable), tight stays False;
+    #    once a live board is active, tight=True STILL shows PeerSync status badge with room label.
     root.setProperty("mainSizeMode", "manual")
     root.resize(600, 298)
     vm.apply_peer_sync({
@@ -1756,9 +1765,13 @@ def test_peer_sync_badge_stays_visible_in_tight_mode_conflict_banner_and_setting
         "status_text": "队友在线：PC-Beta",
         "tone": "success",
     })
-    _settle(app, 100)
+    _settle(app, 60)
 
     assistant_page = _child(root, "assistantPage")
+    assert assistant_page.property("tight") is False
+    vm.apply_status({"phase": "ready", "running": True})
+    vm.apply_table_state(_table_fixture(2))
+    _settle(app, 80)
     assert assistant_page.property("tight") is True
     sync_badge = _quick_named(assistant_page, "assistantPeerSyncBadge")
     sync_text = _quick_named(assistant_page, "assistantPeerSyncText")
@@ -1992,7 +2005,7 @@ def test_main_window_defaults_to_autofit_on_launch_side_snap_and_width_resize(qa
         auto_item = _child(root, "autoFitMenuItem")
         assert root.property("mainSizeMode") == "fit"
         assert int(root.width()) == 540
-        assert int(root.height()) <= 440
+        assert 380 <= int(root.height()) <= 430
         assert auto_item.property("checkable") is True
         assert auto_item.property("checked") is True
 
@@ -2135,3 +2148,235 @@ def test_settings_page_displays_model_hub_sync_status_progress_and_emits_request
     app.processEvents()
     assert prog_bar.property("visible") is True
     assert check_btn.property("enabled") is False
+
+
+def test_idle_command_cabin_autofit_height_no_tight_and_consent_first_buttons(qapp: QApplication) -> None:
+    from PySide6.QtCore import Property, Signal, Slot
+
+    class IdleAutoPlayStub(QObject):
+        changed = Signal()
+
+        def __init__(self) -> None:
+            super().__init__()
+            self._state: dict[str, object] = {
+                "enabled": False,
+                "running": False,
+                "pending_arm": False,
+                "stop_after_game": False,
+                "phase": "idle",
+                "continue_mode": "continuous",
+                "double_mode": "selective_2x",
+                "team_settlement_role": "auto",
+                "message": "自动出牌未开启",
+            }
+
+        @Property("QVariant", notify=changed)
+        def snapshot(self) -> dict[str, object]:
+            return dict(self._state)
+
+        @Slot(result=bool)
+        def arm_after_capture(self) -> bool:
+            if bool(self._state["enabled"]):
+                return False
+            self._state["pending_arm"] = True
+            self.changed.emit()
+            return True
+
+        @Slot()
+        def cancel_pending_arm(self) -> None:
+            if bool(self._state["pending_arm"]):
+                self._state["pending_arm"] = False
+                self.changed.emit()
+
+        @Slot()
+        def toggle(self) -> None:
+            if bool(self._state["pending_arm"]):
+                self._state["pending_arm"] = False
+            else:
+                self._state["enabled"] = not bool(self._state["enabled"])
+            self.changed.emit()
+
+    vm = GuanceViewModel()
+    autoplay_session = IdleAutoPlayStub()
+    vm.attach_autoplay(autoplay_session)
+    vm.apply_status({
+        "phase": "idle",
+        "running": False,
+        "certificate_state": "untrusted",
+        "model_state": "ready",
+    })
+
+    engine = create_ui(qapp, vm)
+    root = engine.rootObjects()[0]
+    try:
+        _settle(qapp, 100)
+        page = _child(root, "assistantPage")
+        guide = _child(root, "waitingConnectionGuide")
+        ap_hero_btn = _child(root, "idleAutoplayHeroButton")
+        cap_hero_btn = _child(root, "idleCaptureHeroButton")
+        hero_title = _child(root, "idleHeroTitle")
+        model_val = _child(root, "idleModelStatusValue")
+        peer_val = _child(root, "idlePeerSyncValue")
+        strat_val = _child(root, "idleStrategyValue")
+
+        # 1. Default idle state: !boardAvailable, auto-fit height >= 380, tight is False, AutoPlay default-off.
+        assert vm.boardAvailable is False
+        auto_h = root.desiredAutoHeight(800)
+        assert 380 <= int(auto_h) <= 430
+        assert 380 <= int(root.height()) <= 430
+        assert page.property("tight") is False
+        assert guide.property("visible") is True
+        assert ap_hero_btn.isVisible() is True
+        assert cap_hero_btn.isVisible() is True
+        assert ap_hero_btn.width() < guide.width() * 0.45
+        assert cap_hero_btn.width() < guide.width() * 0.45
+        assert ap_hero_btn.property("text") == "开启自动连打"
+        assert cap_hero_btn.property("text") == "仅开记牌推荐"
+        assert hero_title.property("text") == "准备就绪 · 开启对局战术辅助"
+        assert model_val.property("text") == "已就绪"
+        assert peer_val.property("text") == "单机模式"
+        assert strat_val.property("text") == "持续连打 · 2×"
+        assert autoplay_session.snapshot["enabled"] is False
+        assert autoplay_session.snapshot["pending_arm"] is False
+
+        demo_btn = _child(root, "demoButton")
+        exit_demo_btn = _child(root, "exitDemoButton")
+        assert demo_btn.isVisible() is True
+        assert exit_demo_btn.isVisible() is False
+
+        # Even if manually resized to a small height while idle (!boardAvailable), `tight` stays False.
+        root.resize(420, 360)
+        _settle(qapp, 60)
+        assert vm.boardAvailable is False
+        assert page.property("tight") is False
+
+        # 2. Dual-PC readiness tile updates cleanly when peerSync is configured.
+        vm.apply_peer_sync({
+            "configured": True,
+            "enabled": True,
+            "state": "connected",
+            "tone": "success",
+            "room_choice": "1",
+            "room_label": "1房",
+            "status_text": "双机已连",
+        })
+        _settle(qapp, 40)
+        assert "1房" in str(peer_val.property("text"))
+
+        # 3. Clicking `idleAutoplayHeroButton` while untrusted follows exact Consent-First flow (never auto-arms without consent).
+        start_requests: list[bool] = []
+        vm.startRequested.connect(lambda: start_requests.append(True))
+        _click(ap_hero_btn)
+        _settle(qapp, 60)
+        assert autoplay_session.snapshot["enabled"] is False
+        assert autoplay_session.snapshot["pending_arm"] is True
+        assert ap_hero_btn.property("text") == "启动中 · 取消"
+        assert start_requests == []  # gated by ConsentDialog first!
+
+        # Clicking again cancels pending arm cleanly.
+        _click(ap_hero_btn)
+        _settle(qapp, 40)
+        assert autoplay_session.snapshot["enabled"] is False
+        assert autoplay_session.snapshot["pending_arm"] is False
+        assert ap_hero_btn.property("text") == "开启自动连打"
+
+        # 4. Once certificate is trusted, `idleCaptureHeroButton` starts/stops capture cleanly.
+        stop_requests: list[bool] = []
+        vm.stopRequested.connect(lambda: stop_requests.append(True))
+        vm.apply_status({"certificate_state": "trusted", "running": False, "phase": "idle"})
+        _settle(qapp, 40)
+        _click(cap_hero_btn)
+        _settle(qapp, 40)
+        assert start_requests == [True]
+
+        vm.apply_status({"certificate_state": "trusted", "running": True, "phase": "waiting_start"})
+        _settle(qapp, 40)
+        assert hero_title.property("text") == "采集监听已开启 · 请进入大掼蛋牌桌"
+        assert cap_hero_btn.property("text") == "停止采集"
+        _click(cap_hero_btn)
+        _settle(qapp, 40)
+        assert stop_requests == [True]
+    finally:
+        root.hide()
+        qapp.processEvents()
+
+
+def test_diagnostics_storage_governance_card_display_and_button_signals(qapp) -> None:
+    vm = GuanceViewModel()
+    refresh_signals: list[bool] = []
+    clean_signals: list[bool] = []
+    prune_signals: list[bool] = []
+    vm.storageRefreshRequested.connect(lambda: refresh_signals.append(True))
+    vm.storageCleanTempRequested.connect(lambda: clean_signals.append(True))
+    vm.storagePruneModelsRequested.connect(lambda: prune_signals.append(True))
+
+    engine = create_ui(qapp, vm)
+    root = engine.rootObjects()[0]
+    try:
+        _settle(qapp, 60)
+        vm.navigate("diagnostics")
+        _settle(qapp, 80)
+        assert refresh_signals == [True]
+
+        card = _child(root, "storageGovernanceCard")
+        total_txt = _child(root, "storageTotalText")
+        prot_txt = _child(root, "storageProtectedText")
+        kept_txt = _child(root, "storageKeptModelsText")
+        reclaim_txt = _child(root, "storageReclaimableText")
+        clean_btn = _child(root, "cleanTempStorageButton")
+        prune_btn = _child(root, "pruneOldModelsButton")
+        refresh_btn = _child(root, "refreshStorageSummaryButton")
+
+        assert card.isVisible() is True
+        assert clean_btn.property("text") == "清理调试与临时缓存"
+        assert prune_btn.property("text") == "清理退役旧模型"
+        # Initially 0 reclaimable bytes -> cleanup buttons disabled
+        assert clean_btn.isEnabled() is False
+        assert prune_btn.isEnabled() is False
+        assert refresh_btn.isEnabled() is True
+
+        vm.apply_storage_summary({
+            "available": True,
+            "busy": False,
+            "total_bytes": 684_720_128,
+            "total_text": "653.0 MB",
+            "protected_bytes": 46_137_344,
+            "protected_text": "44.0 MB",
+            "kept_models_bytes": 171_966_464,
+            "kept_models_text": "164.0 MB",
+            "kept_models_label": "保留 2 套（当前 + 备用）",
+            "reclaimable_temp_bytes": 218_103_808,
+            "reclaimable_temp_text": "208.0 MB",
+            "reclaimable_models_bytes": 248_512_512,
+            "reclaimable_models_text": "237.0 MB",
+            "reclaimable_total_bytes": 466_616_320,
+            "reclaimable_total_text": "445.0 MB",
+            "retired_models_count": 3,
+            "feedback": "",
+            "feedback_tone": "neutral",
+        })
+        _settle(qapp, 60)
+
+        assert total_txt.property("text") == "653.0 MB"
+        assert prot_txt.property("text") == "44.0 MB"
+        assert kept_txt.property("text") == "164.0 MB"
+        assert reclaim_txt.property("text") == "445.0 MB"
+        assert clean_btn.isEnabled() is True
+        assert prune_btn.isEnabled() is True
+
+        _click(clean_btn)
+        _click(prune_btn)
+        _click(refresh_btn)
+        _settle(qapp, 60)
+        assert clean_signals == [True]
+        assert prune_signals == [True]
+        assert len(refresh_signals) == 2
+
+        # When capture is running, destructive buttons automatically disable
+        vm.apply_status({"running": True, "phase": "ready"})
+        _settle(qapp, 60)
+        assert clean_btn.isEnabled() is False
+        assert prune_btn.isEnabled() is False
+    finally:
+        root.hide()
+        qapp.processEvents()

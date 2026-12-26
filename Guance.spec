@@ -126,8 +126,6 @@ if not EXCLUDE_CAPTURE_RUNTIME:
 TARGET_HIDDEN_IMPORTS = [
     "PySide6.QtCore",
     "PySide6.QtGui",
-    "PySide6.QtNetwork",
-    "PySide6.QtOpenGL",
     "PySide6.QtQml",
     "PySide6.QtQuick",
     "PySide6.QtQuickControls2",
@@ -173,12 +171,14 @@ TARGET_HIDDEN_IMPORTS = [
     "guance.infrastructure.storage.db",
     "guance.infrastructure.storage.device",
     "guance.infrastructure.storage.data_transfer",
+    "guance.infrastructure.storage.lifecycle",
     "guance.infrastructure.storage.replays",
     "guance.infrastructure.storage.win_stats_repository",
     "guance.ports.peer_sync",
     "guance.ports.model_hub",
     "guance.application.offline_eval_sync",
     "guance.application.peer_sync_service",
+    "guance.application.peer_win_stats_sync",
     "guance.infrastructure.model.hub_preset",
     "guance.infrastructure.model.hub_sync",
     "guance.infrastructure.sync",
@@ -276,6 +276,7 @@ for relative, recursive in TARGET_QML_PATHS:
 # QML plugin DLLs are data from Qt's point of view, but they must remain next
 # to their qmldir files so the QML engine can discover them.
 TARGET_QT_DLLS = [
+    "Qt6Network.dll",
     "Qt6OpenGL.dll",
     "Qt6QuickControls2.dll",
     "Qt6QuickControls2Basic.dll",
@@ -574,6 +575,8 @@ a = Analysis(
         "PySide6.QtLocation",
         *hand_review_excludes,
         "PySide6.QtMultimediaWidgets",
+        "PySide6.QtNetwork",
+        "PySide6.QtOpenGL",
         "PySide6.QtOpenGLWidgets",
         "PySide6.QtWidgets",
         "PySide6.QtPdf",

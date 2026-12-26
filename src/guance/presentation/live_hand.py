@@ -24,6 +24,7 @@ from guance.contracts import (
 )
 from guance.infrastructure.vision.recognition import FrameJob, FrameResult, LatestHandWorker
 from guance.ports.model import DANKS_PROVIDERS
+from guance.ports.vision import HandReaderPort
 
 
 _MAX_FRAME_AGE = 1.5  # six missed 250 ms sampling intervals
@@ -109,9 +110,16 @@ class LiveHandPresenter(QObject):
     evidence = Signal(object)
     _recognized = Signal()
 
-    def __init__(self, parent=None, *, source_factory=_native_source):
+    def __init__(
+        self,
+        parent=None,
+        *,
+        source_factory=_native_source,
+        hand_reader: HandReaderPort | None = None,
+    ):
         super().__init__(parent)
         self._source_factory = source_factory
+        self._hand_reader = hand_reader
         self._source = None
         self._source_reason = ""
         self._worker: LatestHandWorker | None = None
@@ -178,16 +186,23 @@ class LiveHandPresenter(QObject):
             except (ImportError, OSError, RuntimeError):
                 self._source_wait("capture_error")
 
-    def set_context(self, view, result, declared_facts=None) -> None:
+    def set_context(self, view, result, declared_facts=None, *, _validated: bool = False) -> None:
         if self._closed:
             return
         try:
-            if isinstance(view, dict):
-                view = CanonicalPublicGameView.from_dict(view)
-            if isinstance(result, dict):
-                result = decode_canonical_advice(result)
-            if isinstance(declared_facts, dict):
-                declared_facts = DeclaredFacts.from_dict(declared_facts)
+            prevalidated = (
+                _validated
+                and isinstance(view, CanonicalPublicGameView)
+                and isinstance(result, CanonicalAdviceResult)
+                and (declared_facts is None or isinstance(declared_facts, DeclaredFacts))
+            )
+            if not prevalidated:
+                if isinstance(view, dict):
+                    view = CanonicalPublicGameView.from_dict(view)
+                if isinstance(result, dict):
+                    result = decode_canonical_advice(result)
+                if isinstance(declared_facts, dict):
+                    declared_facts = DeclaredFacts.from_dict(declared_facts)
             if (not isinstance(view, CanonicalPublicGameView)
                     or not isinstance(result, CanonicalAdviceResult)
                     or result.provider not in DANKS_PROVIDERS or result.key != view.key):
@@ -202,7 +217,8 @@ class LiveHandPresenter(QObject):
             if result.status != "ready" or not result.candidates:
                 self.clear_context("no_candidates")
                 return
-            validate_advice_for_view(view, result, declared_facts=declared_facts)
+            if not prevalidated:
+                validate_advice_for_view(view, result, declared_facts=declared_facts)
         except (ValueError, TypeError, KeyError, AttributeError):
             self.clear_context("invalid_context")
             return
@@ -286,9 +302,17 @@ class LiveHandPresenter(QObject):
         if not self._deadline:
             self._arm_expiry(received)
         if self._worker is None:
-            self._worker = LatestHandWorker(self._recognized.emit)
-        # Offline callers may reuse/mutate their array as soon as this call returns.
-        self._worker.offer(FrameJob(self._epoch, self._seq, received, rgb.copy(order="C"),
+            self._worker = LatestHandWorker(
+                self._recognized.emit,
+                hand_reader=self._hand_reader,
+            )
+        if rgb.flags.c_contiguous and not rgb.flags.writeable:
+            frame_rgb = rgb
+        else:
+            # Offline callers may reuse/mutate their array as soon as this call returns.
+            frame_rgb = rgb.copy(order="C")
+            frame_rgb.setflags(write=False)
+        self._worker.offer(FrameJob(self._epoch, self._seq, received, frame_rgb,
                                     self._view, self._result.candidates[0]))
 
     @Slot()

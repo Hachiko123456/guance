@@ -12,7 +12,7 @@ from threading import RLock
 
 from guance.domain.table_economics import compute_table_economics
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 _MIGRATION_V1 = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -106,6 +106,8 @@ CREATE INDEX IF NOT EXISTS idx_matches_room_model
     ON matches(archived, room_tag, model_id, ended_at DESC);
 CREATE INDEX IF NOT EXISTS idx_matches_device_imported
     ON matches(archived, imported_from, device_id, ended_at DESC);
+CREATE INDEX IF NOT EXISTS idx_matches_active_dev_room_time
+    ON matches(archived, device_id, room_tag, ended_at DESC);
 
 CREATE TABLE IF NOT EXISTS turn_telemetry (
     id                    INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -137,6 +139,12 @@ CREATE INDEX IF NOT EXISTS idx_telemetry_game
     ON turn_telemetry(session_id, game_id);
 CREATE INDEX IF NOT EXISTS idx_telemetry_pause
     ON turn_telemetry(autoplay_pause_reason) WHERE autoplay_pause_reason != '';
+CREATE INDEX IF NOT EXISTS idx_telemetry_model_dev_kind
+    ON turn_telemetry(model_id, device_id, top1_kind) WHERE top1_kind != '';
+CREATE INDEX IF NOT EXISTS idx_telemetry_model_dev_recent
+    ON turn_telemetry(model_id, device_id, id DESC, advice_status, elapsed_ms, autoplay_pause_reason);
+CREATE INDEX IF NOT EXISTS idx_telemetry_dev_recent
+    ON turn_telemetry(device_id, id DESC, advice_status, elapsed_ms, top1_kind, autoplay_pause_reason);
 
 CREATE TABLE IF NOT EXISTS data_sync_history (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -235,6 +243,8 @@ _TELEMETRY_V4_COLUMNS: tuple[tuple[str, str], ...] = (
 _SYNC_TABLES_V4 = """
 CREATE INDEX IF NOT EXISTS idx_matches_device_imported
     ON matches(archived, imported_from, device_id, ended_at DESC);
+CREATE INDEX IF NOT EXISTS idx_matches_active_dev_room_time
+    ON matches(archived, device_id, room_tag, ended_at DESC);
 
 CREATE TABLE IF NOT EXISTS data_sync_history (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -301,6 +311,17 @@ _TELEMETRY_V6_COLUMNS: tuple[tuple[str, str], ...] = (
     ("pause_detail", "TEXT NOT NULL DEFAULT ''"),
 )
 
+_COVERING_INDEXES_V7: tuple[str, ...] = (
+    "CREATE INDEX IF NOT EXISTS idx_telemetry_model_dev_kind "
+    "ON turn_telemetry(model_id, device_id, top1_kind) WHERE top1_kind != ''",
+    "CREATE INDEX IF NOT EXISTS idx_telemetry_model_dev_recent "
+    "ON turn_telemetry(model_id, device_id, id DESC, advice_status, elapsed_ms, autoplay_pause_reason)",
+    "CREATE INDEX IF NOT EXISTS idx_telemetry_dev_recent "
+    "ON turn_telemetry(device_id, id DESC, advice_status, elapsed_ms, top1_kind, autoplay_pause_reason)",
+    "CREATE INDEX IF NOT EXISTS idx_matches_active_dev_room_time "
+    "ON matches(archived, device_id, room_tag, ended_at DESC)",
+)
+
 
 class GuanceDatabase:
     """Thread-safe SQLite connection manager with WAL mode and schema versioning."""
@@ -361,6 +382,8 @@ class GuanceDatabase:
                     self._migrate_v4_to_v5()
                 if current < 6:
                     self._migrate_v5_to_v6()
+                if current < 7:
+                    self._migrate_v6_to_v7()
 
     def _migrate_v1_to_v2(self) -> None:
         """Idempotently add opening-double audit columns to an existing v1 database."""
@@ -480,7 +503,49 @@ class GuanceDatabase:
                     int(row["id"]),
                 ),
             )
-        self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        self._conn.execute("PRAGMA user_version = 6")
+        self._conn.commit()
+
+    def _migrate_v6_to_v7(self) -> None:
+        """Idempotently normalize whitespace/casing and build covering indexes."""
+        self._conn.execute(
+            """
+            UPDATE sessions
+            SET device_id = TRIM(device_id),
+                device_name = TRIM(device_name)
+            WHERE device_id != TRIM(device_id)
+               OR device_name != TRIM(device_name)
+            """
+        )
+        self._conn.execute(
+            """
+            UPDATE matches
+            SET room_tag = TRIM(room_tag),
+                device_id = TRIM(device_id),
+                device_name = TRIM(device_name),
+                imported_from = TRIM(imported_from)
+            WHERE room_tag != TRIM(room_tag)
+               OR device_id != TRIM(device_id)
+               OR device_name != TRIM(device_name)
+               OR imported_from != TRIM(imported_from)
+            """
+        )
+        self._conn.execute(
+            """
+            UPDATE turn_telemetry
+            SET model_id = TRIM(model_id),
+                top1_kind = LOWER(TRIM(top1_kind)),
+                device_id = TRIM(device_id),
+                autoplay_pause_reason = TRIM(autoplay_pause_reason)
+            WHERE model_id != TRIM(model_id)
+               OR top1_kind != LOWER(TRIM(top1_kind))
+               OR device_id != TRIM(device_id)
+               OR autoplay_pause_reason != TRIM(autoplay_pause_reason)
+            """
+        )
+        for ddl in _COVERING_INDEXES_V7:
+            self._conn.execute(ddl)
+        self._conn.execute("PRAGMA user_version = 7")
         self._conn.commit()
 
     def schema_version(self) -> int:

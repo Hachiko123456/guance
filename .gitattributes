@@ -1,3 +1,5 @@
-# Preserve the exact bytes used to verify vendored sources and frozen fixtures.
+# 保持 vendored 锁定源码与冻结测试夹具的原始字节（防止 Windows autocrlf 破坏 SHA-256 校验）
 /src/guance/infrastructure/model/danks_v3/vendor/** -text whitespace=cr-at-eol
+/src/guance/infrastructure/model/danks_v4/vendor/** -text whitespace=cr-at-eol
+/src/guance/infrastructure/model/danks_v5/vendor/** -text whitespace=cr-at-eol
 /tests/fixtures/danks_v3/** -text whitespace=cr-at-eol
